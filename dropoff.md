@@ -2,6 +2,24 @@
 
 Where work stopped each time I said stop. Newest on top, each entry only has what's new since the one below it. App notes live in my vault under Azaro
 
+## 29 Nov 2026, PDF reader stop
+
+### Done
+1- Azaro PDF v0.2 committed and pushed on branch `azaro-pdf-v0.2` (`6aff672`), this dropoff file added there too (`f30ac82`)
+2- dropoff moved from the vault into this repo root
+3- global rules: "stop" updates the root `dropoff.md`, "continue from last dropoff" reads the dropoff, code and plans then asks me a, b or c, copied into my vault note Claude Rules
+4- VOCAB updated
+
+### State
+a- `azaro-pdf-v0.2` is not merged into main yet
+b- `Apps/Azaro PDF/src/viewer.rs` changed and `Apps/Azaro PDF/build.rs` is new, both from the logo session (exe icon), not committed
+c- `brand/`, `Apps/Azaro Terminal/herdr/` and the root `.gitignore` are still uncommitted
+d- clickable links plan still waiting for my go
+
+### Next
+1- merge `azaro-pdf-v0.2` into main once the icon work lands
+2- clickable links, then CCITT scans, then Type1 outlines and copy text
+
 ## 29 Nov 2026, logo
 
 ### Done
