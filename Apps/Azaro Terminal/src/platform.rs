@@ -1,4 +1,4 @@
-//! Clipboard text, the one OS service the terminal needs that winit doesn't give.
+//! Clipboard text and the alert sound, the OS services the terminal needs that winit doesn't give.
 
 #[cfg(windows)]
 pub fn get_clipboard() -> Option<String> {
@@ -60,3 +60,16 @@ pub fn get_clipboard() -> Option<String> {
 
 #[cfg(not(windows))]
 pub fn set_clipboard(_text: &str) {}
+
+/// The Windows notification sound, played without waiting for it to finish.
+#[cfg(windows)]
+pub fn alert_sound() {
+    use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC};
+    let name: Vec<u16> = "Notification.Default".encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        PlaySoundW(name.as_ptr(), std::ptr::null_mut(), SND_ALIAS | SND_ASYNC);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn alert_sound() {}

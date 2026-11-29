@@ -2,6 +2,100 @@
 
 Where work stopped each time I said stop. Newest on top, each entry only has what's new since the one below it. App notes live in my vault under Azaro
 
+## 30 Nov 2026, Terminal stats, rings, sound and settings
+
+### Done
+1- PC stats in the sidebar: CPU, GPU and RAM rings and a RAM pie (Azaro, agents, other apps, free), Show/Hide stats button and Ctrl+Shift+S, reads every 2 s only while open and visible. GPU from Windows' own counters, no nvidia-smi
+2- green ring when an agent works 3 s or more then goes quiet while I look elsewhere, so Claude rings with no setup. Yellow ring stays for notifications, rings are 3 px now
+3- Windows notification sound on every ring, at most once every 2 s
+4- Settings panel (button at the sidebar bottom, Ctrl+Shift+,) with sound, green rings, stats and sidebar switches, saved in `azaro-terminal-data/settings.txt` next to the exe. Palette shows as swatches, editing it comes later
+5- hide sidebar button at its top left, show button in the top left pane header while hidden
+6- fixed: a window opened in the background thought it had focus, which blocked rings
+7- 10 tests pass, `dist/Azaro Terminal.exe` is the new build, README and vault note updated
+
+### State
+a- nothing from the terminal is committed yet (v0.3 to v0.5): Cargo.toml, README, docs, draw.rs, font.rs, main.rs, pane.rs, platform.rs changed, procmem.rs, settings.rs, stats.rs and status.rs new
+b- green ring and sound not seen live yet, only the status test covers them
+c- my RAM was at 93% in the stats, the Claude MCP cleanup in `~/.claude.json` still waits for my ok
+d- other sessions have PDF and Code work uncommitted in the same tree
+
+### Next
+1- try the green ring and sound with two real Claude sessions side by side, then commit the terminal
+2- palette editing in Settings
+3- cmux phase 2: tabs inside a pane, find, `azaro notify` for Claude hooks, session restore, drag dividers
+
+## 30 Nov 2026, PDF smooth scrolling and Linux
+
+### Done
+1- PDF scroll stutter fixed: pages render on a second thread (`src/worker.rs`) three quarters of a screen ahead in the scroll direction, a quarter behind, so scrolling never waits for a page (a page takes 200 to 400 ms, the old code froze that long every half screen)
+2- mouse wheel, arrows and Page Up/Down glide with easing at the screen refresh rate, touchpads unchanged
+3- thumbnails render on the worker too, page copy to the window goes row by row
+4- `opt-level = 3`: renders about 25% faster, exe 2.0 MB (was 1.8)
+5- RAM on the same PDF: peak while scrolling 36 MB (old 31 to 34), after idle trim 17 to 21 MB (old 16 to 18). The worker drops its copy of the file after 5 s idle
+6- Linux: compiles clean for `x86_64-unknown-linux-gnu` (target added in `D:\Dev\rustup`), X11 window icon, Wayland app id, settings in `~/.config/azaro-reader`, `linux/azaro-reader.desktop` and `linux/install.sh`, README has the Linux steps
+7- search box shows "Search" when "Search (Ctrl+F)" doesn't fit a narrow window
+8- new exe copied into `dist/Azaro Reader.exe`, 21 tests pass, PRD viewer row updated
+
+### State
+a- PDF work not committed: Cargo.toml, README, PRD, main.rs, platform.rs, viewer.rs changed, worker.rs and `linux/` new (`install.sh` is staged only to keep it executable)
+b- Linux never run for real, WSL Ubuntu's disk is on C so I parked it
+c- Linux binary is `azaro-reader`, menu shows "Azaro Reader", rule 7 kept for the Windows exe only
+d- not tried by hand: sidebar open while scrolling, edits while scrolling, zoomed in side scrolling
+
+### Next
+1- commit the PDF work
+2- move WSL Ubuntu to D (`wsl --manage Ubuntu --move D:\WSL\Ubuntu`), build and run the reader there with WSLg
+3- Linux toolbar icons show text labels (no Segoe icon font), pick an icon font or draw them
+4- Android APK is its own planned version later (touch, file picker, NDK on D)
+
+## 30 Nov 2026, Azaro Terminal (cmux for Windows)
+
+### Done
+1- research: Herdr is Rust with Zed's GPUI, Ghostty's engine and QuickJS mods, about 210 MB on my PC. Claude sessions are about 1.5 GB each, half of it MCP servers run through npx. Vault notes Herdr internals, Claude RAM and cmux features
+2- picked option b, our own terminal from scratch in Rust, not a Herdr wrapper. `alacritty_terminal` engine, winit and softbuffer window like Azaro PDF
+3- v0.1 one shell, v0.2 cmux phase 1 (workspaces sidebar, splits, yellow notification rings from OSC 9, 99, 777 and bell, notification panel, folder and git branch), both went into `50d3e2a` from the icon session
+4- v0.3 (uncommitted): pane headers with status dot, title, RAM and split, split down and close buttons, sidebar + New workspace, close and Notifications buttons, agent status (working aqua, needs you yellow, done green, idle grey), only changed panes redrawn at most 60 fps, title bar never shows the powershell.exe path, window fits the screen
+5- shortcuts are Ctrl+Shift in place of cmux's Cmd, full list in the app README
+6- RAM 31 MB with 4 panes (was 38), about 3 MB per pane is the engine's fixed buffers
+7- 7 tests pass (keys, split tree, OSC, git branch, status, process RAM)
+
+### State
+a- v0.3 not committed: Cargo.toml, README, docs, draw.rs, font.rs, main.rs, pane.rs changed, procmem.rs and status.rs new
+b- `dist/Azaro Terminal.exe` is still v0.2 because I had it open, the v0.3 build is in `D:\Dev\cargo-target\release\azaro-terminal.exe`
+c- Claude MCP cleanup in `~/.claude.json` (about 530 MB saved per session) waiting for my ok since it's on C
+d- for Claude rings: `"preferredNotifChannel": "iterm2"` in `~/.claude/settings.json`, not set yet
+e- not tried by hand yet: green done status, rename, a real Claude session inside it
+
+### Next
+1- copy v0.3 into dist, try it with real Claude sessions, commit
+2- cmux phase 2: tabs inside a pane, find, `azaro notify` command for hooks, session restore, drag dividers
+3- Shift+Enter newline for Claude (ConPTY sends a plain Enter, needs research)
+4- cut RAM under 30 MB with 4 panes (would mean patching the engine's buffers)
+
+## 30 Nov 2026, app icons and exe names
+
+### Done
+1- black on white logo in `brand/logo/bw` (red dissolve turns blue), `D:\AZ\Azaro` folder has the logo as its icon
+2- Azaro PDF icon: a solid aqua page with a yellow fold, black italic A and red pixels flying off the corner, no black box. Drawn at every Windows size (16 to 48), sheets in `brand/compare-pdf-icon-*.png`
+3- Azaro Terminal icon: black window, aqua tab, yellow `>_` (5 plain in `brand/compare-terminal-icons.png`), drawn at every size too
+4- first icon ideas for Code, Repo, Tree, Media, Video Editor, Distro and Azaroify in `brand/compare-app-icons.png`
+5- exes ship as `Azaro Reader.exe` and `Azaro Terminal.exe` with the name inside the exe, rule 7 in CLAUDE.md, rule 6 says each app gets its own icon
+6- two new shades for icons only in `brand/palette.md`: dark aqua `#00A8A2` and dark yellow `#D9A400`
+7- committed in 3 commits on `azaro-pdf-v0.2` (`d34938f` brand, `0449d87` PDF, `50d3e2a` Terminal), not pushed
+
+### State
+a- nothing uncommitted, nothing pushed
+b- the Terminal commit has Terminal code from another session (draw.rs, layout.rs, pane.rs and more)
+c- CLAUDE.md (rules 6 and 7) is excluded from git on this machine
+d- copying into `dist` under the new name is by hand, cargo doesn't do it
+e- brand PRD still says "No logo is fixed yet"
+
+### Next
+1- push and merge `azaro-pdf-v0.2` into main
+2- pick icons for the other apps, Repo and terminal 4 need real work
+3- title bar icon may look soft, load the 20 px size for it in viewer.rs and main.rs
+4- update the brand PRD logo section
+
 ## 29 Nov 2026, PDF reader stop
 
 ### Done

@@ -8,10 +8,16 @@ mod layout;
 mod osc;
 mod pane;
 mod platform;
+mod procmem;
+mod settings;
+mod stats;
+mod status;
 
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, WindowSize};
 use alacritty_terminal::grid::Scroll;
@@ -21,21 +27,27 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::Rgb;
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{UserAttentionType, Window, WindowId};
 
-use draw::{Canvas, NoteRow, SideItem};
+use draw::{Canvas, Icon, NoteRow, SideItem};
 use layout::{Node, Rect};
 use pane::{Pane, Size, UserEvent};
+use settings::Settings;
+use status::Status;
 
 const FONT_PX: f32 = 15.0;
 const PAD: f32 = 6.0;
 const SIDE_COLS: i32 = 26;
 const MAX_NOTES: usize = 100;
 const TITLE: &str = "Azaro Terminal";
+/// At most 60 frames a second, however fast agents print
+const FRAME: Duration = Duration::from_millis(16);
+const MEM_EVERY: Duration = Duration::from_secs(5);
+const STATS_EVERY: Duration = Duration::from_secs(2);
 
 struct Workspace {
     name: Option<String>,
@@ -61,13 +73,26 @@ struct App {
     spaces: Vec<Workspace>,
     active: usize,
     notes: Vec<Note>,
-    sidebar: bool,
     panel: bool,
+    settings_open: bool,
+    settings: Settings,
+    last_sound: Option<Instant>,
     renaming: Option<String>,
     mods: ModifiersState,
     mouse: PhysicalPosition<f64>,
     selecting: Option<usize>,
     focused: bool,
+    occluded: bool,
+    /// Panes whose pixels changed since the last frame; everything else keeps last frame's pixels.
+    dirty: HashSet<usize>,
+    dirty_all: Cell<bool>,
+    draw_pending: Cell<bool>,
+    last_draw: Instant,
+    surface_size: (u32, u32),
+    next_mem: Instant,
+    stats: Option<stats::Stats>,
+    stats_reader: stats::Reader,
+    next_stats: Instant,
 }
 
 fn main() {
@@ -94,13 +119,26 @@ fn main() {
         spaces: Vec::new(),
         active: 0,
         notes: Vec::new(),
-        sidebar: true,
         panel: false,
+        settings_open: false,
+        settings: Settings::load(),
+        last_sound: None,
         renaming: None,
         mods: ModifiersState::empty(),
         mouse: PhysicalPosition::new(0.0, 0.0),
         selecting: None,
-        focused: true,
+        // winit reports focus when the window gets it; a window opened in the background never does
+        focused: false,
+        occluded: false,
+        dirty: HashSet::new(),
+        dirty_all: Cell::new(true),
+        draw_pending: Cell::new(true),
+        last_draw: Instant::now(),
+        surface_size: (0, 0),
+        next_mem: Instant::now(),
+        stats: None,
+        stats_reader: stats::Reader::default(),
+        next_stats: Instant::now(),
     };
     if let Err(e) = el.run_app(&mut app) {
         eprintln!("{e}");
@@ -116,10 +154,25 @@ impl App {
         (PAD * self.scale()) as i32
     }
 
+    /// Everything gets drawn again at the next frame.
     fn redraw(&self) {
-        if let Some(w) = &self.window {
-            w.request_redraw();
-        }
+        self.dirty_all.set(true);
+        self.draw_pending.set(true);
+    }
+
+    /// Only this pane gets drawn again at the next frame.
+    fn mark(&mut self, id: usize) {
+        self.dirty.insert(id);
+        self.draw_pending.set(true);
+    }
+
+    fn visible(&self) -> bool {
+        let w = self.window_rect();
+        !self.occluded && w.w > 0 && w.h > 0
+    }
+
+    fn head(&self) -> i32 {
+        draw::header_h(self.fonts.cell_h as i32, self.pad())
     }
 
     fn window_rect(&self) -> Rect {
@@ -129,7 +182,7 @@ impl App {
 
     fn side_rect(&self) -> Option<Rect> {
         let w = SIDE_COLS * self.fonts.cell_w as i32 + 4 * self.pad();
-        self.sidebar.then(|| Rect { w, ..self.window_rect() })
+        self.settings.sidebar.then(|| Rect { w, ..self.window_rect() })
     }
 
     fn area(&self) -> Rect {
@@ -150,7 +203,7 @@ impl App {
         let pad = self.pad();
         Size {
             cols: ((r.w - 2 * pad).max(0) as usize / self.fonts.cell_w).max(2),
-            rows: ((r.h - 2 * pad).max(0) as usize / self.fonts.cell_h).max(1),
+            rows: ((r.h - self.head() - 2 * pad).max(0) as usize / self.fonts.cell_h).max(1),
         }
     }
 
@@ -280,6 +333,7 @@ impl App {
         self.spaces[si].focus = id;
         if let Some(p) = self.panes.get_mut(&id) {
             p.unread = false;
+            p.activity.seen();
         }
         for n in self.notes.iter_mut().filter(|n| n.pane == id) {
             n.read = true;
@@ -301,6 +355,9 @@ impl App {
             p.unread |= !looking;
         }
         self.notes.push(Note { pane: id, text, read: looking });
+        if !looking {
+            self.alert();
+        }
         if self.notes.len() > MAX_NOTES {
             self.notes.remove(0);
         }
@@ -318,11 +375,64 @@ impl App {
     }
 
     fn update_title(&self) {
-        let (Some(w), Some(p)) = (&self.window, self.focused_pane()) else { return };
-        w.set_title(if p.title.is_empty() { TITLE } else { &p.title });
+        let Some(w) = &self.window else { return };
+        let title = match (self.focused_pane().and_then(Pane::real_title), self.spaces.is_empty()) {
+            (Some(t), _) => t.to_string(),
+            (None, false) => format!("{TITLE} - {}", self.space_name(self.active)),
+            (None, true) => TITLE.to_string(),
+        };
+        w.set_title(&title);
     }
 
-    fn side_items(&self) -> Vec<SideItem> {
+    fn toggle_stats(&mut self) {
+        self.settings.stats = !self.settings.stats;
+        self.settings_changed();
+    }
+
+    fn settings_changed(&mut self) {
+        self.settings.save();
+        self.next_stats = Instant::now();
+        if !self.settings.stats {
+            // hidden stats cost nothing: the GPU counter query is closed until they're shown again
+            self.stats_reader = stats::Reader::default();
+            self.stats = None;
+        }
+        self.fit();
+        self.redraw();
+    }
+
+    fn alert(&mut self) {
+        // several agents finishing together make one sound, not a burst
+        let now = Instant::now();
+        if self.settings.sound && self.last_sound.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2)) {
+            self.last_sound = Some(now);
+            platform::alert_sound();
+        }
+    }
+
+    fn read_stats(&mut self) {
+        let own = procmem::process_bytes(std::process::id());
+        let agents = self.panes.values().filter_map(|p| p.mem).sum();
+        self.stats = Some(self.stats_reader.read(own, agents));
+        self.redraw();
+    }
+
+    fn read_mem(&mut self) {
+        let roots: Vec<u32> = self.panes.values().filter_map(|p| p.pid).collect();
+        let m = procmem::tree_bytes(&roots);
+        let mut changed = false;
+        for p in self.panes.values_mut() {
+            let mem = p.pid.and_then(|pid| m.get(&pid).copied());
+            // redraw only when the shown number changes, not on every few KB
+            changed |= mem.map(procmem::human) != p.mem.map(procmem::human);
+            p.mem = mem;
+        }
+        if changed {
+            self.redraw();
+        }
+    }
+
+    fn side_items(&self, now: Instant) -> Vec<SideItem> {
         (0..self.spaces.len())
             .map(|i| {
                 let ws = &self.spaces[i];
@@ -335,7 +445,7 @@ impl App {
                     detail,
                     note: self.notes.iter().rev().find(|n| ids.contains(&n.pane)).map(|n| n.text.clone()),
                     active: i == self.active,
-                    unread: ids.iter().any(|id| self.panes.get(id).is_some_and(|p| p.unread)),
+                    status: ids.iter().filter_map(|id| self.panes.get(id)).map(|p| p.activity.status(now, p.unread)).max().unwrap_or(Status::Idle),
                 }
             })
             .collect()
@@ -385,7 +495,7 @@ impl App {
         let pad = self.pad() as f64;
         let x = ((pos.x - r.x as f64 - pad) / self.fonts.cell_w as f64).max(0.0);
         let col = (x as usize).min(p.size.cols - 1);
-        let row = (((pos.y - r.y as f64 - pad) / self.fonts.cell_h as f64).max(0.0) as usize).min(p.size.rows - 1);
+        let row = (((pos.y - r.y as f64 - self.head() as f64 - pad) / self.fonts.cell_h as f64).max(0.0) as usize).min(p.size.rows - 1);
         let offset = p.term.lock().grid().display_offset() as i32;
         let side = if x.fract() < 0.5 { Side::Left } else { Side::Right };
         Some((Point::new(Line(row as i32 - offset), Column(col)), side))
@@ -425,17 +535,23 @@ impl App {
                 (KeyCode::BracketRight, _) if !self.spaces.is_empty() => self.show_space((self.active + 1) % self.spaces.len()),
                 (KeyCode::BracketLeft, _) if !self.spaces.is_empty() => self.show_space((self.active + self.spaces.len() - 1) % self.spaces.len()),
                 (KeyCode::KeyU, _) => self.jump_unread(),
+                (KeyCode::KeyS, _) => self.toggle_stats(),
                 (KeyCode::KeyI, _) => {
                     self.panel = !self.panel;
                     self.redraw();
                 }
                 (KeyCode::KeyB, _) => {
-                    self.sidebar = !self.sidebar;
-                    self.fit();
+                    self.settings.sidebar = !self.settings.sidebar;
+                    self.settings_changed();
+                }
+                (KeyCode::Comma, _) => {
+                    self.settings_open = !self.settings_open;
+                    self.panel = false;
+                    self.redraw();
                 }
                 (KeyCode::KeyR, _) => {
                     self.renaming = Some(self.spaces.get(self.active).and_then(|w| w.name.clone()).unwrap_or_default());
-                    self.sidebar = true;
+                    self.settings.sidebar = true;
                     self.fit();
                 }
                 (KeyCode::KeyC, _) => {
@@ -491,8 +607,9 @@ impl App {
         let key = &ev.logical_key;
         let (ctrl, shift) = (self.mods.control_key(), self.mods.shift_key());
         match key {
-            Key::Named(NamedKey::Escape) if self.panel => {
+            Key::Named(NamedKey::Escape) if self.panel || self.settings_open => {
                 self.panel = false;
+                self.settings_open = false;
                 return self.redraw();
             }
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => return self.paste(),
@@ -544,7 +661,7 @@ impl App {
         }
     }
 
-    fn click(&mut self, pressed: bool) {
+    fn click(&mut self, pressed: bool, el: &ActiveEventLoop) {
         if !pressed {
             if let Some(p) = self.selecting.take().and_then(|id| self.panes.get(&id)) {
                 let mut t = p.term.lock();
@@ -557,6 +674,20 @@ impl App {
         let (x, y) = (self.mouse.x, self.mouse.y);
         let pad = self.pad();
         let (cw, ch) = (self.fonts.cell_w as i32, self.fonts.cell_h as i32);
+        if self.settings_open {
+            let (bx, rows) = draw::settings_rects(settings::TOGGLES.len(), self.area(), cw, ch, pad);
+            if let Some(i) = rows.iter().position(|r| r.contains(x, y)) {
+                let v = (settings::TOGGLES[i].1)(&mut self.settings);
+                *v = !*v;
+                return self.settings_changed();
+            }
+            if bx.contains(x, y) {
+                return;
+            }
+            self.settings_open = false;
+            self.redraw();
+        }
+        let was_open = self.panel;
         if self.panel {
             let (bx, rows) = draw::panel_rects(self.notes.len(), self.area(), cw, ch, pad);
             self.panel = false;
@@ -569,8 +700,41 @@ impl App {
             }
         }
         if let Some(side) = self.side_rect().filter(|s| s.contains(x, y)) {
-            if let Some(i) = draw::side_rects(self.spaces.len(), side, ch, pad).iter().position(|r| r.contains(x, y)) {
+            let l = draw::side_layout(self.spaces.len(), self.active, side, ch, pad, self.settings.stats);
+            if l.hide.contains(x, y) {
+                self.settings.sidebar = false;
+                self.settings_changed();
+            } else if l.settings.contains(x, y) {
+                self.settings_open = true;
+                self.panel = false;
+                self.redraw();
+            } else if l.new.contains(x, y) {
+                self.new_workspace();
+            } else if l.stats_btn.contains(x, y) {
+                self.toggle_stats();
+            } else if l.notes.contains(x, y) {
+                self.panel = !was_open;
+                self.redraw();
+            } else if l.close.is_some_and(|c| c.contains(x, y)) {
+                self.close_workspace(el);
+            } else if let Some(i) = l.items.iter().position(|r| r.contains(x, y)) {
                 self.show_space(i);
+            }
+            return;
+        }
+        let head = self.head();
+        if let Some((id, r)) = self.pane_rects().into_iter().find(|(_, r)| Rect { h: head, ..*r }.contains(x, y)) {
+            let area = self.area();
+            if !self.settings.sidebar && r.x == area.x && r.y == area.y && draw::header_side_button(r, ch, pad).contains(x, y) {
+                self.settings.sidebar = true;
+                return self.settings_changed();
+            }
+            self.focus_pane(id);
+            match draw::header_buttons(r, ch, pad).iter().find(|(b, _)| b.contains(x, y)).map(|(_, i)| *i) {
+                Some(Icon::SplitRight) => self.split(false),
+                Some(Icon::SplitDown) => self.split(true),
+                Some(Icon::Close) => self.close_pane(id, el),
+                Some(Icon::Sidebar) | None => {}
             }
             return;
         }
@@ -589,36 +753,72 @@ impl App {
         let Some(w) = self.window.clone() else { return };
         let px = w.inner_size();
         let (Some(bw), Some(bh)) = (NonZeroU32::new(px.width), NonZeroU32::new(px.height)) else { return };
-        let items = self.side_items();
+        let now = Instant::now();
+        self.last_draw = now;
+        let mut full = self.dirty_all.replace(false) || self.panel || self.settings_open || (px.width, px.height) != self.surface_size;
+        self.surface_size = (px.width, px.height);
+        let dirty = std::mem::take(&mut self.dirty);
+        let items = self.side_items(now);
         let notes = if self.panel { self.note_rows() } else { Vec::new() };
-        let (side, area, rects, pad) = (self.side_rect(), self.area(), self.pane_rects(), self.pad());
+        let unread = self.notes.iter().filter(|n| !n.read).count();
+        let (side, area, rects, pad, head) = (self.side_rect(), self.area(), self.pane_rects(), self.pad(), self.head());
         let focus = self.focus_id();
-        let ring = (2.0 * self.scale()).round() as i32;
+        let ring = (3.0 * self.scale()).round() as i32;
+        let (done_rings, side_shown) = (self.settings.done_rings, self.settings.sidebar);
+        let toggles: Vec<(&str, bool)> = settings::TOGGLES.iter().map(|(l, f)| (*l, *f(&mut self.settings.clone()))).collect();
         let Some(surface) = self.surface.as_mut() else { return };
         if surface.resize(bw, bh).is_err() {
             return;
         }
         let Ok(mut buf) = surface.buffer_mut() else { return };
+        // a buffer that was never shown has no old pixels to keep
+        full |= buf.age() == 0;
         let mut cv = Canvas { buf: &mut buf, w: bw.get() as usize, h: bh.get() as usize };
-        // the area shows through the gaps between panes as the dividers
-        cv.rect(area, draw::BORDER);
-        if let Some(side) = side {
-            draw::sidebar(&mut cv, &mut self.fonts, side, pad, &items, self.renaming.as_deref());
+        if full {
+            // the area shows through the gaps between panes as the dividers
+            cv.rect(area, draw::BORDER);
+            if let Some(side) = side {
+                draw::sidebar(&mut cv, &mut self.fonts, side, pad, &items, self.renaming.as_deref(), unread, self.stats.as_ref(), self.settings.stats);
+            }
         }
+        let mut damage = Vec::new();
         for (id, r) in &rects {
             let Some(p) = self.panes.get(id) else { continue };
-            let is_focus = focus == Some(*id);
-            draw::pane(&mut cv, &mut self.fonts, p, *r, pad, self.focused && is_focus);
-            if p.unread {
-                cv.frame(*r, ring, draw::YELLOW);
-            } else if is_focus && rects.len() > 1 {
-                cv.frame(*r, 1, draw::DIM);
+            if !full && !dirty.contains(id) {
+                continue;
             }
+            let is_focus = focus == Some(*id);
+            let title = p.real_title().or(p.folder()).unwrap_or("Terminal");
+            let mem = p.mem.map(procmem::human);
+            let status = p.activity.status(now, p.unread);
+            let side_btn = !side_shown && r.x == area.x && r.y == area.y;
+            draw::header(&mut cv, &mut self.fonts, *r, pad, status, title, mem.as_deref(), is_focus, side_btn);
+            draw::pane(&mut cv, &mut self.fonts, p, Rect { y: r.y + head, h: r.h - head, ..*r }, pad, self.focused && is_focus);
+            if let Some(c) = draw::ring_color(status, done_rings) {
+                cv.frame(*r, ring, c);
+            }
+            damage.push(*r);
         }
         if self.panel {
             draw::panel(&mut cv, &mut self.fonts, area, pad, &notes);
         }
-        let _ = buf.present();
+        if self.settings_open {
+            draw::settings_panel(&mut cv, &mut self.fonts, area, pad, &toggles);
+        }
+        let damage: Vec<softbuffer::Rect> = damage
+            .iter()
+            .filter_map(|r| {
+                let (x, y) = (r.x.max(0), r.y.max(0));
+                Some(softbuffer::Rect {
+                    x: x as u32,
+                    y: y as u32,
+                    width: NonZeroU32::new((r.x + r.w).min(px.width as i32).saturating_sub(x) as u32)?,
+                    height: NonZeroU32::new((r.y + r.h).min(px.height as i32).saturating_sub(y) as u32)?,
+                })
+            })
+            .collect();
+        // a redraw Windows asked for with nothing changed still needs the old pixels shown
+        let _ = if full || damage.is_empty() { buf.present() } else { buf.present_with_damage(&damage) };
     }
 }
 
@@ -627,7 +827,16 @@ impl ApplicationHandler<UserEvent> for App {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes().with_title(TITLE).with_inner_size(LogicalSize::new(1200.0, 720.0));
+        // 1200 x 720, shrunk to fit and centred, so the bottom row never hides under the taskbar
+        let (mx, my, mw, mh) = el.primary_monitor().map(|m| {
+            let (p, s) = (m.position().to_logical::<f64>(m.scale_factor()), m.size().to_logical::<f64>(m.scale_factor()));
+            (p.x, p.y, s.width, s.height)
+        }).unwrap_or((0.0, 0.0, 1920.0, 1080.0));
+        let (w, h) = (1200.0f64.min(mw * 0.85), 720.0f64.min(mh * 0.72));
+        let attrs = Window::default_attributes()
+            .with_title(TITLE)
+            .with_inner_size(LogicalSize::new(w, h))
+            .with_position(LogicalPosition::new(mx + (mw - w) / 2.0, my + ((mh - h) / 2.0 - 40.0).max(0.0)));
         #[cfg(windows)]
         let attrs = {
             use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
@@ -652,6 +861,55 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let now = Instant::now();
+        let looking = if self.focused { self.focus_id() } else { None };
+        let (mut changed, mut finished) = (false, false);
+        for (id, p) in self.panes.iter_mut() {
+            let was = p.activity.status(now, p.unread);
+            if p.activity.tick(now, looking == Some(*id)) {
+                changed = true;
+                finished |= was != Status::Done && p.activity.status(now, p.unread) == Status::Done;
+            }
+        }
+        if changed {
+            self.redraw();
+        }
+        if finished && self.settings.done_rings {
+            self.alert();
+        }
+        // RAM is only read while someone can see it
+        if self.visible() && now >= self.next_mem {
+            self.read_mem();
+            self.next_mem = now + MEM_EVERY;
+        }
+        // PC stats are only read while the section is open and someone can see it
+        let stats_on = self.settings.stats && self.settings.sidebar && self.visible();
+        if stats_on && now >= self.next_stats {
+            self.read_stats();
+            self.next_stats = now + STATS_EVERY;
+        }
+        let mut wake = self.visible().then_some(self.next_mem);
+        if stats_on {
+            wake = Some(wake.map_or(self.next_stats, |w| w.min(self.next_stats)));
+        }
+        if self.draw_pending.get() {
+            let at = self.last_draw + FRAME;
+            if now >= at {
+                self.draw_pending.set(false);
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            } else {
+                wake = Some(wake.map_or(at, |w| w.min(at)));
+            }
+        }
+        for t in self.panes.values().filter_map(|p| p.activity.next_check()) {
+            wake = Some(wake.map_or(t, |w| w.min(t)));
+        }
+        el.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
+
     fn user_event(&mut self, el: &ActiveEventLoop, e: UserEvent) {
         match e {
             UserEvent::Osc(id, osc::Osc::Notify(text)) => self.notify(id, text),
@@ -664,10 +922,18 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Term(id, e) => {
                 let Some(p) = self.panes.get_mut(&id) else { return };
                 match e {
-                    // panes in hidden workspaces keep running but cost no drawing
-                    Event::Wakeup if self.spaces.get(self.active).is_some_and(|w| w.root.contains(id)) => self.redraw(),
+                    Event::Wakeup => {
+                        if p.activity.output(Instant::now()) {
+                            self.redraw();
+                        }
+                        // panes in hidden workspaces keep running but cost no drawing
+                        if self.spaces.get(self.active).is_some_and(|w| w.root.contains(id)) {
+                            self.mark(id);
+                        }
+                    }
                     Event::Title(t) => {
                         p.title = t;
+                        self.mark(id);
                         self.update_title();
                     }
                     Event::ResetTitle => {
@@ -675,7 +941,7 @@ impl ApplicationHandler<UserEvent> for App {
                         self.update_title();
                     }
                     Event::Bell => {
-                        let text = if p.title.is_empty() { "Bell".to_string() } else { p.title.clone() };
+                        let text = p.real_title().unwrap_or("Bell").to_string();
                         self.notify(id, text);
                     }
                     Event::ClipboardStore(_, s) => platform::set_clipboard(&s),
@@ -701,6 +967,10 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::Resized(_) => self.fit(),
+            WindowEvent::Occluded(o) => {
+                self.occluded = o;
+                self.redraw();
+            }
             WindowEvent::ScaleFactorChanged { .. } => self.set_zoom(self.zoom),
             WindowEvent::Focused(f) => {
                 self.focused = f;
@@ -728,11 +998,11 @@ impl ApplicationHandler<UserEvent> for App {
                         if let Some(s) = p.term.lock().selection.as_mut() {
                             s.update(pt, side);
                         }
-                        self.redraw();
+                        self.mark(id);
                     }
                 }
             }
-            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => self.click(state == ElementState::Pressed),
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => self.click(state == ElementState::Pressed, el),
             // right click copies a selection, or pastes when nothing is selected, like the Windows console
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
                 if let Some((id, _)) = self.pane_at(self.mouse) {

@@ -10,7 +10,7 @@ A light terminal emulator.
 
 ## Status
 
-v0.2: cmux style workspaces, split panes and notification rings, written from scratch in Rust. 1.2 MB exe, about 38 MB RAM with 4 panes
+v0.5: cmux style workspaces, split panes and notification rings, buttons, agent status, PC stats, sound and settings, written from scratch in Rust. 1.3 MB exe, about 31 MB RAM with 4 panes
 
 Build: `cargo build --release` (Rust 2024 edition). The exe lands in your cargo target folder, copy it to `dist/`
 
@@ -27,7 +27,8 @@ Ctrl+Shift stands in for cmux's Cmd
 | Ctrl+Shift+[ and ] | previous and next workspace |
 | Ctrl+Shift+R | rename workspace (Enter keeps, Esc cancels) |
 | Ctrl+Shift+Alt+W | close workspace |
-| Ctrl+Shift+B | show or hide the sidebar |
+| Ctrl+Shift+B | show or hide the sidebar (or the sidebar button at its top left, and in the top left pane while hidden) |
+| Ctrl+Shift+, | settings |
 | Ctrl+Shift+D | split right |
 | Ctrl+Shift+Alt+D | split down |
 | Ctrl+Shift+W | close pane |
@@ -35,11 +36,41 @@ Ctrl+Shift stands in for cmux's Cmd
 | Ctrl+Shift+H J K L | move the divider left, down, up, right |
 | Ctrl+Shift+U | jump to the newest unread notification |
 | Ctrl+Shift+I | notification panel (click one to jump, Esc closes) |
+| Ctrl+Shift+S | show or hide PC stats |
 | Ctrl+C, Ctrl+Shift+C | copy (Ctrl+C only when text is selected) |
 | Ctrl+V, Ctrl+Shift+V, Shift+Insert | paste |
 | right click | copy a selection, or paste |
 | Ctrl+= Ctrl+- Ctrl+0 | zoom |
 | Shift+PageUp and PageDown | scroll |
+
+## Buttons
+
+Each pane has a header with its status dot, title, the RAM of its programs (a Claude session plus its MCP servers, read every 5 seconds while the window shows) and buttons to split right, split down and close. The sidebar has `+ New workspace` at the top, a close button on the active workspace and `Notifications` at the bottom
+
+## PC stats
+
+The bottom of the sidebar shows CPU, GPU and RAM as rings, and a pie of where the RAM goes: Azaro itself, the shells and agents in its panes, other apps and free. GPU is the busiest GPU's 3D engine from Windows' own counters, like Task Manager, so no vendor tool runs. It reads every 2 seconds only while the section is open and the window shows, and hiding it closes the counters
+
+## Agent status
+
+Every pane gets a status dot, and each workspace in the sidebar shows its most urgent one. It works for any agent, not only Claude
+
+| Dot | Means |
+|---|---|
+| aqua | working: printed something in the last 2 seconds |
+| yellow | needs you: sent a notification you haven't seen |
+| green | done: worked for 3 seconds or more, then went quiet while you looked elsewhere |
+| grey | idle |
+
+Only panes that change get drawn again, at most 60 times a second, and panes in hidden workspaces aren't drawn at all, so 4 busy agents don't slow the window down
+
+## Rings and sound
+
+A yellow ring means a pane needs you (it sent a notification or rang the bell). A green ring means an agent worked for 3 seconds or more and then went quiet while you looked elsewhere, which is how Claude finishing or stopping to ask shows up with no setup. Rings clear when you click or focus the pane. Each ring also plays the Windows notification sound, at most once every 2 seconds
+
+## Settings
+
+Sound, green rings, PC stats and the sidebar can be turned on or off in Settings. They're saved in `azaro-terminal-data/settings.txt` next to the exe, never in a profile folder on C. The panel shows the colour palette, editing it comes later
 
 ## Notifications
 

@@ -1,6 +1,7 @@
 //! The monospace font, its cell size, and a cache of glyphs drawn once as alpha masks.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
 use ttf_parser::{Face, OutlineBuilder, Tag};
 
@@ -11,7 +12,7 @@ pub struct Glyph {
 }
 
 struct FontFile {
-    data: Vec<u8>,
+    data: Rc<Vec<u8>>,
     /// Bold comes from the variable weight axis instead of a separate file.
     bold_axis: bool,
 }
@@ -19,7 +20,8 @@ struct FontFile {
 pub struct Fonts {
     regular: FontFile,
     bold: FontFile,
-    fallback: Vec<FontFile>,
+    /// Fallback paths, each read only when a letter first needs it.
+    fallback: Vec<(String, Option<FontFile>)>,
     pub size: f32,
     pub cell_w: usize,
     pub cell_h: usize,
@@ -40,17 +42,17 @@ impl Fonts {
             ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf".into(), Some("/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf".into())),
         ];
         let (regular, bold) = pairs.iter().find_map(|(r, b)| {
-            let data = read(r)?;
+            let data = Rc::new(read(r)?);
             let bold = match b.as_deref().and_then(read) {
-                Some(d) => FontFile { data: d, bold_axis: false },
+                Some(d) => FontFile { data: Rc::new(d), bold_axis: false },
                 None => FontFile { data: data.clone(), bold_axis: true },
             };
             Some((FontFile { data, bold_axis: false }, bold))
         })?;
         // Braille spinners, arrows and symbols that agents print but code fonts often lack
         let fallback = [win.clone() + "seguisym.ttf", win + "segoeui.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".into()]
-            .iter()
-            .filter_map(|p| read(p).map(|data| FontFile { data, bold_axis: false }))
+            .into_iter()
+            .map(|p| (p, None))
             .collect();
         let mut f = Fonts { regular, bold, fallback, size, cell_w: 1, cell_h: 1, baseline: 0.0, cache: HashMap::new() };
         f.set_size(size);
@@ -72,10 +74,19 @@ impl Fonts {
     pub fn glyph(&mut self, c: char, bold: bool, wide: bool) -> Option<&Glyph> {
         if !self.cache.contains_key(&(c, bold, wide)) {
             let w = self.cell_w * if wide { 2 } else { 1 };
+            let (size, h, base) = (self.size, self.cell_h, self.baseline);
             let main = if bold { &self.bold } else { &self.regular };
-            let g = std::iter::once(main)
-                .chain(&self.fallback)
-                .find_map(|f| draw(f, bold && f.bold_axis, c, self.size, w, self.cell_h, self.baseline));
+            let mut g = draw(main, main.bold_axis, c, size, w, h, base);
+            for (path, font) in &mut self.fallback {
+                if g.is_some() {
+                    break;
+                }
+                if font.is_none() {
+                    // an empty file marks a missing font so it isn't read again
+                    *font = Some(FontFile { data: Rc::new(read(path).unwrap_or_default()), bold_axis: false });
+                }
+                g = font.as_ref().and_then(|f| draw(f, false, c, size, w, h, base));
+            }
             self.cache.insert((c, bold, wide), g);
         }
         self.cache.get(&(c, bold, wide)).and_then(Option::as_ref)

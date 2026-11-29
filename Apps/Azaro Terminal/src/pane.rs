@@ -16,6 +16,7 @@ use polling::{Event as PollEvent, PollMode, Poller};
 use winit::event_loop::EventLoopProxy;
 
 use crate::osc;
+use crate::status::Activity;
 
 pub enum UserEvent {
     Term(usize, Event),
@@ -106,6 +107,10 @@ pub struct Pane {
     pub cwd: Option<String>,
     pub branch: Option<String>,
     pub unread: bool,
+    /// The shell's process id, the root of the tree whose RAM the header shows.
+    pub pid: Option<u32>,
+    pub mem: Option<u64>,
+    pub activity: Activity,
 }
 
 /// PowerShell with a prompt hook that reports the folder (OSC 9;9) after every command.
@@ -137,13 +142,17 @@ impl Pane {
         // 5000 lines of scrollback: each line is a row of 24 byte cells, so this caps a wide pane near 15 MB
         let config = Config { scrolling_history: 5000, ..Default::default() };
         let term = Arc::new(FairMutex::new(Term::new(config, &size, proxy.clone())));
+        #[cfg(windows)]
+        let pid = pty.child_watcher().pid().map(|p| p.get());
+        #[cfg(not(windows))]
+        let pid = Some(pty.child().id());
         let tee = Tee { pty, scan: osc::Scanner::default(), proxy: proxy.clone() };
         let lp = PtyLoop::new(term.clone(), proxy, tee, true, false).map_err(|e| e.to_string())?;
         let pty = Notifier(lp.channel());
         lp.spawn();
         let cwd = cwd.map(str::to_string);
         let branch = cwd.as_deref().and_then(git_branch);
-        Ok(Pane { term, pty, size, title: String::new(), cwd, branch, unread: false })
+        Ok(Pane { term, pty, size, title: String::new(), cwd, branch, unread: false, pid, mem: None, activity: Activity::default() })
     }
 
     pub fn send(&self, bytes: impl Into<Cow<'static, [u8]>>) {
@@ -153,6 +162,7 @@ impl Pane {
     pub fn resize(&mut self, size: Size, ws: WindowSize) {
         if size != self.size {
             self.size = size;
+            self.activity.resized(std::time::Instant::now());
             self.term.lock().resize(size);
             self.pty.on_resize(ws);
         }
@@ -161,6 +171,11 @@ impl Pane {
     pub fn set_cwd(&mut self, cwd: String) {
         self.branch = git_branch(&cwd);
         self.cwd = Some(cwd);
+    }
+
+    /// The program's own title. Windows gives a new console its exe path as title, which says nothing.
+    pub fn real_title(&self) -> Option<&str> {
+        Some(self.title.as_str()).filter(|t| !t.is_empty() && !t.to_ascii_lowercase().ends_with(".exe"))
     }
 
     /// The folder's last part, for the sidebar.
