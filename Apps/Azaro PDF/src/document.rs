@@ -32,6 +32,8 @@ pub struct Page {
     pub dict: Dict,
     pub media_box: [f64; 4],
     pub rotate: i64,
+    /// object number and generation of the page dictionary, needed to update it on save
+    pub obj: Option<(u32, u16)>,
 }
 
 impl Document {
@@ -487,6 +489,7 @@ impl Document {
         let pages = self.dict_get(root.as_dict()?, "Pages");
         let mut inherited = Dict::new();
         let mut node = pages;
+        let mut obj: Option<(u32, u16)> = None;
         let mut remaining = index;
         for _ in 0..64 {
             let d = node.as_dict()?.clone();
@@ -513,10 +516,11 @@ impl Document {
                         })
                         .unwrap_or([0.0, 0.0, 612.0, 792.0]);
                     let rotate = self.dict_get(&dict, "Rotate").as_i64().unwrap_or(0).rem_euclid(360);
-                    return Some(Page { index, dict, media_box, rotate });
+                    return Some(Page { index, dict, media_box, rotate, obj });
                 }
             };
             let mut next = None;
+            let mut next_obj = None;
             for k in kids {
                 let kd = self.resolve(&k);
                 let Some(kdd) = kd.as_dict() else { continue };
@@ -531,11 +535,13 @@ impl Document {
                 };
                 if remaining < count {
                     next = Some(kd);
+                    next_obj = match k { Obj::Ref(n, g) => Some((n, g)), _ => None };
                     break;
                 }
                 remaining -= count;
             }
             node = next?;
+            obj = next_obj;
         }
         None
     }

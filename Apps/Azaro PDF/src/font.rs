@@ -1,6 +1,7 @@
 //! PDF fonts: widths, encodings and glyph lookup for embedded TrueType and
-//! OpenType fonts (simple fonts and Type0/CID fonts). Type1 and bare CFF
-//! come later; until then those fonts advance correctly but draw nothing.
+//! OpenType fonts (simple fonts and Type0/CID fonts). Fonts that are not
+//! embedded, and embedded Type1 and bare CFF until they get their own
+//! outlines, are drawn with a matching system font.
 
 use crate::document::Document;
 use crate::object::{Dict, Obj};
@@ -9,6 +10,8 @@ use ttf_parser::{Face, GlyphId};
 
 pub struct Font {
     pub data: Option<Vec<u8>>,
+    /// bare CFF program (FontFile3 /Type1C or /CIDFontType0C)
+    pub cff: Option<Vec<u8>>,
     pub cid: bool,
     widths: HashMap<u32, f64>,
     default_width: f64,
@@ -16,6 +19,159 @@ pub struct Font {
     names: HashMap<u8, String>,
     base: [char; 256],
     cid_to_gid: Option<Vec<u8>>,
+    /// code -> text from the /ToUnicode CMap
+    to_unicode: HashMap<u32, String>,
+    /// symbolic simple font without /Encoding: codes index the font's own (3,0) or (1,0) cmap
+    symbolic: bool,
+}
+
+/// PDF 9.6.6.4: a code looked up directly in the (3,0) symbol cmap (also at 0xF000 + code)
+/// or the (1,0) Mac cmap. ttf-parser's glyph_index only searches Unicode cmaps.
+fn raw_cmap(face: &Face, code: u32) -> Option<GlyphId> {
+    for st in face.tables().cmap?.subtables {
+        let g = match (st.platform_id, st.encoding_id) {
+            (ttf_parser::PlatformId::Windows, 0) => st.glyph_index(code).or_else(|| st.glyph_index(0xF000 + code)),
+            (ttf_parser::PlatformId::Macintosh, 0) => st.glyph_index(code),
+            _ => None,
+        };
+        if let Some(g) = g.filter(|g| g.0 != 0) {
+            return Some(g);
+        }
+    }
+    None
+}
+
+/// Reads bfchar and bfrange entries of a ToUnicode CMap. Destinations are UTF-16BE;
+/// a range either counts up from one destination or lists one destination per code.
+fn parse_to_unicode(data: &[u8]) -> HashMap<u32, String> {
+    use crate::object::Parser;
+    let code = |b: &[u8]| b.iter().fold(0u32, |a, &x| a << 8 | x as u32);
+    let text = |b: &[u8]| String::from_utf16_lossy(&b.chunks(2).map(|c| (c[0] as u16) << 8 | *c.get(1).unwrap_or(&0) as u16).collect::<Vec<_>>());
+    let mut out = HashMap::new();
+    let mut p = Parser::new(data, 0, false);
+    let mut mode = 0; // 1 bfchar, 2 bfrange
+    let mut ops: Vec<Obj> = Vec::new();
+    while !p.at_end() {
+        let Some(o) = p.parse_object() else { break };
+        match o {
+            Obj::Op(op) => {
+                match op.as_str() {
+                    "beginbfchar" => mode = 1,
+                    "beginbfrange" => mode = 2,
+                    "endbfchar" | "endbfrange" => mode = 0,
+                    _ => {}
+                }
+                ops.clear();
+            }
+            o if mode == 1 => {
+                ops.push(o);
+                if let [Obj::Str(src), Obj::Str(dst)] = &ops[..] {
+                    out.insert(code(src), text(dst));
+                }
+                if ops.len() >= 2 {
+                    ops.clear();
+                }
+            }
+            o if mode == 2 => {
+                ops.push(o);
+                if ops.len() == 3 {
+                    if let (Obj::Str(lo), Obj::Str(hi)) = (&ops[0], &ops[1]) {
+                        let (lo, hi) = (code(lo), code(hi).min(code(lo) + 65535));
+                        match &ops[2] {
+                            Obj::Str(d) if !d.is_empty() => {
+                                let mut u: Vec<u16> = d.chunks(2).map(|c| (c[0] as u16) << 8 | *c.get(1).unwrap_or(&0) as u16).collect();
+                                for c in lo..=hi {
+                                    out.insert(c, String::from_utf16_lossy(&u));
+                                    if let Some(last) = u.last_mut() {
+                                        *last = last.wrapping_add(1);
+                                    }
+                                }
+                            }
+                            Obj::Array(list) => {
+                                for (k, d) in list.iter().enumerate() {
+                                    if let Obj::Str(d) = d {
+                                        out.insert(lo + k as u32, text(d));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    ops.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Adobe glyph name of a character, for the Latin set WinAnsi covers.
+fn glyph_name(c: char) -> Option<String> {
+    if c.is_ascii_alphabetic() {
+        return Some(c.to_string());
+    }
+    let n = match c {
+        '0' => "zero", '1' => "one", '2' => "two", '3' => "three", '4' => "four",
+        '5' => "five", '6' => "six", '7' => "seven", '8' => "eight", '9' => "nine",
+        ' ' => "space", '.' => "period", ',' => "comma", ':' => "colon", ';' => "semicolon",
+        '-' => "hyphen", '\'' => "quotesingle", '"' => "quotedbl", '(' => "parenleft", ')' => "parenright",
+        '/' => "slash", '\\' => "backslash", '@' => "at", '&' => "ampersand", '!' => "exclam",
+        '?' => "question", '#' => "numbersign", '$' => "dollar", '%' => "percent", '*' => "asterisk",
+        '+' => "plus", '=' => "equal", '<' => "less", '>' => "greater", '[' => "bracketleft",
+        ']' => "bracketright", '{' => "braceleft", '}' => "braceright", '_' => "underscore", '|' => "bar",
+        '~' => "asciitilde", '^' => "asciicircum", '`' => "grave",
+        '\u{2019}' => "quoteright", '\u{2018}' => "quoteleft", '\u{201C}' => "quotedblleft", '\u{201D}' => "quotedblright",
+        '\u{2013}' => "endash", '\u{2014}' => "emdash", '\u{2022}' => "bullet", '\u{2026}' => "ellipsis",
+        '\u{A9}' => "copyright", '\u{AE}' => "registered", '\u{B0}' => "degree", '\u{B1}' => "plusminus",
+        '\u{D7}' => "multiply", '\u{B5}' => "mu", '\u{A7}' => "section", '\u{B6}' => "paragraph",
+        _ => return None,
+    };
+    Some(n.to_string())
+}
+
+/// Text for a glyph name: single letters, uniXXXX, and the names common in Latin text.
+fn name_to_text(n: &str) -> Option<String> {
+    if n.chars().count() == 1 {
+        return Some(n.to_string());
+    }
+    if let Some(c) = n.strip_prefix("uni").and_then(|h| u32::from_str_radix(&h[..h.len().min(4)], 16).ok()).and_then(char::from_u32) {
+        return Some(c.to_string());
+    }
+    let s = match n.split('.').next().unwrap_or(n) {
+        "space" => " ",
+        "period" => ".",
+        "comma" => ",",
+        "colon" => ":",
+        "semicolon" => ";",
+        "hyphen" | "minus" => "-",
+        "endash" => "\u{2013}",
+        "emdash" => "\u{2014}",
+        "quoteright" | "quotesingle" => "'",
+        "quoteleft" => "\u{2018}",
+        "quotedblleft" => "\u{201C}",
+        "quotedblright" => "\u{201D}",
+        "parenleft" => "(",
+        "parenright" => ")",
+        "slash" => "/",
+        "fi" => "fi",
+        "fl" => "fl",
+        "ff" => "ff",
+        "ffi" => "ffi",
+        "bullet" => "\u{2022}",
+        "zero" => "0",
+        "one" => "1",
+        "two" => "2",
+        "three" => "3",
+        "four" => "4",
+        "five" => "5",
+        "six" => "6",
+        "seven" => "7",
+        "eight" => "8",
+        "nine" => "9",
+        _ => return None,
+    };
+    Some(s.to_string())
 }
 
 const CP1252_HIGH: [u32; 32] = [
@@ -45,6 +201,7 @@ impl Font {
         let mut base = win_ansi();
         let mut cid_to_gid = None;
         let mut data = None;
+        let mut cff = None;
 
         let mut desc_owner = fd.clone();
         if cid {
@@ -120,13 +277,34 @@ impl Font {
                 data = Some(doc.decode(&s).data);
             } else if let Obj::Stream(s) = doc.dict_get(fdesc, "FontFile3") {
                 let d = doc.decode(&s).data;
-                // only full OpenType/sfnt wrappers are usable for now
                 if d.starts_with(b"OTTO") || d.starts_with(&[0, 1, 0, 0]) || d.starts_with(b"true") {
                     data = Some(d);
+                } else if ttf_parser::cff::Table::parse(&d).is_some() {
+                    cff = Some(d);
                 }
             }
         }
-        Font { data, cid, widths, default_width, names, base, cid_to_gid }
+        let flags = doc.dict_get(&desc_owner, "FontDescriptor").as_dict().and_then(|d| doc.dict_get(d, "Flags").as_i64()).unwrap_or(0);
+        if data.is_none() && cff.is_none() && !cid {
+            data = system_font(doc.dict_get(fd, "BaseFont").as_name().unwrap_or(""), flags);
+        }
+        let to_unicode = match doc.dict_get(fd, "ToUnicode") {
+            Obj::Stream(s) => parse_to_unicode(&doc.decode(&s).data),
+            _ => HashMap::new(),
+        };
+        let symbolic = !cid && flags & 4 != 0 && matches!(doc.dict_get(fd, "Encoding"), Obj::Null);
+        let mut f = Font { data, cff, cid, symbolic, widths, default_width, names, base, cid_to_gid, to_unicode };
+        // the standard 14 fonts usually come without /Widths: take them from the stand-in font
+        if f.widths.is_empty() && !f.cid {
+            if let Some(face) = f.data.as_deref().and_then(|d| Face::parse(d, 0).ok()) {
+                let upem = face.units_per_em().max(1) as f64;
+                let w: HashMap<u32, f64> = (0..256u32)
+                    .filter_map(|c| f.glyph(&face, c).and_then(|g| face.glyph_hor_advance(g)).map(|a| (c, a as f64 * 1000.0 / upem)))
+                    .collect();
+                f.widths = w;
+            }
+        }
+        f
     }
 
     /// Split a string operand into (code, advance-width in 1/1000 em, is_space).
@@ -137,6 +315,37 @@ impl Font {
             let w = self.widths.get(&code).copied().unwrap_or(self.default_width);
             (code, w, !self.cid && code == 32)
         })
+    }
+
+    /// The text a code stands for, for search and selection.
+    pub fn unicode(&self, code: u32) -> Option<String> {
+        if let Some(s) = self.to_unicode.get(&code) {
+            return Some(s.clone());
+        }
+        if self.cid {
+            return None;
+        }
+        if let Some(t) = self.names.get(&(code as u8)).and_then(|n| name_to_text(n)) {
+            return Some(t);
+        }
+        let c = self.base[(code & 0xff) as usize];
+        (c != '\0').then(|| c.to_string())
+    }
+
+    /// Glyph in a bare CFF font: CID fonts use the code as glyph id, simple fonts go by
+    /// the /Differences glyph name first, then the font's own encoding.
+    pub fn cff_glyph(&self, cff: &ttf_parser::cff::Table, code: u32) -> Option<GlyphId> {
+        if self.cid {
+            return Some(GlyphId(code as u16));
+        }
+        // the PDF encoding wins over the font's built in one, so go code -> character -> glyph name
+        let by_base = || glyph_name(self.base[(code & 0xff) as usize]).and_then(|n| cff.glyph_index_by_name(&n));
+        self.names
+            .get(&(code as u8))
+            .and_then(|n| cff.glyph_index_by_name(n))
+            .or_else(by_base)
+            .or_else(|| cff.glyph_index(code as u8))
+            .filter(|g| g.0 != 0)
     }
 
     pub fn glyph(&self, face: &Face, code: u32) -> Option<GlyphId> {
@@ -161,13 +370,65 @@ impl Font {
                 }
             }
         }
+        if self.symbolic {
+            if let Some(g) = raw_cmap(face, code) {
+                return Some(g);
+            }
+        }
         let ch = self.base[c as usize];
         if let Some(g) = face.glyph_index(ch) {
             return Some(g);
         }
-        // symbolic fonts: private-use range, then raw code
-        char::from_u32(0xF000 + code).and_then(|u| face.glyph_index(u)).or_else(|| char::from_u32(code).and_then(|u| face.glyph_index(u)))
+        // symbolic fonts: private-use range, then raw code, then the non-Unicode cmaps
+        char::from_u32(0xF000 + code)
+            .and_then(|u| face.glyph_index(u))
+            .or_else(|| char::from_u32(code).and_then(|u| face.glyph_index(u)))
+            .or_else(|| raw_cmap(face, code))
     }
+}
+
+/// A system font standing in for `base`. The Windows core fonts and the Liberation
+/// fonts share the advance widths of Times, Helvetica and Courier, so text keeps its layout.
+/// shortcut: the file is read again for every page render, add a small shared cache if profiling shows it.
+fn system_font(base: &str, flags: i64) -> Option<Vec<u8>> {
+    let name = base.split_once('+').map(|(_, n)| n).unwrap_or(base).to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
+    let bold = has(&["bold", "black", "heavy", "semibold", "demi"]) || flags & (1 << 18) != 0;
+    let italic = has(&["italic", "oblique"]) || flags & 64 != 0;
+    let sans_name = has(&["sans", "arial", "helvetica"]);
+    let family = if has(&["symbol"]) {
+        "symbol"
+    } else if has(&["courier", "mono"]) || flags & 1 != 0 {
+        "mono"
+    } else if !sans_name && (has(&["times", "roman", "georgia", "garamond", "cambria", "minion", "serif"]) || flags & 2 != 0) {
+        "serif"
+    } else {
+        "sans"
+    };
+    let style = match (bold, italic) {
+        (true, true) => 3,
+        (true, false) => 1,
+        (false, true) => 2,
+        _ => 0,
+    };
+    let win = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()) + "\\Fonts\\";
+    let win_files: [&str; 4] = match family {
+        "symbol" => ["symbol.ttf"; 4],
+        "mono" => ["cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf"],
+        "serif" => ["times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf"],
+        _ => ["arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"],
+    };
+    let lib = match family {
+        "mono" => "LiberationMono",
+        "serif" => "LiberationSerif",
+        _ => "LiberationSans",
+    };
+    let lib_style = ["Regular", "Bold", "Italic", "BoldItalic"][style];
+    let mut paths = vec![win.clone() + win_files[style], win + win_files[0]];
+    for dir in ["/usr/share/fonts/truetype/liberation/", "/usr/share/fonts/liberation/", "/usr/share/fonts/truetype/liberation2/", "/usr/share/fonts/liberation-fonts/"] {
+        paths.push(format!("{dir}{lib}-{lib_style}.ttf"));
+    }
+    paths.iter().find_map(|p| std::fs::read(p).ok())
 }
 
 fn encoding_by_name(n: &str) -> [char; 256] {

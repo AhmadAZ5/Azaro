@@ -12,7 +12,13 @@ A very light PDF and HTML reader and editor (also called Azaro Reader).
 
 ## Status
 
-Early development. The PDF object parser is started. The full design plan is written.
+Version 0.2, early but usable on Windows: tabs, thumbnails, search, session restore, and edits (highlight, underline, strike out, ink, boxes, ellipses, sticky notes) saved into the PDF so other readers show them. The engine draws vector graphics, TrueType and CFF text, system font stand-ins for fonts that are not embedded, and JPEG and Flate images. Black and white fax style scans (CCITT) are not supported yet.
+
+Shortcuts: Ctrl+O open, Ctrl+W close tab, Ctrl+Tab switch tab, Ctrl+F search (Enter or F3 next, Shift+Enter previous), Ctrl+G go to page, Ctrl+Z and Ctrl+Y undo and redo, Ctrl+S save edits, Ctrl+Shift+S save a copy, Ctrl+0, 1, 2 fit page, 100%, fit width, Esc back to the select tool.
+
+Settings (open tabs) live in `azaro-reader-data` next to the exe.
+
+Build: `cargo build --release`, then run `azaro-reader.exe file.pdf` or drop a PDF on the window. `azaro-reader --png file.pdf 1 out.png` renders one page without a window.
 
 ## Principles
 

@@ -1,21 +1,45 @@
 //! Content stream interpreter and vector renderer (paths, colours, clips,
-//! transparency constants, form XObjects). Text and images come next.
+//! transparency constants, blend modes, form XObjects), text, images and
+//! annotation appearances. A text-only mode records glyph boxes for search.
 
 use crate::document::{Document, Page};
-use crate::object::{Dict, Obj, Parser};
+use crate::object::{Dict, Obj, Parser, Stream};
 use crate::font::Font;
+use crate::text::Glyph;
 use std::collections::HashMap;
 use std::rc::Rc;
 use tiny_skia::{
-    FillRule, LineCap, LineJoin, Mask, Paint, PathBuilder, Pixmap, Stroke, StrokeDash, Transform,
+    BlendMode, FillRule, FilterQuality, LineCap, LineJoin, Mask, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, StrokeDash, Transform,
 };
 
-type M = [f64; 6]; // PDF matrix: x' = a x + c y + e, y' = b x + d y + f
+pub type M = [f64; 6]; // PDF matrix: x' = a x + c y + e, y' = b x + d y + f
 
-const IDENT: M = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+pub const IDENT: M = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+/// An annotation appearance to draw on top of a page: a form XObject placed on `rect`.
+pub struct Appearance {
+    pub data: Vec<u8>,
+    pub res: Dict,
+    pub bbox: [f64; 4],
+    pub matrix: M,
+    pub rect: [f64; 4],
+}
+
+pub fn invert(m: &M) -> M {
+    let det = m[0] * m[3] - m[1] * m[2];
+    if det.abs() < 1e-12 {
+        return IDENT;
+    }
+    let (a, b, c, d) = (m[3] / det, -m[1] / det, -m[2] / det, m[0] / det);
+    [a, b, c, d, -(m[4] * a + m[5] * c), -(m[4] * b + m[5] * d)]
+}
+
+pub fn apply(m: &M, x: f64, y: f64) -> (f64, f64) {
+    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+}
 
 /// `m` applied first, then `n`.
-fn mul(m: &M, n: &M) -> M {
+pub fn mul(m: &M, n: &M) -> M {
     [
         m[0] * n[0] + m[1] * n[2],
         m[0] * n[1] + m[1] * n[3],
@@ -58,11 +82,13 @@ struct Gs {
     miter: f32,
     dash: Option<(Vec<f32>, f32)>,
     clip: Option<Rc<Mask>>,
+    blend: BlendMode,
 }
 
 impl Gs {
     fn new(ctm: M) -> Gs {
         Gs {
+            blend: BlendMode::SourceOver,
             ctm,
             fill: [0.0; 3],
             stroke: [0.0; 3],
@@ -83,6 +109,8 @@ struct Ctx<'a> {
     pm: Pixmap,
     scale: f64,
     fonts: HashMap<u32, Rc<Font>>,
+    /// text-only mode: glyph boxes are collected here and nothing is painted
+    text: Option<Vec<Glyph>>,
 }
 
 #[derive(Default)]
@@ -110,28 +138,62 @@ impl ttf_parser::OutlineBuilder for Outline {
 
 fn show(cx: &mut Ctx, gs: &Gs, t: &mut Text, s: &[u8]) {
     let Some(font) = t.font.clone() else { return };
+    if cx.text.is_some() {
+        for (code, w, space) in font.decode(s) {
+            // glyph box in glyph space: advance wide, from descender (-200) to ascender (800)
+            let trm = mul(&mul(&[t.fs * t.th / 1000.0, 0.0, 0.0, t.fs / 1000.0, 0.0, t.rise], &t.tm), &gs.ctm);
+            let pts = [apply(&trm, 0.0, -200.0), apply(&trm, w, -200.0), apply(&trm, 0.0, 800.0), apply(&trm, w, 800.0)];
+            let (x0, x1) = pts.iter().fold((f64::MAX, f64::MIN), |a, p| (a.0.min(p.0), a.1.max(p.0)));
+            let (y0, y1) = pts.iter().fold((f64::MAX, f64::MIN), |a, p| (a.0.min(p.1), a.1.max(p.1)));
+            if let Some(u) = font.unicode(code) {
+                let n = u.chars().count().max(1) as f64;
+                for (k, ch) in u.chars().enumerate() {
+                    let (a, b) = (x0 + (x1 - x0) * k as f64 / n, x0 + (x1 - x0) * (k + 1) as f64 / n);
+                    cx.text.as_mut().unwrap().push(Glyph { ch, r: [a as f32, y0 as f32, b as f32, y1 as f32] });
+                }
+            }
+            let tx = (w / 1000.0 * t.fs + t.tc + if space { t.tw } else { 0.0 }) * t.th;
+            t.tm = mul(&[1.0, 0.0, 0.0, 1.0, tx, 0.0], &t.tm);
+        }
+        return;
+    }
     let face = font.data.as_deref().and_then(|d| ttf_parser::Face::parse(d, 0).ok());
     let upem = face.as_ref().map(|f| f.units_per_em() as f64).unwrap_or(1000.0).max(1.0);
+    // bare CFF (FontFile3 /Type1C) has no sfnt wrapper, so it is read through its own table
+    let cff = if face.is_none() { font.cff.as_deref().and_then(ttf_parser::cff::Table::parse) } else { None };
     for (code, w, space) in font.decode(s) {
         if t.mode != 3 && t.mode != 7 {
-            if let Some(face) = &face {
-                if let Some(gid) = font.glyph(face, code) {
+            // glyph outline and the matrix from its units to text space
+            let glyph: Option<(tiny_skia::Path, M)> = if let Some(face) = &face {
+                font.glyph(face, code).and_then(|gid| {
                     let mut ob = Outline(PathBuilder::new());
-                    if face.outline_glyph(gid, &mut ob).is_some() {
-                        if let Some(path) = ob.0.finish() {
-                            let g: M = [t.fs * t.th / upem, 0.0, 0.0, t.fs / upem, 0.0, t.rise];
-                            let m = mul(&mul(&g, &t.tm), &gs.ctm);
-                            let mask = gs.clip.as_deref();
-                            if matches!(t.mode, 0 | 2 | 4 | 6) {
-                                cx.pm.fill_path(&path, &paint_of(gs.fill, gs.fill_alpha), FillRule::Winding, ts(&m), mask);
-                            }
-                            if matches!(t.mode, 1 | 2 | 5 | 6) {
-                                let sc = gs.ctm[0].hypot(gs.ctm[1]).max(1e-6);
-                                let st = Stroke { width: ((gs.width * sc).max(1.0) / sc * upem / t.fs.abs().max(1e-6)) as f32, ..Stroke::default() };
-                                cx.pm.stroke_path(&path, &paint_of(gs.stroke, gs.stroke_alpha), &st, ts(&m), mask);
-                            }
-                        }
-                    }
+                    face.outline_glyph(gid, &mut ob)?;
+                    ob.0.finish()
+                }).map(|p| (p, [t.fs * t.th / upem, 0.0, 0.0, t.fs / upem, 0.0, t.rise]))
+            } else if let Some(cff) = &cff {
+                font.cff_glyph(cff, code).and_then(|gid| {
+                    let mut ob = Outline(PathBuilder::new());
+                    cff.outline(gid, &mut ob).ok()?;
+                    ob.0.finish()
+                }).map(|p| {
+                    let f = cff.matrix();
+                    let fm: M = [f.sx as f64, f.ky as f64, f.kx as f64, f.sy as f64, f.tx as f64, f.ty as f64];
+                    (p, mul(&fm, &[t.fs * t.th, 0.0, 0.0, t.fs, 0.0, t.rise]))
+                })
+            } else {
+                None
+            };
+            if let Some((path, g)) = glyph {
+                let m = mul(&mul(&g, &t.tm), &gs.ctm);
+                let mask = gs.clip.as_deref();
+                if matches!(t.mode, 0 | 2 | 4 | 6) {
+                    cx.pm.fill_path(&path, &paint_of(gs.fill, gs.fill_alpha, gs.blend), FillRule::Winding, ts(&m), mask);
+                }
+                if matches!(t.mode, 1 | 2 | 5 | 6) {
+                    let sc = gs.ctm[0].hypot(gs.ctm[1]).max(1e-6);
+                    let gsc = g[0].hypot(g[1]).max(1e-9);
+                    let st = Stroke { width: ((gs.width * sc).max(1.0) / sc / gsc) as f32, ..Stroke::default() };
+                    cx.pm.stroke_path(&path, &paint_of(gs.stroke, gs.stroke_alpha, gs.blend), &st, ts(&m), mask);
                 }
             }
         }
@@ -159,15 +221,97 @@ fn load_font(cx: &mut Ctx, res: &Dict, name: &str) -> Option<Rc<Font>> {
 
 pub fn render_page(doc: &Document, page: &Page, scale: f64) -> Option<Pixmap> {
     let (m, w, h) = page_matrix(page, scale);
+    render_with(doc, page, m, scale, w, h, &[])
+}
+
+/// Only the `w` x `h` pixel window at (`x0`, `y0`) of the page at `scale`, so a zoomed
+/// page never needs a full size bitmap. `extra` are unsaved annotations drawn on top.
+pub fn render_region(doc: &Document, page: &Page, scale: f64, x0: i32, y0: i32, w: u32, h: u32, extra: &[Appearance]) -> Option<Pixmap> {
+    let (mut m, _, _) = page_matrix(page, scale);
+    m[4] -= x0 as f64;
+    m[5] -= y0 as f64;
+    render_with(doc, page, m, scale, w, h, extra)
+}
+
+/// Every glyph on the page with its box in page points (top left origin, after /Rotate).
+pub fn extract_text(doc: &Document, page: &Page) -> Vec<Glyph> {
+    let (m, _, _) = page_matrix(page, 1.0);
+    let Some(pm) = Pixmap::new(1, 1) else { return vec![] };
+    let mut cx = Ctx { doc, pm, scale: 1.0, fonts: HashMap::new(), text: Some(Vec::new()) };
+    let contents = doc.page_contents(page);
+    let res = doc.dict_get(&page.dict, "Resources").as_dict().cloned().unwrap_or_default();
+    run(&mut cx, &contents, &res, &mut Gs::new(m), 0);
+    cx.text.unwrap_or_default()
+}
+
+fn render_with(doc: &Document, page: &Page, m: M, scale: f64, w: u32, h: u32, extra: &[Appearance]) -> Option<Pixmap> {
     let mut pm = Pixmap::new(w, h)?;
     pm.fill(tiny_skia::Color::WHITE);
-    let mut cx = Ctx { doc, pm, scale, fonts: HashMap::new() };
+    let mut cx = Ctx { doc, pm, scale, fonts: HashMap::new(), text: None };
     let contents = doc.page_contents(page);
     let res = doc.dict_get(&page.dict, "Resources");
     let res = res.as_dict().cloned().unwrap_or_default();
     let mut gs = Gs::new(m);
     run(&mut cx, &contents, &res, &mut gs, 0);
+    // annotations already in the file, through their normal appearance
+    if let Obj::Array(annots) = doc.dict_get(&page.dict, "Annots") {
+        for a in annots {
+            let Some(ad) = doc.resolve(&a).as_dict().cloned() else { continue };
+            let flags = doc.dict_get(&ad, "F").as_i64().unwrap_or(0);
+            if flags & (2 | 32) != 0 || doc.dict_get(&ad, "Subtype").as_name() == Some("Popup") {
+                continue; // hidden or no-view
+            }
+            let ap = doc.dict_get(&ad, "AP");
+            let normal = ap.as_dict().map(|d| doc.dict_get(d, "N")).unwrap_or(Obj::Null);
+            let stream = match normal {
+                Obj::Stream(s) => Some(s),
+                // several appearance states: /AS picks one
+                Obj::Dict(states) => doc.dict_get(&ad, "AS").as_name().and_then(|n| match doc.dict_get(&states, n) {
+                    Obj::Stream(s) => Some(s),
+                    _ => None,
+                }),
+                _ => None,
+            };
+            let (Some(s), Some(rect)) = (stream, rect_of(doc, &ad, "Rect")) else { continue };
+            let app = Appearance {
+                data: doc.decode(&s).data,
+                res: doc.dict_get(&s.dict, "Resources").as_dict().cloned().unwrap_or_default(),
+                bbox: rect_of(doc, &s.dict, "BBox").unwrap_or(rect),
+                matrix: matrix_of(doc, &s.dict).unwrap_or(IDENT),
+                rect,
+            };
+            draw_appearance(&mut cx, &app, m);
+        }
+    }
+    for app in extra {
+        draw_appearance(&mut cx, app, m);
+    }
     Some(cx.pm)
+}
+
+fn rect_of(doc: &Document, d: &Dict, key: &str) -> Option<[f64; 4]> {
+    let a = doc.dict_get(d, key);
+    let v: Vec<f64> = a.as_array()?.iter().map(|x| doc.resolve(x).as_f64().unwrap_or(0.0)).collect();
+    (v.len() >= 4).then(|| [v[0].min(v[2]), v[1].min(v[3]), v[0].max(v[2]), v[1].max(v[3])])
+}
+
+fn matrix_of(doc: &Document, d: &Dict) -> Option<M> {
+    let a = doc.dict_get(d, "Matrix");
+    let v: Vec<f64> = a.as_array()?.iter().map(|x| doc.resolve(x).as_f64().unwrap_or(0.0)).collect();
+    (v.len() >= 6).then(|| [v[0], v[1], v[2], v[3], v[4], v[5]])
+}
+
+/// PDF 12.5.5: the form's BBox, transformed by its Matrix, is fitted onto the annotation Rect.
+fn draw_appearance(cx: &mut Ctx, app: &Appearance, page_m: M) {
+    let [bx0, by0, bx1, by1] = app.bbox;
+    let corners = [apply(&app.matrix, bx0, by0), apply(&app.matrix, bx1, by0), apply(&app.matrix, bx0, by1), apply(&app.matrix, bx1, by1)];
+    let (x0, x1) = corners.iter().fold((f64::MAX, f64::MIN), |a, p| (a.0.min(p.0), a.1.max(p.0)));
+    let (y0, y1) = corners.iter().fold((f64::MAX, f64::MIN), |a, p| (a.0.min(p.1), a.1.max(p.1)));
+    let [rx0, ry0, rx1, ry1] = app.rect;
+    let (sx, sy) = ((rx1 - rx0) / (x1 - x0).max(1e-9), (ry1 - ry0) / (y1 - y0).max(1e-9));
+    let fit: M = [sx, 0.0, 0.0, sy, rx0 - x0 * sx, ry0 - y0 * sy];
+    let mut g = Gs::new(mul(&mul(&app.matrix, &fit), &page_m));
+    run(cx, &app.data, &app.res, &mut g, 1);
 }
 
 fn num(o: &Obj) -> f64 {
@@ -188,12 +332,30 @@ fn color_from(ops: &[Obj]) -> Option<[f32; 3]> {
     }
 }
 
-fn paint_of(rgb: [f32; 3], alpha: f32) -> Paint<'static> {
+fn paint_of(rgb: [f32; 3], alpha: f32, blend: BlendMode) -> Paint<'static> {
     let mut p = Paint::default();
     let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
     p.set_color_rgba8(q(rgb[0]), q(rgb[1]), q(rgb[2]), q(alpha));
     p.anti_alias = true;
+    p.blend_mode = blend;
     p
+}
+
+fn blend_of(name: &str) -> BlendMode {
+    match name {
+        "Multiply" => BlendMode::Multiply,
+        "Screen" => BlendMode::Screen,
+        "Overlay" => BlendMode::Overlay,
+        "Darken" => BlendMode::Darken,
+        "Lighten" => BlendMode::Lighten,
+        "ColorDodge" => BlendMode::ColorDodge,
+        "ColorBurn" => BlendMode::ColorBurn,
+        "HardLight" => BlendMode::HardLight,
+        "SoftLight" => BlendMode::SoftLight,
+        "Difference" => BlendMode::Difference,
+        "Exclusion" => BlendMode::Exclusion,
+        _ => BlendMode::SourceOver,
+    }
 }
 
 fn run(cx: &mut Ctx, data: &[u8], res: &Dict, gs: &mut Gs, depth: u32) {
@@ -264,6 +426,11 @@ fn run(cx: &mut Ctx, data: &[u8], res: &Dict, gs: &mut Gs, depth: u32) {
                             }
                             if let Some(v) = cx.doc.dict_get(d, "LW").as_f64() {
                                 gs.width = v;
+                            }
+                            match cx.doc.dict_get(d, "BM") {
+                                Obj::Name(b) => gs.blend = blend_of(&b),
+                                Obj::Array(a) => gs.blend = a.first().and_then(|x| x.as_name()).map(blend_of).unwrap_or(BlendMode::SourceOver),
+                                _ => {}
                             }
                         }
                     }
@@ -336,11 +503,11 @@ fn run(cx: &mut Ctx, data: &[u8], res: &Dict, gs: &mut Gs, depth: u32) {
                     let mask = gs.clip.as_deref();
                     let fill = matches!(op.as_str(), "f" | "F" | "f*" | "B" | "B*" | "b" | "b*");
                     let stroke = matches!(op.as_str(), "S" | "s" | "B" | "B*" | "b" | "b*");
-                    if fill {
+                    if fill && cx.text.is_none() {
                         let rule = if op.ends_with('*') { FillRule::EvenOdd } else { FillRule::Winding };
-                        cx.pm.fill_path(&path, &paint_of(gs.fill, gs.fill_alpha), rule, ctm, mask);
+                        cx.pm.fill_path(&path, &paint_of(gs.fill, gs.fill_alpha, gs.blend), rule, ctm, mask);
                     }
-                    if stroke {
+                    if stroke && cx.text.is_none() {
                         // keep hairlines visible: at least one device pixel wide
                         let scale = (gs.ctm[0].hypot(gs.ctm[1])).max(1e-6);
                         let w = (gs.width * scale).max(1.0) / scale;
@@ -352,7 +519,7 @@ fn run(cx: &mut Ctx, data: &[u8], res: &Dict, gs: &mut Gs, depth: u32) {
                             }
                             st.dash = StrokeDash::new(v, *ph);
                         }
-                        cx.pm.stroke_path(&path, &paint_of(gs.stroke, gs.stroke_alpha), &st, ctm, mask);
+                        cx.pm.stroke_path(&path, &paint_of(gs.stroke, gs.stroke_alpha, gs.blend), &st, ctm, mask);
                     }
                     if let Some(rule) = pending_clip.take() {
                         let mut m = match gs.clip.as_deref() {
@@ -434,9 +601,31 @@ fn run(cx: &mut Ctx, data: &[u8], res: &Dict, gs: &mut Gs, depth: u32) {
                 }
             }
             "BI" => {
-                // skip inline image data up to the EI keyword
-                let rest = &data[p.pos.min(data.len())..];
-                let mut i = 0;
+                let mut d = Dict::new();
+                let mut key: Option<String> = None;
+                loop {
+                    match p.parse_object() {
+                        Some(Obj::Op(o)) if o == "ID" => break,
+                        Some(Obj::Name(k)) if key.is_none() => key = Some(inline_key(&k).to_string()),
+                        Some(v) => {
+                            if let Some(k) = key.take() {
+                                d.insert(k, v);
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                let start = (p.pos + 1).min(data.len()); // one white space byte follows ID
+                let rest = &data[start..];
+                // unfiltered data has a known length, which is safer than looking for EI inside binary bytes
+                let known = if d.contains_key("Filter") { None } else {
+                    let int = |k: &str| d.get(k).and_then(|o| o.as_i64()).unwrap_or(0).max(0) as usize;
+                    let im = matches!(d.get("ImageMask"), Some(Obj::Bool(true)));
+                    let ncomp = if im { 1 } else { match d.get("ColorSpace").and_then(|o| o.as_name()) { Some("RGB" | "DeviceRGB") => 3, Some("CMYK" | "DeviceCMYK") => 4, _ => 1 } };
+                    let bpc = if im { 1 } else { int("BitsPerComponent").max(1) };
+                    Some(((int("Width") * ncomp * bpc).div_ceil(8) * int("Height")).min(rest.len()))
+                };
+                let mut i = known.unwrap_or(0);
                 let mut found = None;
                 while i + 2 <= rest.len() {
                     if &rest[i..i + 2] == b"EI"
@@ -448,7 +637,10 @@ fn run(cx: &mut Ctx, data: &[u8], res: &Dict, gs: &mut Gs, depth: u32) {
                     }
                     i += 1;
                 }
-                p.pos = (p.pos + found.unwrap_or(rest.len())).min(data.len());
+                let end = known.or(found.map(|f| f - 2)).unwrap_or(rest.len());
+                let s = Stream { dict: d, raw: rest[..end].to_vec() };
+                draw_image(cx, gs, &s, res);
+                p.pos = (start + found.unwrap_or(rest.len())).min(data.len());
             }
             _ => {}
         }
@@ -460,8 +652,10 @@ fn do_xobject(cx: &mut Ctx, res: &Dict, name: &str, gs: &Gs, depth: u32) {
     let xo = cx.doc.dict_get(res, "XObject");
     let Some(xd) = xo.as_dict() else { return };
     let Obj::Stream(s) = cx.doc.dict_get(xd, name) else { return };
-    if cx.doc.dict_get(&s.dict, "Subtype").as_name() != Some("Form") {
-        return; // images arrive in the next step
+    match cx.doc.dict_get(&s.dict, "Subtype").as_name() {
+        Some("Form") => {}
+        Some("Image") => return draw_image(cx, gs, &s, res),
+        _ => return,
     }
     let mut g = gs.clone();
     if let Some(m) = cx.doc.dict_get(&s.dict, "Matrix").as_array().filter(|a| a.len() >= 6) {
@@ -498,6 +692,36 @@ fn do_xobject(cx: &mut Ctx, res: &Dict, name: &str, gs: &Gs, depth: u32) {
     let _ = cx.scale;
 }
 
+fn inline_key(k: &str) -> &str {
+    match k {
+        "BPC" => "BitsPerComponent",
+        "CS" => "ColorSpace",
+        "D" => "Decode",
+        "DP" => "DecodeParms",
+        "F" => "Filter",
+        "H" => "Height",
+        "IM" => "ImageMask",
+        "I" => "Interpolate",
+        "W" => "Width",
+        other => other,
+    }
+}
+
+/// Image space is the unit square with row 0 at the top, mapped through the CTM.
+fn draw_image(cx: &mut Ctx, gs: &Gs, s: &Stream, res: &Dict) {
+    if cx.text.is_some() {
+        return;
+    }
+    let (dw, dh) = (gs.ctm[0].hypot(gs.ctm[1]), gs.ctm[2].hypot(gs.ctm[3]));
+    if dw < 0.01 || dh < 0.01 {
+        return;
+    }
+    let Some(img) = crate::image::to_pixmap(cx.doc, &s.dict, cx.doc.decode(s), res, gs.fill, dw, dh) else { return };
+    let m = mul(&[1.0 / img.width() as f64, 0.0, 0.0, -1.0 / img.height() as f64, 0.0, 1.0], &gs.ctm);
+    let paint = PixmapPaint { opacity: gs.fill_alpha, quality: FilterQuality::Bilinear, blend_mode: gs.blend };
+    cx.pm.draw_pixmap(0, 0, img.as_ref(), &paint, ts(&m), gs.clip.as_deref());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,7 +745,10 @@ mod tests {
             out.extend_from_slice(format!("{:010} 00000 n \n", o).as_bytes());
         }
         out.extend_from_slice(format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", x).as_bytes());
-        let p = std::env::temp_dir().join(format!("azaro_r_{}_{}.pdf", std::process::id(), content.len()));
+        // tests run in parallel, so every file needs its own name
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("azaro_r_{}_{k}.pdf", std::process::id()));
         std::fs::write(&p, out).unwrap();
         p.to_string_lossy().into_owned()
     }
@@ -551,6 +778,46 @@ mod tests {
     }
 
     #[test]
+    fn inline_rgb_image_rows_run_top_down() {
+        let path = pdf("q 100 0 0 100 0 0 cm BI /W 2 /H 2 /CS /RGB /BPC 8 /F /AHx ID FF000000FF000000FFFFFFFF> EI Q", "");
+        let d = Document::open(&path).unwrap();
+        let pm = render_page(&d, &d.page(0).unwrap(), 1.0).unwrap();
+        assert_eq!(px(&pm, 10, 10), [255, 0, 0]);
+        assert_eq!(px(&pm, 90, 10), [0, 255, 0]);
+        assert_eq!(px(&pm, 10, 90), [0, 0, 255]);
+        assert_eq!(px(&pm, 90, 90), [255, 255, 255]);
+    }
+
+    #[test]
+    fn stencil_mask_paints_fill_where_bits_are_zero() {
+        let path = pdf("1 0 0 rg q 80 0 0 10 10 50 cm BI /IM true /W 8 /H 1 /F /AHx ID 0F> EI Q", "");
+        let d = Document::open(&path).unwrap();
+        let pm = render_page(&d, &d.page(0).unwrap(), 1.0).unwrap();
+        assert_eq!(px(&pm, 20, 45), [255, 0, 0]);
+        assert_eq!(px(&pm, 80, 45), [255, 255, 255]);
+    }
+
+    #[test]
+    fn standard_font_without_embedding_draws_with_system_font() {
+        let path = pdf("BT /F1 40 Tf 10 30 Td (Hi) Tj ET", "/Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>");
+        let d = Document::open(&path).unwrap();
+        let pm = render_page(&d, &d.page(0).unwrap(), 1.0).unwrap();
+        let dark = pm.pixels().iter().filter(|p| p.red() < 100).count();
+        let has_font = std::path::Path::new("C:\\Windows\\Fonts\\arial.ttf").exists() || std::path::Path::new("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf").exists();
+        assert!(!has_font || dark > 80, "expected glyph pixels, got {dark}");
+    }
+
+    #[test]
+    fn region_matches_full_render() {
+        let path = pdf("1 0 0 rg 10 10 30 30 re f", "");
+        let d = Document::open(&path).unwrap();
+        let pg = d.page(0).unwrap();
+        let pm = render_region(&d, &pg, 2.0, 20, 100, 60, 60, &[]).unwrap();
+        assert_eq!(px(&pm, 30, 30), [255, 0, 0]); // page pixel (50,130) is inside the square
+        assert_eq!(px(&pm, 5, 5), [255, 255, 255]);
+    }
+
+    #[test]
     fn rotation_swaps_size() {
         let path = pdf("0 g 0 0 10 10 re f", "/Rotate 90");
         let d = Document::open(&path).unwrap();
@@ -563,11 +830,8 @@ mod tests {
         assert_eq!(px(&pm, 5, 5), [0, 0, 0]);
     }
 
-    #[test]
-    fn embedded_truetype_text_draws() {
-        let fp = "/mnt/skills/examples/canvas-design/canvas-fonts/BricolageGrotesque-Regular.ttf";
-        let Ok(font) = std::fs::read(fp) else { return }; // skip where the sample font is absent
-        let content = "BT /F1 40 Tf 10 30 Td (Hi) Tj ET";
+    /// One page PDF with `font` embedded as FontFile2 under /F1.
+    fn font_pdf(font: &[u8], font_dict: &str, desc_extra: &str, content: &str, tag: &str) -> String {
         let mut out = b"%PDF-1.4\n".to_vec();
         let mut offs = vec![];
         let mut add = |out: &mut Vec<u8>, body: &[u8]| {
@@ -580,10 +844,10 @@ mod tests {
         add(&mut out, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
         add(&mut out, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>");
         add(&mut out, format!("<< /Length {} >>\nstream\n{}\nendstream", content.len(), content).as_bytes());
-        add(&mut out, b"<< /Type /Font /Subtype /TrueType /BaseFont /X /FirstChar 32 /LastChar 32 /Widths [250] /FontDescriptor 6 0 R /Encoding /WinAnsiEncoding >>");
-        add(&mut out, b"<< /Type /FontDescriptor /FontName /X /FontFile2 7 0 R >>");
+        add(&mut out, format!("<< /Type /Font /Subtype /TrueType /BaseFont /X /FontDescriptor 6 0 R {font_dict} >>").as_bytes());
+        add(&mut out, format!("<< /Type /FontDescriptor /FontName /X /FontFile2 7 0 R {desc_extra} >>").as_bytes());
         let mut b = format!("<< /Length {} >>\nstream\n", font.len()).into_bytes();
-        b.extend_from_slice(&font);
+        b.extend_from_slice(font);
         b.extend_from_slice(b"\nendstream");
         add(&mut out, &b);
         let x = out.len();
@@ -592,13 +856,35 @@ mod tests {
             out.extend_from_slice(format!("{:010} 00000 n \n", o).as_bytes());
         }
         out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", offs.len() + 1, x).as_bytes());
-        let path = std::env::temp_dir().join(format!("azaro_font_{}.pdf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("azaro_font_{tag}_{}.pdf", std::process::id()));
         std::fs::write(&path, out).unwrap();
-        let d = Document::open(path.to_str().unwrap()).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn dark_pixels(path: &str) -> usize {
+        let d = Document::open(path).unwrap();
+        let pm = render_page(&d, &d.page(0).unwrap(), 1.0).unwrap();
+        pm.pixels().iter().filter(|p| p.red() < 100).count()
+    }
+
+    #[test]
+    fn embedded_truetype_text_draws() {
+        let found = ["/mnt/skills/examples/canvas-design/canvas-fonts/BricolageGrotesque-Regular.ttf", r"C:\Windows\Fonts\arial.ttf"].iter().find_map(|p| std::fs::read(p).ok());
+        let Some(font) = found else { return }; // skip where no sample font is present
+        let path = font_pdf(&font, "/FirstChar 32 /LastChar 32 /Widths [250] /Encoding /WinAnsiEncoding", "", "BT /F1 40 Tf 10 30 Td (Hi) Tj ET", "tt");
+        let d = Document::open(&path).unwrap();
         let pm = render_page(&d, &d.page(0).unwrap(), 1.0).unwrap();
         let dark = pm.pixels().iter().filter(|p| p.red() < 100).count();
         assert!(dark > 80, "expected glyph pixels, got {dark}");
         // nothing drawn left of the text origin
         assert_eq!(px(&pm, 2, 70), [255, 255, 255]);
+    }
+
+    /// LibreOffice style subset: symbolic flag, no /Encoding, codes index the (3,0) cmap.
+    #[test]
+    fn symbolic_truetype_uses_symbol_cmap() {
+        let Ok(font) = std::fs::read(r"C:\Windows\Fonts\symbol.ttf") else { return };
+        let path = font_pdf(&font, "", "/Flags 4", "BT /F1 40 Tf 10 30 Td <4142> Tj ET", "sym");
+        assert!(dark_pixels(&path) > 80);
     }
 }

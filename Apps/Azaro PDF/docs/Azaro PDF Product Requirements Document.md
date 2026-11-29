@@ -57,7 +57,7 @@ One codebase builds for Windows and Linux. Everything platform specific sits beh
 
 1. Light first: every new dependency must justify its RAM and binary cost.
 2. Both operating systems must build before a change is accepted.
-3. Everything lives on the D drive on the owner's machine (project in D:\\Work, Rust toolchain in D:\\Dev). Never install to C.
+3. Everything lives on the D drive on the owner's machine (project in D:\\AZ\\Azaro, Rust toolchain in D:\\Dev). Never install to C.
 4. Rust is built on the owner's laptop. The cloud workspace is Linux and is used for tests and Linux builds.
 
 ## 4. Memory architecture requirements
@@ -116,25 +116,25 @@ The View tab is the main focus of v1. Everything else supports it.
 
 ## 6. Module design and current status
 
-Phase 1 (parser) is done and phase 2 (renderer) is partly done. 11 unit tests pass in the Linux workspace. Nothing yet has been measured for RAM on real PDFs.
+Phase 1 (parser) is done, phase 2 (renderer) is mostly done, phase 3 (viewer) is well along and phase 4 (View tab edits) has its first version. Version 0.2 is a 1.7 MB Windows exe with tabs, a toolbar, thumbnails, search, session restore and annotation editing. 20 unit tests pass. RAM: 16 to 21 MB private with a 191 page PDF open, searched and edited.
 
 | Module | Responsibility | Status |
 | --- | --- | --- |
 | object.rs | Object model and lexer or parser for file bodies and content streams | Done. To be replaced by interned names and compact dictionaries |
 | filter.rs | Flate, LZW, ASCIIHex, ASCII85, RunLength, PNG and TIFF predictors | Done. Image codecs (DCT, JPX, CCITT, JBIG2) left to the renderer |
 | document.rs | Lazy xref (tables and streams), object streams, page tree with Count skipping, inherited attributes, recovery scan for damaged files | Done. Encryption detected only |
-| render.rs | Content stream interpreter: paths, colours (gray, RGB, CMYK), clips, opacity constants, form XObjects, page rotation, text operators | Partly done. No images, shadings, patterns, soft masks or ICC spaces yet |
-| font.rs | Widths, encodings and glyph lookup for embedded TrueType, OpenType and CID fonts | Partly done. Not embedded standard fonts, Type1, bare CFF and Type3 draw nothing yet |
-| viewer | Window, zoom, scrolling, page window, band drawing | Not started |
-| session and journal | Tabs, session.json, unsaved edit journal, incremental save | Not started |
-| governor | Counting allocator, shed order, idle shrink | Not started |
-| annotations | Highlight and drawing as PDF annotations | Not started |
+| render.rs | Content stream interpreter: paths, colours (gray, RGB, CMYK), clips, opacity constants, form XObjects, page rotation, text operators, images (image.rs: Flate and JPEG, Gray, RGB, CMYK, Indexed, stencil masks, SMask) | Partly done. No shadings, patterns, blend modes, JPX, CCITT or JBIG2 yet |
+| font.rs | Widths, encodings, ToUnicode and glyph lookup for embedded TrueType, OpenType, bare CFF and CID fonts, system font stand-ins | Mostly done. Embedded Type1 (FontFile) and Type3 use a system font stand-in, Asian and Arabic fonts that are not embedded draw nothing |
+| viewer | Window, zoom, scrolling, page window, band drawing | Done for v0.2: tabs (only the active one loaded), toolbar, page and zoom boxes, thumbnail sidebar, status bar with live RAM, Ctrl+O, Ctrl+G, drag and drop, half a screen of extra rendering around the view, a page that crashes the renderer shows blank instead of closing the app |
+| session and journal | Tabs, session file, unsaved edit journal, incremental save | Session restore and incremental save done (session.txt next to the exe). No crash journal yet: unsaved edits are kept per tab in memory and the app asks before closing |
+| governor | Counting allocator, shed order, idle shrink | Idle shrink done (after 10 s: bands cut to the screen, thumbnails dropped, working set trimmed). No counting allocator or shed order yet |
+| annotations | Highlight and drawing as PDF annotations | First version: highlight, underline, strike out, ink, box, ellipse, sticky note, undo and redo, saved with appearance streams. Existing annotations in files are drawn. No moving or deleting saved ones yet |
 | editor | Line level text edit and font subset embedding | Not started |
 | html | Light HTML renderer, source and visual and split modes | Not started |
 | assistant | Extraction, BM25, lazy embeddings, providers, key storage | Not started |
-| platform | Paths, RAM measure, fonts, open links | Not started |
+| platform | Paths, RAM measure, fonts, open links | Done for v0.2: file dialogs, save prompt, RAM reading, memory trim, settings folder, UI fonts (Windows; Linux paths written, not built yet) |
 
-Code location: D:\\Work\\azaro\\Apps\\Azaro PDF (Cargo.toml and src). PLAN.md in the same folder holds the longer notes this document is built from.
+Code location: D:\\AZ\\Azaro\\Apps\\Azaro PDF (Cargo.toml and src). PLAN.md in the same folder holds the longer notes this document is built from.
 
 ## 7. Phases with acceptance criteria
 
@@ -143,21 +143,21 @@ A phase is finished only when its acceptance criteria pass. The order below is t
 | Phase | Deliverable | Acceptance criteria | Status |
 | --- | --- | --- | --- |
 | 1 Parser | xref tables and streams, object streams, filters, page tree, recovery, lazy loading | Opens a 50 page PDF touching only xref and page tree. Damaged and wrong length files open. All parser tests pass | Done |
-| 2 Renderer | Vector, text, images, then 2b: gradients, transparency, Type1, CFF, encryption, fallback fonts | A text heavy PDF and a scanned PDF render correctly beside a reference viewer. One page under 4 MB | In progress (vector and embedded TrueType text done). Next: images, fallback fonts, Type1 and CFF |
-| 3 Viewer | Window, zoom modes, scrolling, 7 page window, tabs, session restore, governor, idle shrink | 15 PDFs of about 50 pages open at under 20 MB private RAM. Last PDF reopens on launch | Not started |
+| 2 Renderer | Vector, text, images, then 2b: gradients, transparency, Type1, CFF, encryption, fallback fonts | A text heavy PDF and a scanned PDF render correctly beside a reference viewer. One page under 4 MB | Mostly done (vector, TrueType and CFF text, system font stand-ins, JPEG and Flate images, blend modes, annotation appearances). Next: Type1 outlines, CCITT and JBIG2 scans, shadings |
+| 3 Viewer | Window, zoom modes, scrolling, 7 page window, tabs, session restore, governor, idle shrink | 15 PDFs of about 50 pages open at under 20 MB private RAM. Last PDF reopens on launch | Mostly done (v0.2). Left: counting allocator and memory governor, the 15 PDF RAM test |
 | 3.5 HTML viewer | Light HTML renderer and source mode | Common pages (docs, articles, simple CSS) display. Open in browser fallback works | Not started |
-| 4 View annotations | Highlight and drawing as PDF annotations, search, copy | Annotations show in another PDF reader after save. Undo works | Not started |
+| 4 View annotations | Highlight and drawing as PDF annotations, search, copy | Annotations show in another PDF reader after save. Undo works | First version (v0.2): all tools, search, incremental save checked with pypdf. Left: copy text, edit and delete saved annotations, crash journal |
 | 5 Editor | Minimal Editor tab, HTML visual and split edit | Change a word and a font size, save, reopen in another reader with the change | Not started |
 | 6 AI assistant | Extraction, BM25, lazy embeddings, providers, key storage | Panel open adds under 3 MB. Answers cite pages. Keys not stored in plain text | Not started |
 | 7 Later | Reflow, Arabic shaping, forms, image editing, OCR, JBIG2 and JPEG2000 | Each its own specification | Not planned for v1 |
 
-**Immediate next step:** images in phase 2 (JPEG and Flate), then fallback fonts from system folders, then Type1 and CFF outlines, then the window and page windowing of phase 3.
+**Immediate next step:** CCITT decoder for black and white scans (the Milliken book shows blank pages), real Type1 outlines, then copy text and editing or deleting saved annotations, then the 15 PDF RAM test.
 
 ## 8. Testing, risks and publishing
 
 **Testing and measurement**
 
-- Unit tests for every module (11 now). Generated PDFs cover flat and nested page trees, broken xref, wrong stream length, xref streams with object streams, and pixel checks for fills, clips, rotation and text.
+- Unit tests for every module (20 now). Generated PDFs cover flat and nested page trees, broken xref, wrong stream length, xref streams with object streams, pixel checks for fills, clips, rotation, text, inline images, stencil masks, region rendering and system font stand-ins, search and selection over glyph boxes, session round trip, and incremental save (table and xref stream files) reopened and redrawn.
 - A test set of real PDFs: text heavy, scanned, many fonts, large images, damaged, encrypted. Users may add files they are allowed to share.
 - RAM is measured, not guessed: private working set on Windows, PSS on Linux, recorded at launch, with 1 and 15 PDFs open, and with the assistant open.
 - Rendering is compared against a reference viewer on the same pages.
