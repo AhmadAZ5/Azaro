@@ -1420,6 +1420,13 @@ impl ApplicationHandler for App {
         }).unwrap_or((1920.0, 1080.0));
         let size = LogicalSize::new(1100.0f64.min(mw * 0.9), 850.0f64.min(mh * 0.85));
         let attrs = Window::default_attributes().with_title("Azaro Reader").with_inner_size(size);
+        #[cfg(windows)]
+        let attrs = {
+            use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+            use winit::window::Icon;
+            // Icon 1 is brand/logo/apps/pdf/azaro-pdf.ico, put into the exe by build.rs
+            attrs.with_window_icon(Icon::from_resource(1, None).ok()).with_taskbar_icon(Icon::from_resource(1, None).ok())
+        };
         let Ok(w) = el.create_window(attrs) else {
             el.exit();
             return;

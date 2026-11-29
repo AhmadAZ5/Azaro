@@ -39,7 +39,7 @@ The name is Azaro. It was chosen from a short list of made up words that are eas
 - Pattern: Azaro plus a plain word for what the app does (Azaro PDF, Azaro Terminal). One exception is allowed when a pun is clearer, such as Azaroify.
 - Folder names in the repo match the product name (Apps/Azaro PDF).
 - Each product has a one line description that starts with what it replaces or improves.
-- Binary and package names are lowercase with hyphens (azaro-reader, azaro-terminal).
+- Cargo package names are lowercase with hyphens (azaro-reader, azaro-terminal). The shipped exe uses the product name: Azaro Reader.exe, Azaro Terminal.exe.
 
 **Identity rules**
 

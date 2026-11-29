@@ -18,7 +18,7 @@ Shortcuts: Ctrl+O open, Ctrl+W close tab, Ctrl+Tab switch tab, Ctrl+F search (En
 
 Settings (open tabs) live in `azaro-reader-data` next to the exe.
 
-Build: `cargo build --release`, then run `azaro-reader.exe file.pdf` or drop a PDF on the window. `azaro-reader --png file.pdf 1 out.png` renders one page without a window.
+Build: `cargo build --release`, copy `azaro-reader.exe` into `dist` as `Azaro Reader.exe`, then run it with a PDF or drop a PDF on the window. `azaro-reader --png file.pdf 1 out.png` renders one page without a window.
 
 ## Principles
 
