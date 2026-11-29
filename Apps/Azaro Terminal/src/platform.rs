@@ -1,0 +1,62 @@
+//! Clipboard text, the one OS service the terminal needs that winit doesn't give.
+
+#[cfg(windows)]
+pub fn get_clipboard() -> Option<String> {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let h = GetClipboardData(CF_UNICODETEXT as u32);
+        let mut out = None;
+        if !h.is_null() {
+            let p = GlobalLock(h) as *const u16;
+            if !p.is_null() {
+                let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+                out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, len)));
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+        out
+    }
+}
+
+#[cfg(windows)]
+pub fn set_clipboard(text: &str) {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return;
+        }
+        EmptyClipboard();
+        let h = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
+        if !h.is_null() {
+            let p = GlobalLock(h) as *mut u16;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+                GlobalUnlock(h);
+                // on success the clipboard owns the memory, only free it when the hand over fails
+                if SetClipboardData(CF_UNICODETEXT as u32, h).is_null() {
+                    GlobalFree(h);
+                }
+            }
+        }
+        CloseClipboard();
+    }
+}
+
+// shortcut: no clipboard on Linux yet, add X11/Wayland support when the Linux build is tested
+#[cfg(not(windows))]
+pub fn get_clipboard() -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn set_clipboard(_text: &str) {}

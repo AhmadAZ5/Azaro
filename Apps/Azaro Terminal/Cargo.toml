@@ -1,0 +1,23 @@
+[package]
+name = "azaro-terminal"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+alacritty_terminal = "0.26"
+# both already in the build through alacritty_terminal, so nothing new is downloaded
+base64 = "0.22"
+polling = "3"
+softbuffer = "0.4"
+tiny-skia = "0.12.0"
+ttf-parser = "0.25.1"
+winit = "0.30"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole"] }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
