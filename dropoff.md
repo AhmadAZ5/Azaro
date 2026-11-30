@@ -2,6 +2,47 @@
 
 Where work stopped each time I said stop. Newest on top, each entry only has what's new since the one below it. App notes live in my vault under Azaro
 
+## 30 Nov 2026, Azaro Code markdown reader and preview
+
+### Done
+1- md files open with colours: headings, bold, italic, code, links, quotes, list marks, tables, code fences in their own language's colours
+2- preview with Ctrl+Shift+V (my pick: toggle, one view at a time), each view opens where the other was. Big headings, bold, slanted italic, strikethrough, code blocks, nested lists, task boxes, quotes, tables, rules, links and `[[wikilinks]]`
+3- single line breaks stay line breaks like Obsidian, so my `1-` and `a-` lists show one item a line
+4- `"Azaro Code.exe" --preview <file>` opens straight into the preview
+5- one `pulldown-cmark` parse drives both views (new dependency, MIT), 14.5 MB with the PRD in the preview, 8 tests pass
+6- PRD section 6 and vault note `Code Markdown` updated, new exe in `dist`
+
+### State
+a- still nothing committed, same as the entry below
+b- not in the preview yet: images (alt text shows), clicking links, a proportional font. Source view doesn't wrap long lines
+c- helper scripts in `D:\Dev\scratch` (md_wire.py, md_fix.py, md_docs.py), safe to delete
+
+### Next
+1- talk through the Azaro Code plan together before v0.1
+2- then the v0.1 build plan and commit the Code work on its own branch
+
+## 30 Nov 2026, Azaro Code research, PRD and first spike
+
+### Done
+1- research: VS Code here is 1.2 GB in 12 processes, Zed 190 MB with a folder open, reviews put Lite XL at 20 to 40 MB and Helix about 30 MB
+2- PRD at `Apps/Azaro Code/docs/Azaro Code Product Requirements Document.md`: 40 MB target with the repo and 20 files open (language servers counted apart), 18 languages, v0.1 colours + LSP, notebooks view and edit first, spark = PySpark, no VS Code extensions
+3- colour engine test: giallo (TextMate) dropped, C++ alone 31 MB, no partial re-colour, EUPL licence. tree-sitter picked, each grammar its own DLL loaded on first use
+4- first editor exe `Apps/Azaro Code/dist/Azaro Code.exe` (2.7 MB) with `dist/grammars/rust.dll`, `python.dll`, `javascript.dll`: opens a file from the command line, colours, typing, Ctrl+S. 12 to 14 MB with one file, 1 to 2 ms key to screen
+5- uses the Code icon from the other session (`brand/logo/apps/code/azaro-code.ico`), 5 tests pass
+6- vault: `Azaro/Code/` index plus Editor Research, Code Language Support, Code Notebooks, Code Stack, Colour Engine Spike, sources in `Research/`
+
+### State
+a- nothing committed: all of `Apps/Azaro Code` (Cargo.toml, build.rs, build-grammars.sh, grammar/, src/, examples/, docs), Apps README status changed to Planning
+b- my test keys leaked into another Claude session (top left pane, `D:\AZ\Azaro`): `x = 1  2 # typed` sitting unsent in its input box, clear it
+c- test files and downloads in `D:\Dev\scratch` (samples, tm-grammars, screenshots), safe to delete
+d- Rust row timings not read, the new icon not looked at on screen
+e- the other session also edits the vault note `Azaro Code.md`
+
+### Next
+1- v0.1 build plan for my go: folder sidebar, tabs, undo, selection, side scrolling, open dialog, the other 15 grammars
+2- then LSP (rust-analyzer first, it's already installed)
+3- commit the Code work on its own branch
+
 ## 30 Nov 2026, Terminal stats, rings, sound and settings
 
 ### Done

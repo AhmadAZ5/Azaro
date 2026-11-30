@@ -1,0 +1,33 @@
+[package]
+name = "azaro-code"
+version = "0.0.1"
+edition = "2024"
+
+[dependencies]
+# loads the grammar DLLs in dist/grammars on both Windows and Linux
+libloading = "0.8"
+pulldown-cmark = { version = "0.13.6", default-features = false }
+ropey = "1.6"
+softbuffer = "0.4"
+tiny-skia = "0.12.0"
+tree-sitter = "0.25"
+tree-sitter-language = "0.1"
+ttf-parser = "0.25.1"
+winit = "0.30"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+# examples/measure_treesitter.rs only, grammars built in the old way to compare with the DLLs
+[dev-dependencies]
+tree-sitter-highlight = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-python = "0.25"
+tree-sitter-javascript = "0.25"
+tree-sitter-cpp = "0.23"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true

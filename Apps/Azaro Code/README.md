@@ -10,7 +10,7 @@ A light code editor, built from scratch.
 
 ## Status
 
-Idea. Scope to be confirmed.
+Planning. PRD written, RAM target 40 MB with a folder and 20 files open (VS Code uses 1.2 GB on the same PC). See [docs](docs/README.md).
 
 ## Principles
 

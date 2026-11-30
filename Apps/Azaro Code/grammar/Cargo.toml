@@ -1,0 +1,26 @@
+[package]
+name = "azaro-grammar"
+version = "0.1.0"
+edition = "2024"
+
+# one language per build, picked by feature, see ../build-grammars.sh
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+tree-sitter-language = "0.1"
+tree-sitter-rust = { version = "0.24", optional = true }
+tree-sitter-python = { version = "0.25", optional = true }
+tree-sitter-javascript = { version = "0.25", optional = true }
+
+[features]
+rust = ["dep:tree-sitter-rust"]
+python = ["dep:tree-sitter-python"]
+javascript = ["dep:tree-sitter-javascript"]
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
