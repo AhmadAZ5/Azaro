@@ -81,6 +81,8 @@ struct App {
     mods: ModifiersState,
     mouse: PhysicalPosition<f64>,
     selecting: Option<usize>,
+    /// the pane that got a mouse press and still waits for its release
+    app_click: Option<usize>,
     focused: bool,
     occluded: bool,
     /// Panes whose pixels changed since the last frame; everything else keeps last frame's pixels.
@@ -127,6 +129,7 @@ fn main() {
         mods: ModifiersState::empty(),
         mouse: PhysicalPosition::new(0.0, 0.0),
         selecting: None,
+        app_click: None,
         // winit reports focus when the window gets it; a window opened in the background never does
         focused: false,
         occluded: false,
@@ -661,8 +664,17 @@ impl App {
         }
     }
 
+    /// A left press or release for an app that asked for the mouse, in SGR form
+    fn report_click(&self, id: usize, pressed: bool) {
+        let (Some((pt, _)), Some(p)) = (self.point_in(id, self.mouse), self.panes.get(&id)) else { return };
+        p.send(sgr_click(pt.column.0, pt.line.0, pressed));
+    }
+
     fn click(&mut self, pressed: bool, el: &ActiveEventLoop) {
         if !pressed {
+            if let Some(id) = self.app_click.take() {
+                self.report_click(id, false);
+            }
             if let Some(p) = self.selecting.take().and_then(|id| self.panes.get(&id)) {
                 let mut t = p.term.lock();
                 if t.selection.as_ref().is_some_and(|s| s.is_empty()) {
@@ -742,7 +754,13 @@ impl App {
         if self.focus_id() != Some(id) {
             self.focus_pane(id);
         }
-        if let Some((pt, side)) = self.point_in(id, self.mouse) {
+        let mode = *self.panes[&id].term.lock().mode();
+        // Shift keeps selecting text, the way other terminals do it
+        if mode.intersects(TermMode::MOUSE_MODE) && mode.contains(TermMode::SGR_MOUSE) && !self.mods.shift_key() {
+            self.panes[&id].term.lock().selection = None;
+            self.app_click = Some(id);
+            self.report_click(id, true);
+        } else if let Some((pt, side)) = self.point_in(id, self.mouse) {
             self.panes[&id].term.lock().selection = Some(Selection::new(SelectionType::Simple, pt, side));
             self.selecting = Some(id);
         }
@@ -1016,5 +1034,19 @@ impl ApplicationHandler<UserEvent> for App {
             }
             _ => {}
         }
+    }
+}
+
+/// Press and release of the left button, columns and rows from 0
+fn sgr_click(column: usize, line: i32, pressed: bool) -> Vec<u8> {
+    format!("\x1b[<0;{};{}{}", column + 1, line.max(0) + 1, if pressed { 'M' } else { 'm' }).into_bytes()
+}
+
+#[cfg(test)]
+mod click_tests {
+    #[test]
+    fn a_click_is_sent_as_sgr() {
+        assert_eq!(super::sgr_click(0, 0, true), b"\x1b[<0;1;1M");
+        assert_eq!(super::sgr_click(4, 2, false), b"\x1b[<0;5;3m");
     }
 }

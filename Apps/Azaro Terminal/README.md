@@ -40,6 +40,7 @@ Ctrl+Shift stands in for cmux's Cmd
 | Ctrl+C, Ctrl+Shift+C | copy (Ctrl+C only when text is selected) |
 | Ctrl+V, Ctrl+Shift+V, Shift+Insert | paste |
 | right click | copy a selection, or paste |
+| left click | goes to the app when it asks for the mouse (Zwake does), Shift + drag still selects |
 | Ctrl+= Ctrl+- Ctrl+0 | zoom |
 | Shift+PageUp and PageDown | scroll |
 
@@ -80,7 +81,7 @@ For Claude Code, `"preferredNotifChannel": "iterm2"` in `~/.claude/settings.json
 
 The sidebar shows each workspace's folder and git branch. The default PowerShell reports its folder after every command through a prompt hook passed at start, nothing is written to your profile
 
-Not built yet: tabs inside a pane, find, an `azaro notify` command for hooks, session restore, listening ports, dragging dividers with the mouse, right to left text, mouse clicks sent to apps, Linux clipboard
+Not built yet: tabs inside a pane, find, an `azaro notify` command for hooks, session restore, listening ports, dragging dividers with the mouse, right to left text, mouse drag sent to apps, Linux clipboard
 
 ## How it's made
 
