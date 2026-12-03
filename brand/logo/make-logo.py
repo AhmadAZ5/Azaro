@@ -216,6 +216,18 @@ save_ico("bw/apps/pdf/azaro-pdf.ico", [16, 20, 24, 30, 32, 36, 40, 48, 64, 128, 
 for S in (16, 22, 24, 32, 48, 64, 128, 256, 512):
     save(bw(flat_pdf(S)), f"bw/apps/pdf/hicolor/{S}x{S}/apps/azaro-pdf.png")
 
+# The icon of .pdf files opened by Reader: the same page with text lines instead of the A. Resource 2 in the exe
+def by_size(grids, S):
+    n = S if S in grids else max((n for n in grids if S % n == 0), default=None) or max(n for n in grids if n <= S)
+    return fit(grids[n], S, S, fill=1)
+
+
+FILE_PDF = {int(p.stem[7:]): grid(p.relative_to(HERE), CLEAR) for p in HERE.glob("pdffile[0-9]*.txt")}
+FLAT_FILE = {int(p.stem[4:]): grid(p, CLEAR) for p in (HERE.parent / "pdf-icon").glob("file[0-9]*.txt")}
+SIZES_ICO = [16, 20, 24, 30, 32, 36, 40, 48, 64, 128, 256]
+save_ico("apps/pdf/azaro-pdf-file.ico", SIZES_ICO, draw=lambda S: by_size(FILE_PDF, S))
+save_ico("bw/apps/pdf/azaro-pdf-file.ico", SIZES_ICO, True, draw=lambda S: by_size(FLAT_FILE, S))
+
 # Windows folder icon
 save_ico("folder/folder.ico", [16, 24, 32, 48, 64, 128, 256], draw=folder_icon, twin=lambda img: ink(img, BLACK))
 for folder in ("folder", "bw/folder"):

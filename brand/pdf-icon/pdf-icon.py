@@ -325,7 +325,8 @@ def rnd(v):
     return int(v + 0.5)  # Python's round() rounds 0.5 to even, which made sizes jump unevenly
 
 
-def page_at(n):
+def page_at(n, file=False):
+    """The app's page carries the A. `file` is the icon of the documents themselves: the same page with text lines"""
     g = Grid(n)
     e = max(1, rnd(n / 16))                                   # edge and leg unit
     x0, x1 = rnd(n * 2 / 32), n - 1 - rnd(n * 2 / 32)
@@ -340,18 +341,24 @@ def page_at(n):
     if n >= 30:
         g.rect(x1 - f, y0, x1 - f, y0 + f, "c")
         g.rect(x1 - f, y0 + f, x1, y0 + f, "c")
-        b, t = rnd(y0 + H * 0.78), rnd(y0 + H * 0.26)
-        l, ap, r, w = x0 + W * 0.14, x0 + W * 0.40, x0 + W * 0.64, rnd(n * 3 / 32)
+    if not file:
+        b, t = rnd(y0 + H * (0.78 if n >= 30 else 0.82)), rnd(y0 + H * (0.26 if n >= 30 else 0.30))
+        l, ap, r, w = x0 + W * 0.14, x0 + W * 0.40, x0 + W * 0.64, max(2, rnd(n * 3 / 32))
         lean = lambda x, y: rnd(x + K12 * (b - y))
         g.line(lean(l, b), b, lean(ap, t), t, "K", w=w)
         g.line(lean(ap, t), t, lean(r, b), b, "K", w=w)
         by = rnd(y0 + H * 0.60)
         g.rect(rnd(x0 + W * 0.10), by, rnd(x0 + W * 0.74), by + e - 1, "Y")
         g.line(lean(ap, t), t, lean(r, b), b, "K", w=w)  # right leg again so the bar goes under it
+    elif n >= 30:
+        left, thick = x0 + rnd(W * 0.16), max(2, rnd(n / 20))
+        for frac, stop in ((0.24, 0.52), (0.38, 0.84), (0.52, 0.84), (0.66, 0.84), (0.80, 0.50)):
+            y = y0 + rnd(H * frac)
+            g.rect(left, y, x0 + rnd(W * stop), y + thick - 1, "K")
     else:
-        for i, frac in enumerate((0.38, 0.52, 0.66)):
+        for k, frac in enumerate((0.38, 0.52, 0.66)):
             y = rnd(y0 + H * frac)
-            g.rect(x0 + 2, y, x1 - (5 if i == 2 else 3), y, "K")
+            g.rect(x0 + 2, y, x1 - (5 if k == 2 else 3), y, "K")
     span = rnd(n * 0.32)
     g.dissolve(lambda x, y: x + y >= x1 + y1 - span, lambda x, y: (x + y - (x1 + y1 - span)) / span, n,
                keep="KY", push=(e, e), red_mix=0.4)
@@ -366,6 +373,7 @@ for i, n in enumerate(SIZES):
     text = page_at(n).text()
     assert all(len(row) == n for row in text.split()) and len(text.split()) == n
     (HERE / f"page{n}.txt").write_text(text)
+    (HERE / f"file{n}.txt").write_text(page_at(n, file=True).text())
     pic = img(text, SHAPE)
     x = pad + i * (row_h + pad)
     d.text((x, pad // 2), f"{n} px", fill=(255, 255, 255))

@@ -12,6 +12,7 @@ Pixel art, italic woven AZ with a red dissolve (italic 4 in `brand/logo-drafts/c
 | Website | `web/` (favicon.ico, favicon-16/32/48, apple-touch-icon, icon-192/512, site.webmanifest, og-image) |
 | Windows app | `app/azaro.ico` (16 to 256) |
 | Azaro Reader exe and window | `apps/pdf/azaro-pdf.ico`, Linux `apps/pdf/hicolor/<size>/apps/azaro-pdf.png` |
+| `.pdf` files opened by Azaro Reader | `apps/pdf/azaro-pdf-file.ico`, the page with lines instead of the A |
 | Azaro Terminal exe and window | `apps/terminal/azaro-terminal.ico`, Linux `apps/terminal/hicolor/<size>/apps/azaro-terminal.png` |
 | Azaro Code exe and window | `apps/code/azaro-code.ico`, Linux `apps/code/hicolor/<size>/apps/azaro-code.png` |
 | Azaro Files exe and window | `apps/files/azaro-files.ico`, Linux `apps/files/hicolor/<size>/apps/azaro-files.png` |
@@ -28,4 +29,4 @@ Rules
 
 3- 16 px is hand placed in `fav16.txt`, 22 to 48 px are redrawn at their size, 64 px and up are the 96 px logo scaled. The folder icon has no box and a black outline, its 64 px and up are a 64 px AZ scaled so it fills the width
 
-4- app icons are shaped, no box behind them: grids on a clear background, one per size Windows asks for (`pdf16.txt` to `pdf48.txt` drawn flat by `brand/pdf-icon/pdf-icon.py` then shaded by `brand/pdf-icon/pdf-depth.py`, `term16.txt` to `term48.txt` and `code16.txt` to `code48.txt` drawn by `brand/app-icons/app-icons.py`, `apps/files/files16.txt` to `files48.txt` by `brand/app-icons/files-icons.py`), bigger sizes are scaled by whole numbers
+4- app icons are shaped, no box behind them: grids on a clear background, one per size Windows asks for (`pdf16.txt` to `pdf48.txt` drawn flat by `brand/pdf-icon/pdf-icon.py` then shaded by `brand/pdf-icon/pdf-depth.py`, which also writes the file icon grids `pdffile16.txt` to `pdffile48.txt`, `term16.txt` to `term48.txt` and `code16.txt` to `code48.txt` drawn by `brand/app-icons/app-icons.py`, `apps/files/files16.txt` to `files48.txt` by `brand/app-icons/files-icons.py`), bigger sizes are scaled by whole numbers

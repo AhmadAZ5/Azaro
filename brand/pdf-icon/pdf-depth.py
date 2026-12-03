@@ -1,4 +1,5 @@
 # Run: python brand/pdf-icon/pdf-depth.py   shades the flat page grids into the Reader icon grids brand/logo/pdf<size>.txt
+# and the .pdf file icon grids brand/logo/pdffile<size>.txt
 # and writes compare-pdf-depth-final.png. Run it after pdf-icon.py, before logo/make-logo.py. The shape never changes, only shades
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
@@ -11,9 +12,9 @@ PAL = {".": None, "K": (0, 0, 0), "R": (255, 77, 94),
 AQUA, YELLOW = "ACce", "LYyd"  # light to dark
 
 
-def load(n):
-    """The flat grid pdf-icon.py draws"""
-    return [list(r) for r in (HERE / f"page{n}.txt").read_text().split()]
+def load(n, kind="page"):
+    """The flat grid pdf-icon.py draws: "page" is the app, "file" the documents"""
+    return [list(r) for r in (HERE / f"{kind}{n}.txt").read_text().split()]
 
 
 def solid(g):
@@ -100,9 +101,10 @@ def shade(g):
 
 SIZES = (16, 20, 24, 30, 32, 36, 40, 48)
 for n in SIZES:
-    made = shade(load(n))
-    assert [[c == "." for c in r] for r in made] == [[c == "." for c in r] for r in load(n)], "the shape changed"
-    (LOGO / f"pdf{n}.txt").write_text("".join("".join(r) + chr(10) for r in made))
+    for kind, name in (("page", "pdf"), ("file", "pdffile")):
+        made = shade(load(n, kind))
+        assert [[c == "." for c in r] for r in made] == [[c == "." for c in r] for r in load(n, kind)], "the shape changed"
+        (LOGO / f"{name}{n}.txt").write_text("".join("".join(r) + chr(10) for r in made))
 
 BIG, PAD = 384, 24
 sheet = Image.new("RGB", (PAD + 2 * (BIG + PAD), 2 * BIG + 200), (0x50, 0x50, 0x50))
