@@ -5,7 +5,7 @@ use crate::link::{self, Event, Job, Link, Msg, Stopper};
 use crate::options::{self, AfterGo, Options};
 use crate::store::Store;
 use crate::team::{self, DOCTOR, Kind, Member, display};
-use crate::{claude, clipboard, doctor, gemini, guard, hq, limits, save, setup, skills};
+use crate::{claude, clipboard, complete, doctor, gemini, guard, hq, input, judge, limits, save, setup, skills};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -18,35 +18,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 const GLOBAL: &str = "global";
 
-const HELP: &str = "TEAM
-Zwake opens empty
-/add name [model]   new teammate, or one you had here back with their memory
-/resume   everyone from before, their groups and the old chat
-/remove name   take one off
-/model [name] [model]   change a model
-/mute /ban /promote name   again undoes, ♛ is your right hand
-F2   the team box
-/ungroup name   close a group chat
-STOP AND SAFETY
-Esc or Ctrl+C or /kill   stop everyone, mid sentence
-/kill name   stop only that one
-go, go a, go: ...   lets them work without asking, risky commands still ask
-FILES AND GIT
-/save [label]   a copy of your files in saves/
-/undo [n]   back to the newest save point, or the n-th
-/setup [hackathon] [public]   folders, git and GitHub
-UNDERSTANDING
-/simplify something   explained in plain words
-/visualise [part]   a diagram page of the code
-/brand [idea]   a logo and brand, the way Azaro's was made
-SKILLS
-/skilladd [name or folder] [here]   alone lists them
-/skilldel name [here]
-OTHER
-/copy [all]   the last reply, or the whole chat, to your clipboard
-/settings   /doctor [problem]   /limits   /new   /help   /stop closes Zwake
-CHATS
-tab changes chat. In global everyone alive answers, @name picks one";
+/// What /quick brings in. The full id keeps Z on 5.5 when newer Sonnets come out
+const QUICK_MODEL: &str = "claude-sonnet-5-5";
 
 const TEAM_HOWTO: &str = "When a job needs more than you, propose the smallest team for the least tokens and time, say why, and end with one line:\n\
 TEAM groupname: name=model, name=model\n\
@@ -78,7 +51,13 @@ pub enum Overlay {
     Confirm { title: String, lines: Vec<String>, scroll: usize, seen_end: bool, action: Action },
 }
 
+#[derive(Default)]
 pub struct Line {
+    /// what they did while saying this, behind the "..."
+    pub done: Vec<String>,
+    pub open: bool,
+    /// which turn wrote it, 0 for none
+    pub turn: u64,
     /// None is Eng.Awni or Zwake itself
     pub who: Option<Kind>,
     pub label: String,
@@ -94,6 +73,9 @@ pub struct Room {
 }
 
 struct Turn {
+    id: u64,
+    /// a folder this turn may write in without asking
+    writes: Option<PathBuf>,
     member: usize,
     chat: usize,
     reply: String,
@@ -105,7 +87,38 @@ struct Turn {
     visual: Option<SystemTime>,
 }
 
+/// A worker's request the right hand is looking at
+struct Judging {
+    who: String,
+    name: String,
+    details: Vec<String>,
+    reply: Sender<bool>,
+    stop: Stopper,
+}
+
+/// /compare while it runs
+struct Compare {
+    question: String,
+    answers: Vec<(String, String)>,
+    summing: bool,
+}
+
 pub struct App {
+    /// characters between the cursor and the end of what is typed
+    pub from_end: usize,
+    /// the highlighted suggestion, and whether arrows moved it
+    pub pick: usize,
+    picked: bool,
+    /// the input whose suggestions were closed with Esc
+    dismissed: String,
+    /// columns of the typing box and where the "..." rows are, both set when drawn
+    pub input_width: usize,
+    pub hits: Vec<(u16, u64)>,
+    turns_started: u64,
+    /// /allow, never saved: it is off every time Zwake opens
+    pub allow: bool,
+    judging: Option<Judging>,
+    compare: Option<Compare>,
     pub folder: PathBuf,
     pub team: Vec<Member>,
     pub groups: Vec<Group>,
@@ -148,7 +161,7 @@ const READ_TIME: Duration = Duration::from_millis(700);
 
 fn line_of(team: &[Member], entry: &Entry) -> Line {
     let who = team.iter().find(|m| display(&m.name) == entry.name).map(|m| m.kind);
-    Line { who, label: hq::clean(&entry.name), text: hq::clean(&entry.text) }
+    Line { who, label: hq::clean(&entry.name), text: hq::clean(&entry.text), ..Line::default() }
 }
 
 /// Only these count: "go", "go a", "go: ...", "go, ...". "go check this" is a normal sentence
@@ -196,6 +209,16 @@ impl App {
         let opened_at = store.history(GLOBAL).len();
         let options = store.options();
         let mut app = Self {
+            from_end: 0,
+            pick: 0,
+            picked: false,
+            dismissed: String::new(),
+            input_width: 80,
+            hits: Vec::new(),
+            turns_started: 0,
+            allow: false,
+            judging: None,
+            compare: None,
             folder,
             team: Vec::new(),
             groups: Vec::new(),
@@ -274,7 +297,7 @@ impl App {
     }
 
     fn tell(&mut self, chat: usize, text: &str) {
-        self.push(chat, Line { who: None, label: "·".into(), text: hq::clean(text) });
+        self.push(chat, Line { label: "·".into(), text: hq::clean(text), ..Line::default() });
     }
 
     /// A word from Zwake itself, on screen only
@@ -368,7 +391,8 @@ impl App {
         let (chat, latest) = self.asked.clone();
         let key = self.talk_of(chat);
         let in_group = self.group_at(chat);
-        let auto = if in_group.is_some() { self.auto_for(index, "go") } else { self.auto_for(index, &latest) };
+        let comparing = self.compare.as_ref().map(|c| c.summing);
+        let auto = if in_group.is_some() { self.auto_for(index, "go") } else { self.auto_for(index, if comparing.is_some() { "" } else { &latest }) };
         let briefing = self.briefing(index, chat);
         let mut hasher = DefaultHasher::new();
         briefing.hash(&mut hasher);
@@ -380,6 +404,9 @@ impl App {
         let talk = member.talks.entry(key).or_default();
         let unseen = &history[talk.seen.min(history.len())..];
         let mut prompt = match in_group {
+            // no handover: nobody may see what the others said
+            _ if comparing == Some(false) => format!("Answer this on your own, the others are asked the same separately. Change nothing: {latest}"),
+            _ if comparing == Some(true) => latest,
             Some(g) => {
                 let fresh: String = unseen.iter().filter(|e| e.name != me).map(chat::render).collect();
                 group::prompt(&self.groups[g], &name, if fresh.is_empty() { &latest } else { &fresh })
@@ -397,7 +424,8 @@ impl App {
         let model = if member.is_doctor() { Some(self.options.doctor_model.clone()).filter(|m| !m.is_empty()) } else { member.model.clone() };
         let stop = Stopper::default();
         let job = Job { prompt, model, session, stop: stop.clone() };
-        self.turn = Some(Turn { member: index, chat, reply: String::new(), auto, stop, stopped: false, visual: None });
+        self.turns_started += 1;
+        self.turn = Some(Turn { id: self.turns_started, writes: None, member: index, chat, reply: String::new(), auto, stop, stopped: false, visual: None });
         #[cfg(test)]
         if self.offline {
             return;
@@ -445,8 +473,9 @@ impl App {
             String::new()
         };
         format!(
-            "You are {me}, working in Azaro Zwake. This is {place}.\n{crown}The team: {}.\nZwake's commands, only Eng.Awni types them:\n{HELP}\nNever open or change another AI's folder inside .zwake.\n\n{}",
+            "You are {me}, working in Azaro Zwake. This is {place}.\n{crown}The team: {}.\nZwake's commands, only Eng.Awni types them:\n{}\nNever open or change another AI's folder inside .zwake.\n\n{}",
             team.join(", "),
+            complete::help(),
             self.store.briefing()
         )
     }
@@ -493,6 +522,7 @@ impl App {
             }
         };
         let (chat, prompt) = (self.chat, hq::clean(prompt));
+        self.compare = None;
         self.input.clear();
         self.back = 0;
         self.rooms[chat].needs_you = false;
@@ -847,6 +877,7 @@ impl App {
     /// Stops the one working and everyone still in line
     fn stop_all(&mut self) {
         self.queue.clear();
+        self.compare = None;
         self.stop_turn();
     }
 
@@ -858,6 +889,9 @@ impl App {
         let name = display(&self.team[turn.member].name);
         // dropping the reply answers no
         self.ask = None;
+        if let Some(judging) = self.judging.take() {
+            judging.stop.stop();
+        }
         self.tell(chat, &format!("stopped {name}"));
     }
 
@@ -920,7 +954,7 @@ impl App {
     }
 
     /// /simplify, /visualise and /brand: a written task for the right hand, or Claude, in its private chat
-    fn task(&mut self, typed: &str, prompt: String, visual: bool) {
+    fn task(&mut self, typed: &str, prompt: String, visual: bool, writes: Option<PathBuf>) {
         if self.turn.is_some() {
             return self.note("someone is still working, Esc stops them");
         }
@@ -930,6 +964,7 @@ impl App {
         };
         let chat = index + 1;
         self.show_chat(chat);
+        self.compare = None;
         let entry = Entry { name: YOU.into(), text: hq::clean(typed) };
         self.push(chat, line_of(&self.team, &entry));
         self.record(chat, entry);
@@ -939,6 +974,7 @@ impl App {
         self.next();
         if let Some(turn) = self.turn.as_mut() {
             turn.visual = visual.then_some(since);
+            turn.writes = writes;
         }
     }
 
@@ -1064,7 +1100,7 @@ impl App {
                 Kind::ALL.into_iter().for_each(|k| self.refresh_limits(k));
                 self.note("asking for limits...");
             }
-            "/help" => self.note(HELP),
+            "/help" => self.note(&complete::help()),
             "/doctor" => self.start_doctor(&rest),
             "/add" | "/remove" | "/model" | "/mute" | "/ban" | "/promote" => self.named(word, &args),
             "/save" => self.save_point(&rest),
@@ -1081,7 +1117,7 @@ impl App {
             },
             "/simplify" if !rest.is_empty() => {
                 let prompt = format!("Explain this to Eng.Awni in plain words, as to someone new to it, with one small example if it helps. Read what you need but change nothing: {rest}");
-                self.task(&line, prompt, false);
+                self.task(&line, prompt, false, None);
             }
             "/simplify" => self.note("/simplify what? a file, an error or an idea"),
             "/visualise" => {
@@ -1090,7 +1126,7 @@ impl App {
                     "Make one page that helps Eng.Awni understand the code of {part}: the parts, how they connect and what happens step by step, with plain labels. \
                      Write it as a single HTML file in docs/visuals/, inline CSS and SVG, no scripts and nothing loaded from the internet. Change no other file"
                 );
-                self.task(&line, prompt, true);
+                self.task(&line, prompt, true, None);
             }
             "/brand" => {
                 let prompt = format!(
@@ -1098,8 +1134,21 @@ impl App {
                      Steps, one at a time, waiting for Eng.Awni between them: 1- ask the name, what it is and the feel he wants. 2- draw 4 options with a script and put them side by side in one picture in brand/logo-drafts/. \
                      3- he picks or asks for changes, build nothing before that. 4- one script builds every size, .ico, black on white, web and social files in brand/logo/. 5- brand/logo/README.md says which file goes where and the rules, with the colours. Never hand edit built files.\n{rest}"
                 );
-                self.task(&line, prompt, false);
+                self.task(&line, prompt, false, None);
             }
+            "/plan" if !rest.is_empty() => {
+                let prompt = format!(
+                    "Write a plan for this job: {rest}\nUse these headings: Goal, Steps, Files to Create, Files to Modify, Reusability Notes, Comments Plan. Keep it short and plain. \
+                     Save it as docs/plans/{}-short-name.md, change no other file and do none of the job. End by saying: say go to do it",
+                    &chat::stamp()[..10]
+                );
+                self.task(&line, prompt, false, Some(self.folder.join("docs").join("plans")));
+            }
+            "/plan" => self.note("/plan what? say the job"),
+            "/compare" if !rest.is_empty() => self.compare(&rest),
+            "/compare" => self.note("/compare what? ask a question"),
+            "/quick" => self.quick(),
+            "/allow" => self.toggle_allow(),
             _ => {
                 self.input = line.clone();
                 self.note("unknown command, /help lists them");
@@ -1107,10 +1156,209 @@ impl App {
         }
     }
 
+    /// Z and sara in one go, running it again changes nothing
+    fn quick(&mut self) {
+        if self.turn.is_some() {
+            return self.note("someone is still working, Esc stops them");
+        }
+        match team::find(&self.team, "z") {
+            None => self.add("z", Some(QUICK_MODEL)),
+            Some(i) if self.team[i].kind != Kind::Claude => self.note("z runs on another program here, /remove z first"),
+            Some(i) if self.team[i].model.as_deref() != Some(QUICK_MODEL) => self.set_model(i, Some(QUICK_MODEL.into())),
+            Some(_) => {}
+        }
+        if let Some(i) = team::find(&self.team, "z").filter(|&i| self.team[i].kind == Kind::Claude && !self.team[i].promoted) {
+            self.toggle("/promote", i);
+        }
+        match team::find(&self.team, "sara") {
+            None => self.add("sara", Some("gemini")),
+            Some(i) if self.team[i].kind != Kind::Gemini => self.note("sara runs on another program here, /remove sara first"),
+            Some(_) => {}
+        }
+    }
+
+    fn toggle_allow(&mut self) {
+        if self.allow {
+            self.allow = false;
+            return self.note("allow is off, requests come to you again");
+        }
+        let Some(lead) = self.team.iter().find(|m| m.promoted) else { return self.note("/allow is about your right hand, /promote someone first") };
+        let name = display(&lead.name);
+        let workers = if lead.kind == Kind::Claude { format!("{name} answers the others") } else { "the others still ask you, only a Claude right hand can answer for you".to_string() };
+        self.allow = true;
+        self.note(&format!("allow is on: {name} never asks, {workers}. Deleting, push, force and AI settings still come to you. /allow turns it off"));
+    }
+
+    /// The right hand, when it can answer requests for you
+    fn judge_for(&self) -> Option<usize> {
+        self.team.iter().position(|m| m.promoted && m.alive && !m.muted && !m.banned && m.kind == Kind::Claude && !m.is_doctor())
+    }
+
+    fn compare(&mut self, question: &str) {
+        if self.turn.is_some() {
+            return self.note("someone is still working, Esc stops them");
+        }
+        let targets = match team::route(&self.team, 0, question) {
+            Ok((targets, _)) if targets.len() > 1 => targets,
+            Ok(_) => return self.note("/compare needs two who can answer"),
+            Err(why) => return self.note(&why),
+        };
+        self.show_chat(0);
+        let question = hq::clean(question);
+        let entry = Entry { name: YOU.into(), text: format!("/compare {question}") };
+        self.push(0, line_of(&self.team, &entry));
+        self.record(0, entry);
+        self.asked = (0, question.clone());
+        self.compare = Some(Compare { question, answers: Vec::new(), summing: false });
+        self.queue = targets.into();
+        self.next();
+    }
+
+    /// Once everyone answered, one of them puts the answers side by side
+    fn compare_step(&mut self) {
+        if self.turn.is_some() || !self.queue.is_empty() {
+            return;
+        }
+        let Some(mut compare) = self.compare.take() else { return };
+        if compare.summing || compare.answers.len() < 2 {
+            return;
+        }
+        let able = |m: &Member| m.alive && !m.muted && !m.is_doctor() && m.kind.wired();
+        let Some(index) = self.team.iter().position(|m| able(m) && m.promoted).or_else(|| self.team.iter().position(|m| able(m) && m.kind == Kind::Claude)).or_else(|| self.team.iter().position(able)) else { return };
+        let answers: Vec<String> = compare.answers.iter().map(|(who, said)| format!("{who}:\n{said}")).collect();
+        let prompt = format!(
+            "These answers to \"{}\" were written separately. Put them side by side in a few short lines: what each says, where they differ, which one to pick and why. Change nothing.\n\n{}",
+            compare.question,
+            answers.join("\n\n")
+        );
+        compare.summing = true;
+        self.compare = Some(compare);
+        self.asked = (0, prompt);
+        self.queue = [index].into();
+        self.next();
+    }
+
+    /// The line this turn is writing, made on its first word or action
+    fn turn_line(&mut self) -> Option<&mut Line> {
+        let turn = self.turn.as_ref().filter(|t| !t.stopped)?;
+        let (id, chat, member) = (turn.id, turn.chat, turn.member);
+        let at = match self.rooms[chat].lines.iter().rposition(|l| l.turn == id) {
+            Some(at) => at,
+            None => {
+                let (kind, label) = (self.team[member].kind, display(&self.team[member].name));
+                self.push(chat, Line { who: Some(kind), label, turn: id, ..Line::default() });
+                self.rooms[chat].lines.len() - 1
+            }
+        };
+        self.rooms[chat].unread |= chat != self.chat;
+        self.rooms[chat].lines.get_mut(at)
+    }
+
+    /// Something done, not said: it goes behind the "..."
+    fn act(&mut self, what: String) {
+        if let Some(line) = self.turn_line() {
+            line.done.push(what);
+        }
+    }
+
+    pub fn click(&mut self, row: u16) {
+        let Some(&(_, id)) = self.hits.iter().find(|(y, _)| *y == row) else { return };
+        if matches!(self.overlay, Overlay::None)
+            && let Some(line) = self.rooms[self.chat].lines.iter_mut().find(|l| l.turn == id)
+        {
+            line.open = !line.open;
+        }
+    }
+
+    pub fn wheel(&mut self, up: bool) {
+        let arrow = if up { KeyCode::Up } else { KeyCode::Down };
+        if self.ask.is_some() {
+            self.ask_key(arrow);
+        } else if !matches!(self.overlay, Overlay::None) {
+            self.overlay_key(arrow);
+        } else {
+            self.back = if up { self.back + 3 } else { self.back.saturating_sub(3) };
+        }
+    }
+
+    pub fn cursor(&self) -> usize {
+        let length = self.input.chars().count();
+        length - self.from_end.min(length)
+    }
+
+    fn move_to(&mut self, at: usize) {
+        self.from_end = self.input.chars().count().saturating_sub(at);
+    }
+
+    fn byte_of(&self, at: usize) -> usize {
+        self.input.char_indices().nth(at).map_or(self.input.len(), |(byte, _)| byte)
+    }
+
+    fn insert(&mut self, text: &str) {
+        let at = self.byte_of(self.cursor());
+        self.input.insert_str(at, text);
+        (self.pick, self.picked) = (0, false);
+    }
+
+    /// Removes the character at `at`
+    fn erase(&mut self, at: usize) {
+        let byte = self.byte_of(at);
+        if byte < self.input.len() {
+            self.input.remove(byte);
+            (self.pick, self.picked) = (0, false);
+        }
+    }
+
+    pub fn suggestions(&self) -> Vec<complete::Suggestion> {
+        let typing = self.ask.is_none() && matches!(self.overlay, Overlay::None) && self.from_end == 0;
+        if !typing || self.input.contains('\n') || self.input == self.dismissed {
+            return Vec::new();
+        }
+        let named = |team: &[Member]| team.iter().filter(|m| !m.is_doctor()).map(|m| m.name.clone()).collect();
+        let mut names = complete::Names { team: named(&self.team), parked: named(&self.parked), groups: self.groups.iter().map(|g| g.name.clone()).collect(), ..Default::default() };
+        // reading the skill folders only while their commands are typed
+        if self.input.starts_with("/skill") {
+            names.addable = skills::available();
+            names.skills = skills::list(&self.store.data.join("shared").join("skills"));
+        }
+        complete::suggest(&self.input, &names)
+    }
+
+    /// Puts the highlighted suggestion in place of the word being typed
+    fn accept(&mut self, found: &[complete::Suggestion]) {
+        let Some(chosen) = found.get(self.pick.min(found.len().saturating_sub(1))) else { return };
+        let keep = self.input.len() - complete::word(&self.input).len();
+        self.input.truncate(keep);
+        self.input.push_str(&chosen.word);
+        self.input.push(' ');
+        (self.pick, self.picked, self.from_end) = (0, false, 0);
+    }
+
+    /// true when the key was used on the suggestions
+    fn suggestion_key(&mut self, code: KeyCode) -> bool {
+        let found = self.suggestions();
+        if found.is_empty() {
+            return false;
+        }
+        let last = found.len() - 1;
+        let typed = complete::word(&self.input);
+        // Enter finishes a half typed word, but never changes a line that is already complete
+        let fills = self.picked || (!typed.is_empty() && !found.iter().any(|s| s.word.eq_ignore_ascii_case(typed)));
+        match code {
+            KeyCode::Up => (self.pick, self.picked) = (self.pick.min(last).checked_sub(1).unwrap_or(last), true),
+            KeyCode::Down => (self.pick, self.picked) = (if self.pick >= last { 0 } else { self.pick + 1 }, true),
+            KeyCode::Tab => self.accept(&found),
+            KeyCode::Enter if fills => self.accept(&found),
+            KeyCode::Esc => self.dismissed = self.input.clone(),
+            _ => return false,
+        }
+        true
+    }
+
     /// What /copy takes: the last reply on this tab, or everything said on it, without names and frames
     fn copied(&self, all: bool) -> Option<String> {
         let lines = &self.rooms[self.chat].lines;
-        let said = |l: &&Line| !l.label.contains('⚙') && l.label != "·";
+        let said = |l: &&Line| l.label != "·" && !l.text.is_empty();
         if all {
             let text: Vec<String> = lines.iter().filter(said).map(|l| format!("{}: {}", l.label, l.text)).collect();
             return (!text.is_empty()).then(|| text.join("\n"));
@@ -1121,7 +1369,10 @@ impl App {
     /// A pasted piece that must not act as keys: new lines and tabs
     pub fn paste(&mut self, text: &str) {
         if matches!(self.overlay, Overlay::None) {
-            self.input.extend(hq::clean(&text.replace('\r', "\n")).chars());
+            if self.input.is_empty() {
+                self.from_end = 0;
+            }
+            self.insert(&hq::clean(&text.replace('\r', "\n")));
         }
     }
 
@@ -1135,8 +1386,7 @@ impl App {
             }
         }
         let verdict = if allow { "allowed" } else { "refused" };
-        let chat = self.turn.as_ref().map_or(self.chat, |t| t.chat);
-        self.tell(chat, &format!("{verdict}: {} {}", ask.who, ask.name));
+        self.act(format!("{verdict}: {} {}", ask.who, ask.name));
     }
 
     pub fn key(&mut self, key: KeyEvent) {
@@ -1158,6 +1408,21 @@ impl App {
         } else if !matches!(self.overlay, Overlay::None) {
             return self.overlay_key(key.code);
         }
+        // a line cleared elsewhere must not leave the cursor behind
+        if self.input.is_empty() {
+            self.from_end = 0;
+        }
+        if control && matches!(key.code, KeyCode::Char('o')) {
+            if let Some(line) = self.rooms[self.chat].lines.iter_mut().rev().find(|l| !l.done.is_empty()) {
+                line.open = !line.open;
+            }
+            return;
+        }
+        if self.suggestion_key(key.code) {
+            return;
+        }
+        let rows = input::rows(&self.input, self.input_width);
+        let at = self.cursor();
         match key.code {
             KeyCode::F(2) => self.overlay = Overlay::Team { row: 0 },
             KeyCode::Tab => self.show_chat((self.chat + 1) % self.rooms.len()),
@@ -1166,14 +1431,28 @@ impl App {
             KeyCode::Esc if self.input.is_empty() => self.stop_all(),
             KeyCode::Esc => self.input.clear(),
             KeyCode::Backspace => {
-                self.input.pop();
+                if let Some(before) = at.checked_sub(1) {
+                    self.erase(before);
+                }
             }
-            // the mouse wheel arrives as arrow keys in a full screen app
+            KeyCode::Delete => {
+                if self.from_end > 0 {
+                    self.erase(at);
+                    self.from_end -= 1;
+                }
+            }
+            KeyCode::Left => self.move_to(at.saturating_sub(1)),
+            KeyCode::Right => self.move_to(at + 1),
+            KeyCode::Home => self.move_to(input::home(&rows, at)),
+            KeyCode::End => self.move_to(input::end(&rows, at)),
+            // a message of several rows is walked through, otherwise the arrows scroll the chat
+            KeyCode::Up if rows.len() > 1 => self.move_to(input::vertical(&rows, at, true).unwrap_or(at)),
+            KeyCode::Down if rows.len() > 1 => self.move_to(input::vertical(&rows, at, false).unwrap_or(at)),
             KeyCode::Up => self.back += 1,
             KeyCode::Down => self.back = self.back.saturating_sub(1),
             KeyCode::PageUp => self.back += 5,
             KeyCode::PageDown => self.back = self.back.saturating_sub(5),
-            KeyCode::Char(c) if !control && !c.is_control() => self.input.push(c),
+            KeyCode::Char(c) if !control && !c.is_control() => self.insert(c.encode_utf8(&mut [0; 4])),
             _ => {}
         }
     }
@@ -1290,23 +1569,24 @@ impl App {
     }
 
     /// A reply, or a piece of one, from the AI whose turn it is
-    fn heard(&mut self, who: &str, kind: Kind, text: &str, piece: bool) {
+    fn heard(&mut self, text: &str, piece: bool) {
         let text = hq::clean(text);
         let Some(turn) = self.turn.as_mut().filter(|t| !t.stopped) else { return };
-        let chat = turn.chat;
         if !piece && !turn.reply.is_empty() {
             turn.reply.push('\n');
         }
         turn.reply.push_str(&text);
-        let name = display(who);
-        match self.rooms[chat].lines.last_mut() {
-            Some(line) if piece && line.who == Some(kind) && line.label == name => line.text.push_str(&text),
-            _ => self.push(chat, Line { who: Some(kind), label: name, text }),
+        if let Some(line) = self.turn_line() {
+            if !piece && !line.text.is_empty() {
+                line.text.push('\n');
+            }
+            line.text.push_str(&text);
         }
     }
 
     fn finished(&mut self, error: Option<String>) {
         self.ask = None;
+        self.judging = None;
         let Some(turn) = self.turn.take() else { return };
         let (index, chat, stopped) = (turn.member, turn.chat, turn.stopped);
         let id = self.team[index].name.clone();
@@ -1319,6 +1599,9 @@ impl App {
         member.turns += 1;
         let promoted = member.promoted;
         let reply = hq::plain(&turn.reply);
+        if let Some(compare) = self.compare.as_mut().filter(|c| !c.summing && !stopped && error.is_none() && !reply.trim().is_empty()) {
+            compare.answers.push((name.clone(), reply.clone()));
+        }
         if !reply.trim().is_empty() {
             if !self.joined.contains(&(room.clone(), id.clone())) {
                 self.joined.push((room.clone(), id.clone()));
@@ -1383,6 +1666,29 @@ impl App {
         self.written(result);
         self.refresh_limits(self.team[index].kind);
         self.next();
+        self.compare_step();
+    }
+
+    fn show_ask(&mut self, index: usize, name: String, details: Vec<String>, reply: Sender<bool>) {
+        let who = self.team[index].name.clone();
+        let chat = self.turn.as_ref().map_or(self.chat, |t| t.chat);
+        self.ping(&format!("{} wants {name}", display(&who)));
+        self.ask = Some(Ask { who, name: hq::short(&name), details, shown_since: Instant::now(), scroll: 0, seen_end: false, reply });
+        self.team[index].ring = Some((true, chat));
+    }
+
+    fn ask_judge(&mut self, judge: usize, who: &str, name: String, details: Vec<String>, reply: Sender<bool>) {
+        let stop = Stopper::default();
+        let request = format!("Task Eng.Awni gave: {}\nProject folder: {}\nWorker {who} wants {name} with:\n{}", self.asked.1, self.folder.display(), details.join("\n"));
+        let model = self.team[judge].model.clone();
+        self.act(format!("asked {}: {}", display(&self.team[judge].name), hq::short(&name)));
+        self.judging = Some(Judging { who: who.into(), name, details, reply, stop: stop.clone() });
+        #[cfg(test)]
+        if self.offline {
+            return;
+        }
+        let link = self.link(who);
+        thread::spawn(move || link.send(Event::Judged(judge::ask(model.as_deref(), &request, &stop))));
     }
 
     pub fn event(&mut self, who: &str, event: Event) {
@@ -1407,33 +1713,56 @@ impl App {
                 talk.session = Some(id);
                 member.used_model = hq::clean(&model);
             }
-            Event::Say(text) => self.heard(who, kind, &text, false),
-            Event::Chunk(text) => self.heard(who, kind, &text, true),
+            Event::Say(text) => self.heard(&text, false),
+            Event::Chunk(text) => self.heard(&text, true),
             Event::Tool { label, file } => {
                 if let Some(file) = file {
                     let member = &mut self.team[index];
                     member.previous_file = std::mem::replace(&mut member.last_file, hq::clean(&file));
                 }
-                self.push(chat, Line { who: Some(kind), label: "  ⚙".into(), text: hq::short(&label) });
+                self.act(hq::short(&label));
             }
-            Event::Ask { name, input, reply } => {
-                let (auto, stopped) = self.turn.as_ref().map_or((AfterGo::Ask, false), |t| (t.auto, t.stopped));
+            Event::Ask { name, input, looks, reply } => {
+                let (auto, stopped, writes) = self.turn.as_ref().map_or((AfterGo::Ask, false, None), |t| (t.auto, t.stopped, t.writes.clone()));
                 if stopped {
                     let _ = reply.send(false);
                     return;
                 }
-                let risk = guard::risky(&name, &input);
-                if risk.is_none() && auto_allows(auto, &self.folder, &name, &input) {
-                    let _ = reply.send(true);
-                    return;
-                }
+                // Zwake's own list comes first, the right hand never sees what is on it
+                let risk = guard::risky(&name, &input).or_else(|| (self.allow && guard::loosens(&input)).then_some("it changes what the AIs may do unasked"));
+                let member = &self.team[index];
+                let (lead, doctor) = (member.promoted, member.is_doctor());
                 let mut details = hq::details(&input);
                 if let Some(why) = risk {
                     details.insert(0, format!("RISKY: {why}"));
+                } else if self.allow && lead && !doctor {
+                    let _ = reply.send(true);
+                    return self.act(format!("allowed by /allow: {}", hq::short(&name)));
+                } else if let Some(judge) = self.judge_for().filter(|_| self.allow && !looks && !doctor) {
+                    // too long to show the judge whole means you read it yourself
+                    if details.iter().map(String::len).sum::<usize>() < 6000 {
+                        return self.ask_judge(judge, who, name, details, reply);
+                    }
+                } else if auto_allows(auto, &self.folder, &name, &input) || writes.is_some_and(|dir| auto_allows(AfterGo::Edits, &dir, &name, &input)) {
+                    let _ = reply.send(true);
+                    return;
                 }
-                self.ask = Some(Ask { who: who.into(), name: hq::short(&name), details, shown_since: Instant::now(), scroll: 0, seen_end: false, reply });
-                self.team[index].ring = Some((true, chat));
-                self.ping(&format!("{} wants {name}", display(who)));
+                self.show_ask(index, name, details, reply);
+            }
+            Event::Judged(verdict) => {
+                let Some(judging) = self.judging.take().filter(|j| j.who == who) else { return };
+                let judge = self.judge_for().map_or("your right hand".to_string(), |i| display(&self.team[i].name));
+                match verdict.filter(|_| self.allow) {
+                    Some((true, why)) => {
+                        let _ = judging.reply.send(true);
+                        self.act(format!("{judge} allowed {}: {}", hq::short(&judging.name), hq::short(&why)));
+                    }
+                    Some((false, why)) => {
+                        let _ = judging.reply.send(false);
+                        self.tell(chat, &format!("{judge} refused {}: {} {}", display(who), hq::short(&judging.name), hq::short(&why)));
+                    }
+                    None => self.show_ask(index, judging.name, judging.details, judging.reply),
+                }
             }
             Event::Note(text) => {
                 link::log(&text);
@@ -1498,7 +1827,8 @@ impl App {
     #[cfg(test)]
     pub fn pretend_turn(&mut self, member: usize, chat: usize) {
         let auto = self.auto_for(member, "hi");
-        self.turn = Some(Turn { member, chat, reply: String::new(), auto, stop: Stopper::default(), stopped: false, visual: None });
+        self.turns_started += 1;
+        self.turn = Some(Turn { id: self.turns_started, writes: None, member, chat, reply: String::new(), auto, stop: Stopper::default(), stopped: false, visual: None });
     }
 }
 
@@ -1524,7 +1854,7 @@ mod tests {
 
     fn ask_with(app: &mut App, who: &str, input: Value) -> Receiver<bool> {
         let (reply, answer) = channel();
-        app.event(who, Event::Ask { name: "Write".into(), input, reply });
+        app.event(who, Event::Ask { name: "Write".into(), input, looks: false, reply });
         answer
     }
 
@@ -1700,6 +2030,139 @@ mod tests {
         reply(&mut app, "claude", "first\nsecond");
         assert_eq!(app.copied(false).as_deref(), Some("first\nsecond"));
         assert!(app.copied(true).unwrap().contains("Eng.Awni: a"));
+    }
+
+    #[test]
+    fn quick_brings_z_and_sara_once() {
+        let (mut app, _rx) = app();
+        type_line(&mut app, "/quick");
+        type_line(&mut app, "/quick");
+        let z = &app.team[team::find(&app.team, "z").unwrap()];
+        assert!(z.promoted && z.kind == Kind::Claude && z.model.as_deref() == Some(QUICK_MODEL));
+        let sara = &app.team[team::find(&app.team, "sara").unwrap()];
+        assert!(sara.kind == Kind::Gemini && sara.model.is_none() && !sara.promoted);
+        assert_eq!(app.members(), 5);
+    }
+
+    #[test]
+    fn allow_lets_the_right_hand_answer_but_never_for_risky_ones() {
+        let (mut app, _rx) = app();
+        type_line(&mut app, "/allow");
+        assert!(!app.allow, "nobody is promoted");
+        type_line(&mut app, "/quick");
+        type_line(&mut app, "/allow");
+        let z = team::find(&app.team, "z").unwrap();
+        let sara = team::find(&app.team, "sara").unwrap();
+
+        app.pretend_turn(z, 0);
+        let answer = ask_with(&mut app, "z", json!({"file_path": "a"}));
+        assert_eq!(answer.try_recv(), Ok(true));
+        let answer = ask_with(&mut app, "z", json!({"command": "rm a"}));
+        assert!(answer.try_recv().is_err() && app.ask.as_ref().unwrap().details[0].contains("deletes"));
+        app.answer(false);
+        let _answer = ask_with(&mut app, "z", json!({"file_path": ".claude/settings.json"}));
+        assert!(app.ask.is_some());
+        app.finished(None);
+
+        app.pretend_turn(sara, 0);
+        let answer = ask_with(&mut app, "sara", json!({"command": "cargo build"}));
+        assert!(answer.try_recv().is_err() && app.ask.is_none() && app.judging.is_some(), "z looks at it");
+        app.event("sara", Event::Judged(Some((true, "needed".into()))));
+        assert_eq!(answer.try_recv(), Ok(true));
+        let answer = ask_with(&mut app, "sara", json!({"command": "curl x"}));
+        app.event("sara", Event::Judged(Some((false, "not needed".into()))));
+        assert_eq!(answer.try_recv(), Ok(false));
+        let _answer = ask_with(&mut app, "sara", json!({"command": "curl y"}));
+        app.event("sara", Event::Judged(None));
+        assert!(app.ask.is_some(), "no clear answer comes to you");
+        app.answer(false);
+        let answer = ask_with(&mut app, "sara", json!({"command": "git push"}));
+        assert!(app.judging.is_none() && app.ask.is_some() && answer.try_recv().is_err());
+        app.answer(false);
+        let answer = ask_with(&mut app, "sara", json!({"command": "ls"}));
+        app.stop_all();
+        assert!(app.judging.is_none() && answer.recv().is_err(), "stopping answers no");
+        type_line(&mut app, "/allow");
+        assert!(!app.allow);
+    }
+
+    #[test]
+    fn replies_hide_what_was_done_behind_dots() {
+        let (mut app, _rx) = app();
+        app.pretend_turn(0, 0);
+        app.event("claude", Event::Tool { label: "Read a.rs".into(), file: None });
+        app.event("claude", Event::Say("first".into()));
+        app.event("claude", Event::Tool { label: "Edit a.rs".into(), file: None });
+        app.event("claude", Event::Say("second".into()));
+        let line = app.rooms[0].lines.last().unwrap();
+        assert!(line.text == "first\nsecond" && line.done == ["Read a.rs", "Edit a.rs"] && !line.open);
+        let id = line.turn;
+        app.hits = vec![(4, id)];
+        app.click(4);
+        assert!(app.rooms[0].lines.last().unwrap().open);
+        app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert!(!app.rooms[0].lines.last().unwrap().open);
+        assert_eq!(app.copied(false).as_deref(), Some("first\nsecond"));
+    }
+
+    #[test]
+    fn compare_asks_each_alone_then_sums_up() {
+        let (mut app, _rx) = app();
+        type_line(&mut app, "/add z opus");
+        type_line(&mut app, "/compare tabs or spaces");
+        let first = working(&app).unwrap();
+        reply(&mut app, &first, "tabs");
+        let second = working(&app).unwrap();
+        assert_ne!(first, second);
+        reply(&mut app, &second, "spaces");
+        // whoever is left answers too, then one sums up
+        while app.compare.as_ref().is_some_and(|c| !c.summing) {
+            let next = working(&app).unwrap();
+            reply(&mut app, &next, "either");
+        }
+        assert!(app.asked.1.contains("tabs") && app.asked.1.contains("spaces"));
+        let judge = working(&app).unwrap();
+        reply(&mut app, &judge, "pick tabs");
+        assert!(app.compare.is_none() && working(&app).is_none());
+    }
+
+    #[test]
+    fn typing_moves_the_cursor_and_suggestions_complete() {
+        let (mut app, _rx) = app();
+        let key = |app: &mut App, code| app.key(KeyEvent::new(code, KeyModifiers::NONE));
+        "helo".chars().for_each(|c| press(&mut app, c));
+        key(&mut app, KeyCode::Left);
+        press(&mut app, 'l');
+        key(&mut app, KeyCode::Home);
+        press(&mut app, '>');
+        key(&mut app, KeyCode::Delete);
+        key(&mut app, KeyCode::End);
+        press(&mut app, '!');
+        assert_eq!(app.input, ">ello!");
+        key(&mut app, KeyCode::Esc);
+        "/pro".chars().for_each(|c| press(&mut app, c));
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.input, "/promote ");
+        press(&mut app, 'g');
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(app.input, "/promote gemini ");
+        key(&mut app, KeyCode::Enter);
+        assert!(app.input.is_empty() && app.team[team::find(&app.team, "gemini").unwrap()].promoted);
+        "/help".chars().for_each(|c| press(&mut app, c));
+        key(&mut app, KeyCode::Enter);
+        assert!(app.input.is_empty(), "a full command runs at once");
+    }
+
+    #[test]
+    fn plan_may_write_its_own_folder_only() {
+        let (mut app, _rx) = app();
+        type_line(&mut app, "/plan a login page");
+        let inside = app.folder.join("docs").join("plans").join("x.md");
+        let answer = ask_with(&mut app, "claude", json!({"file_path": inside}));
+        assert_eq!(answer.try_recv(), Ok(true));
+        let outside = app.folder.join("main.rs");
+        let answer = ask_with(&mut app, "claude", json!({"file_path": outside}));
+        assert!(answer.try_recv().is_err() && app.ask.is_some());
     }
 
     #[test]

@@ -95,7 +95,7 @@ Proposed, not approved yet: before starting, each AI repeats its task in one lin
  > type as Eng.Awni      /ban /mute /promote /stop /push
 ```
 
-1. Keyboard only, Azaro Terminal does not send mouse clicks to apps
+1. Keyboard first. Since 4 Dec 2026 Azaro Terminal sends left clicks to apps that ask, Zwake uses them for `...`
 2. A program that is missing or signed out is greyed out (not built)
 3. Status colours match Azaro Terminal: working aqua, needs you yellow, ready green, asleep grey
 4. Built 3 Dec 2026: the sketch above as a live full screen (ratatui), with a sunrise on start and each AI's limits on its desk. `/ban /mute /promote /push` are not built
@@ -133,6 +133,7 @@ Checked from each program's help text on 3 Dec 2026, not yet run
 4. Built 4 Dec 2026: any number of named teammates (`/add`), `/model`, mute, ban, promote, pings and rings, `/settings`, `/doctor` with its own agent, shared rules from Eng.Awni's global rules
 5. Built 4 Dec 2026: group chats run by the right hand (team proposal, go, tasks by @name, private report, pause after 30 turns), stop with Esc, Ctrl+C or `/kill`, the risky command guard, `/save` and `/undo`, `/setup`, skills, `/simplify`, `/visualise`, `/brand`
 6. Built 4 Dec 2026: HQ opens empty, `/add` or `/resume` brings teammates in, `claude`, `gemini` and `codex` are ordinary names
+7. Built 4 Dec 2026: `/quick`, `/allow`, `/plan`, `/compare`, wrapping typing box with a cursor, command suggestions, actions behind `...`
    Not built: members working at the same time, claimed files, `/push`, Codex
 6. v4: visual view for beginners (files light up, each step in plain words), useful for TripleA
 

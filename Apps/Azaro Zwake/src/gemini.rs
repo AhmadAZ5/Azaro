@@ -55,7 +55,10 @@ impl Turn<'_> {
                     let call = &message["params"]["toolCall"];
                     let name = call["name"].as_str().or(call["title"].as_str()).unwrap_or("?");
                     let input = if call["rawInput"].is_object() { &call["rawInput"] } else { call };
-                    let answer = permission_choice(&message["params"]["options"], self.link.approve(name, input));
+                    let kind = call["kind"].as_str().unwrap_or("");
+                    // the risky list reads names, so a delete must say so
+                    let name = if kind == "delete" { format!("delete: {name}") } else { name.to_string() };
+                    let answer = permission_choice(&message["params"]["options"], self.link.approve(&name, input, matches!(kind, "read" | "search" | "think")));
                     self.send(json!({"jsonrpc": "2.0", "id": request, "result": answer}))?;
                 }
                 (Some(_), Some(request)) => {

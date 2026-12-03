@@ -22,8 +22,15 @@ Right click a folder and pick `Open in Zwake` (Windows 11: under `Show more opti
 5. `NEED ENG.AWNI`: `y` allows, `n` refuses. `y` only counts once the end of the request has been on screen and your line is empty. Reading and read only commands run without asking. A message that is `go`, `go a`, `go: ...` or `go, ...` lets Claude run without asking in the turns that answer it (`/settings` can narrow that to file edits or turn it off). "go check this" does not count
 6. Each desk shows what is left of its limits and when they reset: 5 hours and week for Claude and Gemini, Codex's free plan only has a 30 day one. Checked on start, after every turn and with `/limits`, no message is sent to a model
 7. **Gemini does not bother you**: Zwake says yes for you to what it asks, except what is risky. Its desk says `ASKS IF RISKY`. It is not limited to this folder, and allow rules in your own `agy` settings never reach Zwake. Claude's user settings are not loaded
-A paste of several lines stays one message (shown with `⏎`), `Enter` sends it
-8. `/new` gives the chat you are in a fresh memory, `/stop` or `/quit` closes, mouse wheel or arrows scroll, `PgUp` and `PgDn` jump. Replies are shown as plain text
+A paste of several lines stays one message, `Enter` sends it
+
+## Typing and reading
+
+1. A long message wraps and the box grows downward to 6 rows, then scrolls. `Home` and `End` jump to the start and end of the row, `← →` and `Delete` work, and with more than one row `↑ ↓` move inside it
+2. Typing `/` lists the matching commands with a hint each, `↑ ↓` pick, `Tab` or `Enter` fills it in, `Esc` closes the list. Teammates, models, groups and skills are suggested after a command, and `@` suggests teammates
+3. The chat shows only what they say. A reply where they did something ends with `...`, click it (or `Ctrl+O` for the last one) to see the files, commands and what was allowed. Kept while Zwake is open
+4. Zwake takes the mouse for clicks and the wheel, so hold `Shift` and drag to select text. Clicking needs an Azaro Terminal from 4 Dec 2026 or later
+8. `/new` gives the chat you are in a fresh memory, `/stop` or `/quit` closes, the mouse wheel or `↑ ↓` scroll, `PgUp` and `PgDn` jump. Replies are shown as plain text
 9. `NO_COLOR` turns off colours and the title screen
 
 ## Stop and safety
@@ -31,10 +38,12 @@ A paste of several lines stays one message (shown with `⏎`), `Enter` sends it
 1. `Esc` on an empty line, `Ctrl+C` or `/kill` stops whoever is working, mid sentence or mid command, and clears everyone waiting. It kills the program and everything it started. `/kill sara` stops only Sara. `Ctrl+C` closes Zwake only when nobody is working
 2. **Risky commands always ask**, even after `go`, Gemini too: deleting, `git push`, `git reset --hard`, `git clean`, force flags, formatting a drive, dropping a database, publishing
 3. It reads command words. A script written to delete in a roundabout way gets through, and stopping does not undo what already ran
+4. **`/allow`** (off every time Zwake opens, a red `ALLOW` shows while on): your right hand's requests are allowed without asking you, and the others' requests go to your right hand, which allows or refuses each with a reason. Everything on the risky list still comes to you, and so does touching `.claude`, `.gemini`, `.zwake` or `.git`. Anything unclear comes to you too. Each judged request is one more call on your right hand's model, it needs a Claude right hand, nothing keeps it to the project folder, and the judge can be fooled by what a request says
 
 ## Team
 
 ```
+/quick                  Z on Sonnet 5.5 as right hand ♛ and sara on Gemini
 /resume                 everyone from before, their groups and the old chat
 /add <name> [model]     a new teammate (or one from before), e.g. /add sara haiku or /add z opus. No job until you give one in plain words, claude or gemini as the model means its default
 /remove <name>          takes an added teammate off, their chat stays
@@ -53,6 +62,11 @@ A paste of several lines stays one message (shown with `⏎`), `Enter` sends it
 2. Say `go` there. Zwake adds anyone new, makes the group tab `#name` and the right hand runs it: it hands tasks with `@name`, checks them and keeps them going
 3. It reports to you in its private chat and pings you. You can open the group and write in it any time, or `@name` someone
 4. A group pauses after 30 turns (`/settings`). Members work one at a time. The team and token numbers are the right hand's estimate, not a measurement
+
+## Plan and compare
+
+1. `/plan <job>`: your right hand (or Claude) writes the plan into `docs/plans`, changes nothing else and waits for `go`
+2. `/compare <question>`: everyone who can answer does so without seeing the others, then one answer puts them side by side and picks
 
 ## Files and git
 

@@ -22,6 +22,16 @@ pub fn risky(tool: &str, input: &Value) -> Option<&'static str> {
     })
 }
 
+/// Touches the settings that decide what runs unasked. Under /allow only Eng.Awni says yes to that
+pub fn loosens(input: &Value) -> bool {
+    input.as_object().into_iter().flatten().any(|(key, value)| {
+        let key = key.to_lowercase();
+        let named = key.contains("path") || key.contains("command") || key == "cmd" || key == "title";
+        let text = value.to_string().to_lowercase().replace("\\\\", "/");
+        named && ([".claude", ".gemini", ".zwake", "azaro-zwake-data", ".git/"].iter().any(|part| text.contains(part)))
+    })
+}
+
 fn command(text: &str) -> Option<&'static str> {
     const CODE: [&str; 6] = ["rmtree", "os.remove", "unlink(", "rmsync", "deletesync", "::delete("];
     if CODE.iter().any(|c| text.contains(c)) {
@@ -72,6 +82,8 @@ mod tests {
         for fine in ["cargo build", "git status", "git commit -m fix", "echo done > a.txt", "cargo fmt", "ls -l", "git checkout -b feature"] {
             assert!(risky("Bash", &json!({ "command": fine })).is_none(), "{fine}");
         }
+        assert!(loosens(&json!({"file_path": "D:\\p\\.claude\\settings.json"})) && loosens(&json!({"command": "echo x > .git/hooks/pre-commit"})));
+        assert!(!loosens(&json!({"file_path": "D:\\p\\.gitignore"})) && !loosens(&json!({"content": ".claude"})));
         assert!(risky("run_command", &json!({"CommandLine": "git push"})).is_some());
         assert!(risky("delete_file", &json!({})).is_some());
         assert!(risky("Write", &json!({"content": "rm -rf /"})).is_none(), "file text is not a command");

@@ -13,7 +13,10 @@ pub enum Event {
     /// A piece of a reply that is still arriving
     Chunk(String),
     Tool { label: String, file: Option<String> },
-    Ask { name: String, input: Value, reply: Sender<bool> },
+    /// `looks`: it only reads
+    Ask { name: String, input: Value, looks: bool, reply: Sender<bool> },
+    /// What the right hand said about a worker's request, None is no clear answer
+    Judged(Option<(bool, String)>),
     Note(String),
     /// The saved model was refused
     DropModel,
@@ -29,6 +32,10 @@ pub enum Event {
 pub enum Msg {
     Key(KeyEvent),
     Paste(String),
+    /// left button, screen row
+    Click(u16),
+    /// true is up
+    Wheel(bool),
     Redraw,
     From(String, Event),
 }
@@ -52,9 +59,9 @@ impl Link {
     }
 
     /// Waits for Eng.Awni. A closed screen counts as no
-    pub fn approve(&self, name: &str, input: &Value) -> bool {
+    pub fn approve(&self, name: &str, input: &Value, looks: bool) -> bool {
         let (reply, answer) = channel();
-        self.send(Event::Ask { name: name.into(), input: input.clone(), reply });
+        self.send(Event::Ask { name: name.into(), input: input.clone(), looks, reply });
         answer.recv().unwrap_or(false)
     }
 }

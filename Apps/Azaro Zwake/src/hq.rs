@@ -1,5 +1,7 @@
 // How HQ looks: the sunrise, a desk per AI, the meeting room, your inbox
 use crate::app::{App, Overlay};
+use crate::complete;
+use crate::input;
 use crate::limits::resets_in;
 use crate::logo;
 use crate::options;
@@ -359,22 +361,44 @@ fn room(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = block.borders(Borders::TOP | Borders::BOTTOM);
     let inner = block.inner(area);
     let mut rows: Vec<Line> = Vec::new();
+    // which turn each row's "..." opens
+    let mut dots: Vec<Option<u64>> = Vec::new();
     for line in &app.rooms[app.chat].lines {
         let colour = line.who.map_or(if line.label.starts_with("Eng.") { YELLOW } else { GREY }, colour_of);
         let label = format!("{} ", line.label);
         let indent = label.chars().count().min(inner.width as usize / 2);
-        let quiet = line.label.contains('⚙') || line.label == "·";
+        let quiet = line.label == "·";
         let text_style = fg(if quiet { GREY } else { WHITE });
         // done here and not on arrival, a ** can be split between two pieces of a reply
         let text = if line.who.is_some() && !quiet { plain(&line.text) } else { line.text.clone() };
-        for (i, row) in wrap(&text, (inner.width as usize).saturating_sub(indent)).into_iter().enumerate() {
+        let room = (inner.width as usize).saturating_sub(indent);
+        for (i, row) in wrap(&text, room).into_iter().enumerate() {
             let lead = if i == 0 { label.clone() } else { " ".repeat(indent) };
             rows.push(Line::from(vec![Span::styled(lead, fg(colour).bold()), Span::styled(row, text_style)]));
+        }
+        dots.resize(rows.len(), None);
+        if line.done.is_empty() {
+            continue;
+        }
+        let mark = Span::styled(if line.open { " ▾ ..." } else { " ..." }, fg(YELLOW).bold());
+        if rows.last().is_some_and(|r| r.width() + mark.width() <= inner.width as usize) {
+            rows.last_mut().into_iter().for_each(|r| r.spans.push(mark.clone()));
+            dots.pop();
+        } else {
+            rows.push(Line::from(vec![Span::raw(" ".repeat(indent)), mark]));
+        }
+        dots.push(Some(line.turn));
+        if line.open {
+            for action in &line.done {
+                rows.extend(wrap(&format!("⚙ {action}"), room).into_iter().map(|r| Line::from(vec![Span::raw(" ".repeat(indent)), Span::styled(r, fg(GREY))])));
+            }
+            dots.resize(rows.len(), None);
         }
     }
     let height = inner.height as usize;
     app.back = app.back.min(rows.len().saturating_sub(height));
     let end = rows.len() - app.back;
+    app.hits = dots[end.saturating_sub(height)..end].iter().enumerate().filter_map(|(y, turn)| Some((inner.y + y as u16, (*turn)?))).collect();
     let shown: Vec<Line> = rows.drain(end.saturating_sub(height)..end).collect();
     let block = if app.back > 0 { block.title_bottom(Line::from(tag("↓ more below", YELLOW)).right_aligned()) } else { block };
     frame.render_widget(Paragraph::new(shown).block(block), area);
@@ -489,6 +513,30 @@ fn overlay(frame: &mut Frame, app: &mut App) {
     frame.render_widget(Paragraph::new(lines).block(panel(&title, YELLOW)), area);
 }
 
+/// The list of what could come next, just above the typing box
+fn suggestions(frame: &mut Frame, above: Rect, app: &App) {
+    let found = app.suggestions();
+    let shown = found.len().min(6).min(above.height.saturating_sub(2) as usize);
+    if shown == 0 {
+        return;
+    }
+    let pick = app.pick.min(found.len() - 1);
+    let from = (pick + 1).saturating_sub(shown);
+    let area = Rect { y: above.y + above.height - (shown as u16 + 2), height: shown as u16 + 2, width: above.width.min(100), ..above };
+    let lines: Vec<Line> = found
+        .iter()
+        .enumerate()
+        .skip(from)
+        .take(shown)
+        .map(|(i, s)| {
+            let style = if i == pick { fg(YELLOW).bold().reversed() } else { fg(WHITE) };
+            Line::from(vec![Span::styled(format!(" {:<12}", s.word), style), Span::styled(format!(" {}", s.hint), fg(GREY))])
+        })
+        .collect();
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines).block(panel("tab completes", AQUA)), area);
+}
+
 pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
     let area = frame.area();
     let wide = area.width >= 84 && area.height >= 24;
@@ -500,12 +548,16 @@ pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
     let roomy = wide && (area.width - logo_width) / team.max(1) >= DESK;
     // a header line, then one row per teammate when full desks don't fit
     let head_height = if roomy { 8 } else { (team + 1).clamp(4, 10).min((area.height / 2).max(4)) };
+    app.input_width = (area.width as usize).saturating_sub(3).max(1);
+    let typed = input::rows(&app.input, app.input_width);
+    // the box grows downward to six rows, then scrolls
+    let input_height = typed.len().min(6) as u16 + 2;
     let [head, tab_row, middle, bottom, input, hint] = Layout::vertical([
         Constraint::Length(head_height),
         Constraint::Length(1),
         Constraint::Min(3),
         Constraint::Length(inbox_height),
-        Constraint::Length(3),
+        Constraint::Length(input_height),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -523,6 +575,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
         title.push(tag("NEED ENG.AWNI", RED));
         title.push(Span::raw(" "));
     }
+    if app.allow {
+        title.push(tag("ALLOW", RED));
+        title.push(Span::raw(" "));
+    }
     title.push(Span::styled(folder, fg(GREY)));
     frame.render_widget(Paragraph::new(Line::from(title)), header);
     if team == 0 { nobody(frame, top) } else if roomy { desks(frame, top, app, tick) } else { desk_rows(frame, top, app, tick) }
@@ -532,14 +588,20 @@ pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
 
     let block = panel("Eng.Awni", YELLOW);
     let inner = block.inner(input);
-    let length = app.input.chars().count();
-    let hidden = (length + 1).saturating_sub(inner.width as usize);
-    let visible: String = app.input.chars().skip(hidden).map(|c| if c == '\n' { '⏎' } else { c }).collect();
-    frame.render_widget(Paragraph::new(visible).block(block), input);
-    if matches!(app.overlay, Overlay::None) {
-        frame.set_cursor_position(Position::new(inner.x + (length - hidden) as u16, inner.y));
+    let (row, column) = input::place(&typed, app.cursor());
+    let from = (row + 1).saturating_sub((inner.height as usize).max(1));
+    let chars: Vec<char> = app.input.chars().collect();
+    let mut lines: Vec<Line> = typed.iter().skip(from).take(inner.height as usize).map(|&(start, end)| Line::from(chars[start..end].iter().collect::<String>())).collect();
+    if let Some(takes) = complete::ghost(&app.input).filter(|_| typed.len() == 1 && app.from_end == 0) {
+        let space = if app.input.ends_with(' ') { "" } else { " " };
+        lines.iter_mut().for_each(|l| l.spans.push(Span::styled(format!("{space}{takes}"), fg(GREY))));
     }
-    frame.render_widget(Paragraph::new(if app.working() { " Esc or /kill stops them   tab chat   ↑↓ scroll" } else { " tab chat   @name   go   F2 team   /help lists everything   /stop" }).style(fg(GREY)), hint);
+    frame.render_widget(Paragraph::new(lines).block(block), input);
+    if matches!(app.overlay, Overlay::None) {
+        frame.set_cursor_position(Position::new(inner.x + column as u16, inner.y + (row - from) as u16));
+    }
+    suggestions(frame, middle, app);
+    frame.render_widget(Paragraph::new(if app.working() { " Esc or /kill stops them   tab chat   wheel scrolls" } else { " tab chat   @name   go   / commands   ctrl+o what they did   /stop" }).style(fg(GREY)), hint);
     // an AI waiting for an answer comes before any menu
     if app.ask.is_none() {
         overlay(frame, app);
@@ -636,6 +698,32 @@ mod tests {
     }
 
     #[test]
+    fn long_text_goes_down_suggestions_show_and_dots_open() {
+        let (mut app, _rx) = App::for_test(&scratch());
+        app.input = format!("{} END-OF-IT", "word ".repeat(40));
+        let shown = screen(80, 30, &mut app);
+        assert!(shown.contains("END-OF-IT") && shown.matches("word word").count() >= 3);
+        app.input = "/ad".into();
+        assert!(screen(80, 30, &mut app).contains("tab completes"));
+        app.input = "/add ".into();
+        assert!(screen(80, 30, &mut app).contains("name [model]"));
+        app.input.clear();
+        app.allow = true;
+        app.pretend_turn(0, 0);
+        app.event("claude", Event::Tool { label: "Read secret-file".into(), file: None });
+        app.event("claude", Event::Say("done".into()));
+        let shown = screen(100, 30, &mut app);
+        assert!(shown.contains("done ...") && !shown.contains("⚙") && shown.contains("ALLOW"));
+        let row = app.hits[0].0;
+        app.click(row);
+        assert!(screen(100, 30, &mut app).contains("⚙ Read secret-file"));
+        for (w, h) in [(40, 12), (20, 8)] {
+            app.input = "/".into();
+            screen(w, h, &mut app);
+        }
+    }
+
+    #[test]
     fn approval_shows_whole_command_and_no_escape_codes() {
         assert_eq!(clean("a\x1b[2Jb\rc\u{202e}d"), "a[2Jbcd");
         let long = (1..=60).map(|i| format!("echo {i}")).collect::<Vec<_>>().join("\n");
@@ -663,7 +751,7 @@ mod tests {
 
         let (reply, _answer) = channel();
         let long = (1..=60).map(|i| format!("echo {i}")).collect::<Vec<_>>().join("\n");
-        app.event("claude", Event::Ask { name: "Bash".into(), input: json!({"command": long}), reply });
+        app.event("claude", Event::Ask { name: "Bash".into(), input: json!({"command": long}), looks: false, reply });
         let asking = screen(110, 30, &mut app);
         assert!(asking.contains("NEED ENG.AWNI") && asking.contains("read to the end") && !app.ask.as_ref().unwrap().seen_end);
         app.ask.as_mut().unwrap().scroll = 999;

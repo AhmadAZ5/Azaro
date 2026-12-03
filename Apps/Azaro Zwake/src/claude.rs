@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Error, Result, Write};
 use std::process::{Command, Stdio};
 
-fn program() -> String {
+pub fn program() -> String {
     std::env::var("ZWAKE_CLAUDE").unwrap_or_else(|_| match std::env::var("APPDATA") {
         Ok(data) => format!("{data}\\npm\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"),
         Err(_) => "claude".into(),
@@ -109,7 +109,7 @@ pub fn turn(job: Job, link: &Link) -> Result<()> {
                 }
             }
             "control_request" if event["request"]["subtype"] == "can_use_tool" => {
-                let allow = link.approve(event["request"]["tool_name"].as_str().unwrap_or("?"), &event["request"]["input"]);
+                let allow = link.approve(event["request"]["tool_name"].as_str().unwrap_or("?"), &event["request"]["input"], false);
                 writeln!(to_claude, "{}", permission_reply(&event, allow))?;
             }
             // an unanswered request would hang the turn forever

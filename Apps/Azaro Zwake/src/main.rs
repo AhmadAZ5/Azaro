@@ -5,11 +5,14 @@ mod app;
 mod chat;
 mod claude;
 mod clipboard;
+mod complete;
 mod doctor;
 mod gemini;
 mod group;
 mod guard;
 mod hq;
+mod input;
+mod judge;
 mod limits;
 mod link;
 mod logo;
@@ -23,7 +26,7 @@ mod team;
 use app::App;
 use link::Msg;
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use std::io::{BufRead, IsTerminal, Result};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
@@ -84,7 +87,7 @@ fn read_keys(tx: Sender<Msg>) {
                 if matches!(key.code, KeyCode::Enter | KeyCode::Tab) {
                     while waiting.is_none() && event::poll(Duration::from_millis(15)).unwrap_or(false) {
                         let Ok(next) = event::read() else { return };
-                        if !matches!(&next, Event::Key(k) if k.kind != KeyEventKind::Press) {
+                        if !matches!(&next, Event::Key(k) if k.kind != KeyEventKind::Press) && !matches!(next, Event::Mouse(_)) {
                             waiting = Some(next);
                         }
                     }
@@ -97,6 +100,12 @@ fn read_keys(tx: Sender<Msg>) {
             }
             // Linux terminals hand over the whole paste at once
             Event::Paste(text) => Msg::Paste(text),
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => Msg::Click(mouse.row),
+                MouseEventKind::ScrollUp => Msg::Wheel(true),
+                MouseEventKind::ScrollDown => Msg::Wheel(false),
+                _ => continue,
+            },
             Event::Resize(..) => Msg::Redraw,
             _ => continue,
         };
@@ -106,10 +115,17 @@ fn read_keys(tx: Sender<Msg>) {
     }
 }
 
+/// Clicks and the wheel come to Zwake, Shift + drag stays with the terminal
+fn mouse(on: bool) {
+    let mut out = std::io::stdout();
+    let _ = if on { ratatui::crossterm::execute!(out, event::EnableMouseCapture) } else { ratatui::crossterm::execute!(out, event::DisableMouseCapture) };
+}
+
 fn run(terminal: &mut DefaultTerminal, app: &mut App, tx: Sender<Msg>, messages: &Receiver<Msg>) -> Result<()> {
     if std::env::var_os("NO_COLOR").is_none() && !intro(terminal)? {
         return Ok(());
     }
+    mouse(true);
     thread::spawn(move || read_keys(tx));
     team::Kind::ALL.into_iter().for_each(|k| app.refresh_limits(k));
 
@@ -126,6 +142,8 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, tx: Sender<Msg>, messages:
                     match message {
                         Msg::Key(key) => app.key(key),
                         Msg::Paste(text) => app.paste(&text),
+                        Msg::Click(row) => app.click(row),
+                        Msg::Wheel(up) => app.wheel(up),
                         Msg::From(who, event) => {
                             let asked = matches!(event, link::Event::Ask { .. });
                             app.event(&who, event);
@@ -188,6 +206,7 @@ fn main() {
     #[cfg(unix)]
     let _ = ratatui::crossterm::execute!(std::io::stdout(), event::EnableBracketedPaste);
     let result = run(&mut terminal, &mut app, tx, &messages);
+    mouse(false);
     #[cfg(unix)]
     let _ = ratatui::crossterm::execute!(std::io::stdout(), event::DisableBracketedPaste);
     ratatui::restore();
