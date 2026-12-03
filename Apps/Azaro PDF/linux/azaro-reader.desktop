@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Azaro Reader
+Comment=A very light PDF reader
+Exec=azaro-reader %f
+Icon=azaro-pdf
+Terminal=false
+Categories=Office;Viewer;
+MimeType=application/pdf;
+StartupWMClass=azaro-reader

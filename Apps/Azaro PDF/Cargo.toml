@@ -13,10 +13,11 @@ winit = "0.30"
 
 # already in the build through softbuffer, so nothing new is downloaded
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
-opt-level = "s"
+# 3 not "s": pages render about 25% faster for 170 KB more exe
+opt-level = 3
 lto = "fat"
 codegen-units = 1
 # unwind (not abort) so one broken page shows an error instead of closing the reader

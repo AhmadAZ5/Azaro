@@ -5,7 +5,7 @@
 use crate::document::{Document, Page};
 use crate::object::{Dict, Obj, Parser, Stream};
 use crate::font::Font;
-use crate::text::Glyph;
+use crate::text::{Glyph, LinkTarget, PageLink};
 use std::collections::HashMap;
 use std::rc::Rc;
 use tiny_skia::{
@@ -244,6 +244,144 @@ pub fn extract_text(doc: &Document, page: &Page) -> Vec<Glyph> {
     cx.text.unwrap_or_default()
 }
 
+/// A saved sticky note (/Subtype /Text) on a page, in page points (top left origin).
+#[derive(Clone, Debug)]
+pub struct PdfNote {
+    pub rect: [f32; 4],
+    pub color: u32,
+    pub text: String,
+}
+
+pub fn user_to_view_rect(page: &Page, r: [f64; 4]) -> [f32; 4] {
+    let (m, _, _) = page_matrix(page, 1.0);
+    let p0 = apply(&m, r[0], r[1]);
+    let p1 = apply(&m, r[2], r[3]);
+    [p0.0.min(p1.0) as f32, p0.1.min(p1.1) as f32, p0.0.max(p1.0) as f32, p0.1.max(p1.1) as f32]
+}
+
+fn decode_pdf_str(bytes: &[u8]) -> String {
+    let s = if bytes.starts_with(&[0xFE, 0xFF]) {
+        let u: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&u)
+    } else {
+        match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => bytes.iter().map(|&b| b as char).collect(),
+        }
+    };
+    s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Reads saved sticky notes (/Subtype /Text) on `page`.
+pub fn page_notes(doc: &Document, page: &Page) -> Vec<PdfNote> {
+    let mut out = Vec::new();
+    let Obj::Array(annots) = doc.dict_get(&page.dict, "Annots") else { return out };
+    for a in annots {
+        let Some(ad) = doc.resolve(&a).as_dict().cloned() else { continue };
+        let flags = doc.dict_get(&ad, "F").as_i64().unwrap_or(0);
+        if flags & (2 | 32) != 0 || doc.dict_get(&ad, "Subtype").as_name() != Some("Text") {
+            continue;
+        }
+        let Some(rect) = rect_of(doc, &ad, "Rect") else { continue };
+        let text = doc.dict_get(&ad, "Contents").as_str().map(decode_pdf_str).unwrap_or_default();
+        let color = match doc.dict_get(&ad, "C") {
+            Obj::Array(c) if c.len() >= 3 => {
+                let rgb = [
+                    doc.resolve(&c[0]).as_f64().unwrap_or(1.0),
+                    doc.resolve(&c[1]).as_f64().unwrap_or(0.965),
+                    doc.resolve(&c[2]).as_f64().unwrap_or(0.004),
+                ];
+                crate::annot::rgb_u32(rgb)
+            }
+            _ => crate::ui::YELLOW,
+        };
+        out.push(PdfNote { rect: user_to_view_rect(page, rect), color, text });
+    }
+    out
+}
+
+fn resolve_dest(doc: &Document, raw: &Obj) -> Option<LinkTarget> {
+    let resolved = match raw {
+        Obj::Name(s) => doc.named_dest(s)?,
+        Obj::Str(b) => doc.named_dest(&decode_pdf_str(b))?,
+        other => doc.resolve(other),
+    };
+    let arr = match resolved {
+        Obj::Array(a) => a,
+        Obj::Dict(d) => doc.dict_get(&d, "D").as_array()?.clone(),
+        _ => return None,
+    };
+    let Obj::Ref(n, g) = arr.first()? else { return None };
+    let page_idx = doc.page_index_of(*n, *g)?;
+    let kind = arr.get(1).and_then(|o| o.as_name());
+    let top_y = match kind {
+        Some("XYZ") => arr.get(3).and_then(|o| doc.resolve(o).as_f64()),
+        Some("FitH") | Some("FitBH") => arr.get(2).and_then(|o| doc.resolve(o).as_f64()),
+        _ => None,
+    };
+    let y_frac = top_y.and_then(|ty| {
+        let pg = doc.page(page_idx)?;
+        let (m, _, _) = page_matrix(&pg, 1.0);
+        let (_, vy) = apply(&m, pg.media_box[0], ty);
+        let h = (pg.media_box[3] - pg.media_box[1]).abs().max(1.0);
+        Some((vy / h).clamp(0.0, 0.999))
+    });
+    Some(LinkTarget::Page(page_idx, y_frac))
+}
+
+/// Reads clickable link annotations (/Subtype /Link) on `page`, in page points (top left origin).
+pub fn page_links(doc: &Document, page: &Page) -> Vec<PageLink> {
+    let mut out = Vec::new();
+    let Obj::Array(annots) = doc.dict_get(&page.dict, "Annots") else { return out };
+    for a in annots {
+        let Some(ad) = doc.resolve(&a).as_dict().cloned() else { continue };
+        let flags = doc.dict_get(&ad, "F").as_i64().unwrap_or(0);
+        if flags & (2 | 32) != 0 || doc.dict_get(&ad, "Subtype").as_name() != Some("Link") {
+            continue;
+        }
+        let Some(rect) = rect_of(doc, &ad, "Rect") else { continue };
+        let vrect = user_to_view_rect(page, rect);
+        if let Some(act) = doc.dict_get(&ad, "A").as_dict() {
+            match doc.dict_get(act, "S").as_name() {
+                Some("URI") => {
+                    if let Some(uri) = doc.dict_get(act, "URI").as_str().map(decode_pdf_str) {
+                        if !uri.trim().is_empty() {
+                            out.push(PageLink { rect: vrect, target: LinkTarget::Uri(uri) });
+                        }
+                    }
+                    continue;
+                }
+                Some("GoTo") => {
+                    if let Some(target) = act.get("D").and_then(|d| resolve_dest(doc, d)) {
+                        out.push(PageLink { rect: vrect, target });
+                    }
+                    continue;
+                }
+                Some("Launch") | Some("GoToR") => {
+                    let f = doc.dict_get(act, "F");
+                    let path = match &f {
+                        Obj::Str(b) => Some(decode_pdf_str(b)),
+                        Obj::Dict(fd) => doc.dict_get(fd, "F").as_str().map(decode_pdf_str),
+                        _ => None,
+                    };
+                    let p = doc.dict_get(act, "D").as_array().and_then(|arr| arr.first()).and_then(|x| x.as_i64()).map(|n| n.max(0) as usize);
+                    if let Some(path) = path.filter(|s| !s.is_empty()) {
+                        out.push(PageLink { rect: vrect, target: LinkTarget::File(path, p) });
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(dest) = ad.get("Dest") {
+            if let Some(target) = resolve_dest(doc, dest) {
+                out.push(PageLink { rect: vrect, target });
+            }
+        }
+    }
+    out
+}
+
 fn render_with(doc: &Document, page: &Page, m: M, scale: f64, w: u32, h: u32, extra: &[Appearance]) -> Option<Pixmap> {
     let mut pm = Pixmap::new(w, h)?;
     pm.fill(tiny_skia::Color::WHITE);
@@ -272,13 +410,31 @@ fn render_with(doc: &Document, page: &Page, m: M, scale: f64, w: u32, h: u32, ex
                 }),
                 _ => None,
             };
-            let (Some(s), Some(rect)) = (stream, rect_of(doc, &ad, "Rect")) else { continue };
-            let app = Appearance {
-                data: doc.decode(&s).data,
-                res: doc.dict_get(&s.dict, "Resources").as_dict().cloned().unwrap_or_default(),
-                bbox: rect_of(doc, &s.dict, "BBox").unwrap_or(rect),
-                matrix: matrix_of(doc, &s.dict).unwrap_or(IDENT),
-                rect,
+            let Some(rect) = rect_of(doc, &ad, "Rect") else { continue };
+            let app = if let Some(s) = stream {
+                Appearance {
+                    data: doc.decode(&s).data,
+                    res: doc.dict_get(&s.dict, "Resources").as_dict().cloned().unwrap_or_default(),
+                    bbox: rect_of(doc, &s.dict, "BBox").unwrap_or(rect),
+                    matrix: matrix_of(doc, &s.dict).unwrap_or(IDENT),
+                    rect,
+                }
+            } else if doc.dict_get(&ad, "Subtype").as_name() == Some("Text") {
+                // Some PDFs omit /AP on sticky notes; draw our standard note icon at its rect.
+                let color = match doc.dict_get(&ad, "C") {
+                    Obj::Array(c) if c.len() >= 3 => [
+                        doc.resolve(&c[0]).as_f64().unwrap_or(1.0),
+                        doc.resolve(&c[1]).as_f64().unwrap_or(0.965),
+                        doc.resolve(&c[2]).as_f64().unwrap_or(0.004),
+                    ],
+                    _ => crate::annot::YELLOW,
+                };
+                let mut tmp = crate::annot::Annot::note(page, (0.0, 0.0));
+                tmp.rect = [rect[0], rect[1], rect[0] + 20.0, rect[1] + 20.0];
+                tmp.color = color;
+                tmp.appearance()
+            } else {
+                continue;
             };
             draw_appearance(&mut cx, &app, m);
         }
@@ -886,5 +1042,36 @@ mod tests {
         let Ok(font) = std::fs::read(r"C:\Windows\Fonts\symbol.ttf") else { return };
         let path = font_pdf(&font, "", "/Flags 4", "BT /F1 40 Tf 10 30 Td <4142> Tj ET", "sym");
         assert!(dark_pixels(&path) > 80);
+    }
+
+    #[test]
+    fn extracts_uri_and_internal_goto_links() {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [5 0 R 6 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            "<< /Type /Annot /Subtype /Link /Rect [10 100 90 120] /A << /S /URI /URI (https://azaro.org) >> >>",
+            "<< /Type /Annot /Subtype /Link /Rect [10 50 90 70] /A << /S /GoTo /D [4 0 R /XYZ 0 150 0] >> >>",
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offs = vec![];
+        for (i, b) in objs.iter().enumerate() {
+            offs.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{b}\nendobj\n", i + 1).as_bytes());
+        }
+        let x = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for o in &offs {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+        let path = std::env::temp_dir().join(format!("azaro_links_test_{}.pdf", std::process::id()));
+        std::fs::write(&path, out).unwrap();
+        let d = Document::open(path.to_str().unwrap()).unwrap();
+        let links = page_links(&d, &d.page(0).unwrap());
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].target, LinkTarget::Uri("https://azaro.org".into()));
+        assert_eq!(links[1].target, LinkTarget::Page(1, Some(0.25)));
     }
 }

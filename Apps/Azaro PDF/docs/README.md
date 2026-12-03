@@ -5,3 +5,5 @@
 [Full plan notes](../PLAN.md)
 
 [App README](../README.md)
+
+[HTML Engine Spike](HTML%20Engine%20Spike.md)

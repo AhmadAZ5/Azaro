@@ -20,6 +20,8 @@ Settings (open tabs) live in `azaro-reader-data` next to the exe.
 
 Build: `cargo build --release`, copy `azaro-reader.exe` into `dist` as `Azaro Reader.exe`, then run it with a PDF or drop a PDF on the window. `azaro-reader --png file.pdf 1 out.png` renders one page without a window.
 
+Linux: `cargo build --release`, then `linux/install.sh` puts `azaro-reader`, its icons and the app menu entry in `~/.local`. Open and save dialogs need `zenity`, without it drag and drop still works. Settings go to `~/.config/azaro-reader`.
+
 ## Principles
 
 - Built from scratch, with small dependencies only for low level parts.

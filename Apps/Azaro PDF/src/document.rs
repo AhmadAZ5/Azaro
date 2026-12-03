@@ -567,6 +567,83 @@ impl Document {
     pub fn is_encrypted(&self) -> bool {
         self.trailer.contains_key("Encrypt")
     }
+
+    /// Resolves a page object reference `(obj_num, gen)` to its 0-based page index.
+    pub fn page_index_of(&self, target_num: u32, target_gen: u16) -> Option<usize> {
+        let root = self.resolve(self.trailer.get("Root")?);
+        let pages = self.dict_get(root.as_dict()?, "Pages");
+        let mut idx = 0usize;
+        self.find_page_ref(&pages, (target_num, target_gen), &mut idx, 0)
+    }
+
+    fn find_page_ref(&self, node: &Obj, target: (u32, u16), idx: &mut usize, depth: usize) -> Option<usize> {
+        if depth > 64 {
+            return None;
+        }
+        let d = node.as_dict()?;
+        let Obj::Array(kids) = self.dict_get(d, "Kids") else { return None };
+        for k in kids {
+            let kd = self.resolve(&k);
+            let Some(kdd) = kd.as_dict() else { continue };
+            if kdd.contains_key("Kids") {
+                if let Some(found) = self.find_page_ref(&kd, target, idx, depth + 1) {
+                    return Some(found);
+                }
+            } else {
+                if matches!(k, Obj::Ref(n, g) if (n, g) == target) {
+                    return Some(*idx);
+                }
+                *idx += 1;
+            }
+        }
+        None
+    }
+
+    /// Resolves a PDF named destination from `/Dests` or `/Names -> /Dests`.
+    pub fn named_dest(&self, name: &str) -> Option<Obj> {
+        let root = self.resolve(self.trailer.get("Root")?);
+        let rd = root.as_dict()?;
+        if let Some(dests) = self.dict_get(rd, "Dests").as_dict() {
+            if let Some(v) = dests.get(name) {
+                return Some(self.resolve(v));
+            }
+        }
+        let names = self.dict_get(rd, "Names");
+        let dest_tree = self.dict_get(names.as_dict()?, "Dests");
+        self.search_name_tree(&dest_tree, name.as_bytes(), 0)
+    }
+
+    fn search_name_tree(&self, node: &Obj, key: &[u8], depth: usize) -> Option<Obj> {
+        if depth > 64 {
+            return None;
+        }
+        let d = node.as_dict()?;
+        if let Obj::Array(arr) = self.dict_get(d, "Limits") {
+            if arr.len() >= 2 {
+                if let (Some(lo), Some(hi)) = (self.resolve(&arr[0]).as_str(), self.resolve(&arr[1]).as_str()) {
+                    if key < lo || key > hi {
+                        return None;
+                    }
+                }
+            }
+        }
+        if let Obj::Array(names) = self.dict_get(d, "Names") {
+            for pair in names.chunks_exact(2) {
+                if self.resolve(&pair[0]).as_str() == Some(key) {
+                    return Some(self.resolve(&pair[1]));
+                }
+            }
+        }
+        if let Obj::Array(kids) = self.dict_get(d, "Kids") {
+            for k in kids {
+                let kd = self.resolve(&k);
+                if let Some(found) = self.search_name_tree(&kd, key, depth + 1) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
 }
 
 fn find(h: &[u8], n: &[u8]) -> Option<usize> {

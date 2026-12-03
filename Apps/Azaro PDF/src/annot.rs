@@ -6,7 +6,7 @@ use crate::document::Page;
 use crate::object::{Dict, Obj};
 use crate::render::{Appearance, IDENT, M, apply, invert, page_matrix};
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
     Highlight,
     Underline,
@@ -32,7 +32,19 @@ pub struct Annot {
 
 pub const YELLOW: [f64; 3] = [1.0, 0.965, 0.004];
 pub const RED: [f64; 3] = [0.9, 0.12, 0.2];
+/// Toolbar swatch palette (0xRRGGBB): Yellow, Red, Aqua, Green, Blue, Orange.
+pub const PALETTE: [u32; 6] = [0xFFF601, 0xE61F33, 0x00F1E7, 0x38E54D, 0x3B82F6, 0xFF9A3C];
+pub const PALETTE_NAMES: [&str; 6] = ["Yellow", "Red", "Aqua", "Green", "Blue", "Orange"];
 const LINE_W: f64 = 2.0;
+
+pub fn rgb_f64(hex: u32) -> [f64; 3] {
+    [((hex >> 16) & 255) as f64 / 255.0, ((hex >> 8) & 255) as f64 / 255.0, (hex & 255) as f64 / 255.0]
+}
+
+pub fn rgb_u32(c: [f64; 3]) -> u32 {
+    let q = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (q(c[0]) << 16) | (q(c[1]) << 8) | q(c[2])
+}
 
 /// From the page as shown (points, top left origin, after /Rotate) to PDF user space.
 pub fn view_to_user(page: &Page) -> M {
@@ -77,6 +89,11 @@ impl Annot {
     pub fn note(page: &Page, at: (f32, f32)) -> Annot {
         let (x, y) = apply(&view_to_user(page), at.0 as f64, at.1 as f64);
         Annot { page: page.index, kind: Kind::Note, quads: vec![], ink: vec![], rect: [x, y - 20.0, x + 20.0, y], color: YELLOW, contents: String::new() }
+    }
+
+    pub fn with_color(mut self, hex: u32) -> Self {
+        self.color = rgb_f64(hex);
+        self
     }
 
     pub fn subtype(&self) -> &'static str {

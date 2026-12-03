@@ -4,13 +4,17 @@
 
 use crate::annot::{Annot, Kind};
 use crate::document::Document;
+use crate::html::{self, HtmlDoc};
 use crate::platform;
 use crate::render;
 use crate::session::{self, Tab, Zoom};
-use crate::text::{self, Glyph};
+use crate::text::{self, Glyph, LinkTarget, PageLink};
 use crate::ui::{self, Rect, Ui};
+use crate::worker::{Job, Worker, is_html_path, render_safe};
 use crate::writer;
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
@@ -21,7 +25,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, Window, WindowId};
 
 const GAP: f64 = 12.0;
 const LINE: f64 = 60.0;
@@ -36,8 +40,13 @@ struct Band {
     pm: Pixmap,
 }
 
+enum DocData {
+    Pdf(Document),
+    Html(HtmlDoc),
+}
+
 struct Doc {
-    doc: Document,
+    data: DocData,
     /// page sizes in points after rotation
     sizes: Vec<(f64, f64)>,
     /// tops[i] = sum of heights before page i, in points
@@ -46,7 +55,46 @@ struct Doc {
     max_h: f64,
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+impl Doc {
+    fn is_pdf(&self) -> bool {
+        matches!(self.data, DocData::Pdf(_))
+    }
+    fn pdf(&self) -> Option<&Document> {
+        match &self.data {
+            DocData::Pdf(d) => Some(d),
+            DocData::Html(_) => None,
+        }
+    }
+    fn pdf_page(&self, p: usize) -> Option<crate::document::Page> {
+        self.pdf()?.page(p)
+    }
+    fn extract_text(&self, p: usize) -> Vec<Glyph> {
+        match &self.data {
+            DocData::Pdf(d) => catch_unwind(AssertUnwindSafe(|| d.page(p).map(|pg| render::extract_text(d, &pg)))).ok().flatten().unwrap_or_default(),
+            DocData::Html(h) => h.extract_text(p),
+        }
+    }
+    fn page_links(&self, p: usize) -> Vec<PageLink> {
+        match &self.data {
+            DocData::Pdf(d) => catch_unwind(AssertUnwindSafe(|| d.page(p).map(|pg| render::page_links(d, &pg)))).ok().flatten().unwrap_or_default(),
+            DocData::Html(h) => h.page_links(p),
+        }
+    }
+    fn render_region(&self, page: usize, s: f64, x0: i32, y0: i32, w: u32, h: u32, extra: &[render::Appearance]) -> Option<Pixmap> {
+        match &self.data {
+            DocData::Pdf(d) => render_safe(d, page, s, x0, y0, w, h, extra),
+            DocData::Html(html) => html.render_region(page, s, x0, y0, w, h),
+        }
+    }
+    fn title(&self) -> Option<&str> {
+        match &self.data {
+            DocData::Html(h) if !h.title.is_empty() => Some(&h.title),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Field {
     Page,
     Zoom,
@@ -55,19 +103,48 @@ enum Field {
     Note,
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Tool {
     Select,
+    Pan,
     Mark(Kind),
     Ink,
     Shape(Kind),
     Note,
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Debug)]
+enum AppEvent {
+    Wake,
+    Open(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum CtxAct {
+    OpenLink,
+    CopyLink,
+    Copy,
+    Mark(Kind),
+    EditNote,
+    DeleteNote,
+    FitWidth,
+    FitPage,
+    OpenBrowser,
+}
+
+struct CtxMenu {
+    x: f32,
+    y: f32,
+    link: Option<LinkTarget>,
+    note: Option<OpenNote>,
+    items: Vec<(&'static str, CtxAct)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Act {
     Tab(usize),
     CloseTab(usize),
+    CompactRibbon,
     Open,
     Pane,
     ZoomOut,
@@ -76,15 +153,33 @@ enum Act {
     FitPage,
     Field(Field),
     Tool(Tool),
+    ColorMenu,
+    Color(usize),
+    Overflow,
     Undo,
     Redo,
     Save,
+    OpenBrowser,
     SearchPrev,
     SearchNext,
+    NoteCard,
+    CloseNote,
+    DeleteNote,
+    Ctx(usize),
+    PrevPage,
+    NextPage,
+    NavMore,
+    GoTop,
+    GoBottom,
 }
 
-const TOOLS: [(Tool, ui::Icon); 8] = [
+fn is_nav_act(a: Option<Act>) -> bool {
+    matches!(a, Some(Act::PrevPage | Act::NextPage | Act::NavMore | Act::GoTop | Act::GoBottom))
+}
+
+const TOOLS: [(Tool, ui::Icon); 9] = [
     (Tool::Select, ui::I_SELECT),
+    (Tool::Pan, ui::I_PAN),
     (Tool::Mark(Kind::Highlight), ui::I_HIGHLIGHT),
     (Tool::Mark(Kind::Underline), ui::I_UNDERLINE),
     (Tool::Mark(Kind::StrikeOut), ui::I_STRIKE),
@@ -103,12 +198,32 @@ struct Search {
     cur: Option<usize>,
 }
 
-/// A tool drag on one page, points in page points (top left origin).
+/// Active word/line text selection across one or more pages (page points, top left origin).
+struct TextSel {
+    start: (usize, (f32, f32)),
+    end: (usize, (f32, f32)),
+    origin_px: (f64, f64),
+    moved: bool,
+    dragging: bool,
+    rects: Vec<(usize, Vec<[f32; 4]>)>,
+}
+
+/// A tool drag over pages, points in page points (top left origin).
 struct ToolDrag {
-    page: usize,
+    start_page: usize,
+    end_page: usize,
     start: (f32, f32),
     cur: (f32, f32),
+    moved: bool,
     points: Vec<(f32, f32)>,
+    rects: Vec<(usize, Vec<[f32; 4]>)>,
+}
+
+/// Sticky note currently opened in the floating Note Card.
+#[derive(Clone)]
+enum OpenNote {
+    Edit(usize),
+    Saved(usize, [f32; 4], u32, String),
 }
 
 /// Unsaved edits of one document with their undo and redo snapshots.
@@ -147,13 +262,45 @@ struct App {
     ram: String,
     last_input: Instant,
     idle_done: bool,
+    nav_until: Option<Instant>,
+    nav_more: bool,
     tool: Tool,
+    color: u32,
+    color_menu: bool,
+    overflow_menu: bool,
+    ribbon_scale: f64,
+    ribbon_resize: Option<(f64, f64)>,
+    compact: bool,
+    divider_hover: bool,
+    divider_click: Option<Instant>,
+    ctx_menu: Option<CtxMenu>,
     edits: Edits,
     /// edits of the tabs that are not active, by path
     stash: HashMap<String, Edits>,
     search: Option<Search>,
-    glyphs: Option<(usize, Vec<Glyph>)>,
+    glyphs: Vec<(usize, Vec<Glyph>)>,
+    links: Vec<(usize, Vec<PageLink>)>,
+    hover_link: Option<String>,
+    back_stack: Vec<f64>,
+    pan_origin: Option<PhysicalPosition<f64>>,
+    sel: Option<TextSel>,
     tdrag: Option<ToolDrag>,
+    open_note: Option<OpenNote>,
+    last_click: Option<(Instant, PhysicalPosition<f64>)>,
+    top_cache: Option<(u64, Pixmap)>,
+    status_cache: Option<(u64, Pixmap)>,
+    hi_timer: bool,
+    worker: Option<Worker>,
+    /// bumped on every file load (the worker reopens) and every edit (old results dropped)
+    load: u64,
+    generation: u64,
+    /// distance a wheel notch or key still has to glide, eased in by draw()
+    glide: f64,
+    /// last vertical scroll direction, so pages are drawn ahead on the side being scrolled to
+    down: bool,
+    last_y: f64,
+    last_frame: Instant,
+    frame_time: Duration,
 }
 
 pub fn run(path: Option<String>) {
@@ -185,20 +332,57 @@ pub fn run(path: Option<String>) {
         ram: String::new(),
         last_input: Instant::now(),
         idle_done: false,
+        nav_until: None,
+        nav_more: false,
         tool: Tool::Select,
+        color: crate::annot::PALETTE[0],
+        color_menu: false,
+        overflow_menu: false,
+        ribbon_scale: 1.0,
+        ribbon_resize: None,
+        compact: false,
+        divider_hover: false,
+        divider_click: None,
+        ctx_menu: None,
         edits: Edits::default(),
         stash: HashMap::new(),
         search: None,
-        glyphs: None,
+        glyphs: Vec::new(),
+        links: Vec::new(),
+        hover_link: None,
+        back_stack: Vec::new(),
+        pan_origin: None,
+        sel: None,
         tdrag: None,
+        open_note: None,
+        last_click: None,
+        top_cache: None,
+        status_cache: None,
+        hi_timer: false,
+        worker: None,
+        load: 0,
+        generation: 0,
+        glide: 0.0,
+        down: true,
+        last_y: 0.0,
+        last_frame: Instant::now(),
+        frame_time: Duration::from_millis(16),
     };
     match path {
         Some(p) => app.open(&p),
         None if !app.tabs.is_empty() => app.load_active(),
         None => {}
     }
-    match EventLoop::new() {
+    match EventLoop::<AppEvent>::with_user_event().build() {
         Ok(el) => {
+            let p1 = el.create_proxy();
+            app.worker = Some(Worker::start(move || {
+                let _ = p1.send_event(AppEvent::Wake);
+            }));
+            let p2 = el.create_proxy();
+            platform::start_instance_listener(move |msg| {
+                let _ = p2.send_event(AppEvent::Open(msg));
+            });
             let _ = el.run_app(&mut app);
         }
         Err(e) => eprintln!("cannot start the window: {e}"),
@@ -209,24 +393,31 @@ fn open_doc(path: &str) -> Result<Doc, String> {
     if !std::path::Path::new(path).exists() {
         return Err("file not found, it may have been moved or deleted".into());
     }
-    // the engine is young: a panic on a strange file must not close the reader
-    let doc = catch_unwind(|| Document::open(path)).map_err(|_| "the file could not be read".to_string())??;
-    let n = doc.page_count();
-    if n == 0 {
-        return Err("no pages found".into());
-    }
-    let mut sizes = Vec::with_capacity(n);
-    for i in 0..n {
-        sizes.push(match catch_unwind(AssertUnwindSafe(|| doc.page(i))).ok().flatten() {
-            Some(p) => {
-                let [x0, y0, x1, y1] = p.media_box;
-                let (w, h) = ((x1 - x0).abs().max(1.0), (y1 - y0).abs().max(1.0));
-                if p.rotate == 90 || p.rotate == 270 { (h, w) } else { (w, h) }
-            }
-            None => (612.0, 792.0),
-        });
-    }
-    let mut tops = Vec::with_capacity(n + 1);
+    let (data, sizes) = if is_html_path(path) {
+        let h = catch_unwind(|| HtmlDoc::open(path)).map_err(|_| "the HTML file could not be read".to_string())??;
+        let n = h.page_count();
+        (DocData::Html(h), vec![(html::PAGE_W, html::PAGE_H); n])
+    } else {
+        // the engine is young: a panic on a strange file must not close the reader
+        let doc = catch_unwind(|| Document::open(path)).map_err(|_| "the file could not be read".to_string())??;
+        let n = doc.page_count();
+        if n == 0 {
+            return Err("no pages found".into());
+        }
+        let mut sizes = Vec::with_capacity(n);
+        for i in 0..n {
+            sizes.push(match catch_unwind(AssertUnwindSafe(|| doc.page(i))).ok().flatten() {
+                Some(p) => {
+                    let [x0, y0, x1, y1] = p.media_box;
+                    let (w, h) = ((x1 - x0).abs().max(1.0), (y1 - y0).abs().max(1.0));
+                    if p.rotate == 90 || p.rotate == 270 { (h, w) } else { (w, h) }
+                }
+                None => (612.0, 792.0),
+            });
+        }
+        (DocData::Pdf(doc), sizes)
+    };
+    let mut tops = Vec::with_capacity(sizes.len() + 1);
     let mut acc = 0.0;
     for s in &sizes {
         tops.push(acc);
@@ -235,7 +426,7 @@ fn open_doc(path: &str) -> Result<Doc, String> {
     tops.push(acc);
     let max_w = sizes.iter().map(|s| s.0).fold(1.0, f64::max);
     let max_h = sizes.iter().map(|s| s.1).fold(1.0, f64::max);
-    Ok(Doc { doc, sizes, tops, max_w, max_h })
+    Ok(Doc { data, sizes, tops, max_w, max_h })
 }
 
 fn save_edits(src: &str, dst: &str, annots: &[Annot]) -> Result<(), String> {
@@ -246,16 +437,21 @@ fn save_edits(src: &str, dst: &str, annots: &[Annot]) -> Result<(), String> {
     .map_err(|_| "unexpected error while saving".to_string())?
 }
 
-fn render_safe(d: &Document, page: usize, s: f64, x0: i32, y0: i32, w: u32, h: u32, extra: &[render::Appearance]) -> Option<Pixmap> {
-    catch_unwind(AssertUnwindSafe(|| d.page(page).and_then(|p| render::render_region(d, &p, s, x0, y0, w, h, extra)))).ok().flatten()
-}
-
 impl App {
     fn k(&self) -> f64 {
         self.window.as_ref().map(|w| w.scale_factor()).unwrap_or(1.0)
     }
     fn tab_h(&self) -> f64 { 34.0 * self.k() }
-    fn tool_h(&self) -> f64 { 42.0 * self.k() }
+    fn ribbon_unit(&self) -> f32 { (self.k() * self.ribbon_scale) as f32 }
+    fn tool_h(&self) -> f64 {
+        if self.compact {
+            return 0.0;
+        }
+        let h = self.toolbar_layout().1 as f64;
+        let avail = self.win_size().1 - self.tab_h() - self.status_h();
+        // Auto-hide toolbar height when the window gets too short so the reading area is never eaten.
+        if avail < h + 72.0 * self.k() { 0.0 } else { h }
+    }
     fn top_h(&self) -> f64 { self.tab_h() + self.tool_h() }
     fn status_h(&self) -> f64 { 24.0 * self.k() }
     fn side_w(&self) -> f64 { if self.sidebar { 180.0 * self.k() } else { 0.0 } }
@@ -282,7 +478,17 @@ impl App {
     fn open(&mut self, path: &str) {
         self.remember_position();
         self.stash_edits();
-        match self.tabs.iter().position(|t| t.path == path) {
+        let existing = self.tabs.iter().position(|t| {
+            #[cfg(windows)]
+            {
+                t.path.eq_ignore_ascii_case(path)
+            }
+            #[cfg(not(windows))]
+            {
+                t.path == path
+            }
+        });
+        match existing {
             Some(i) => self.active = i,
             None => {
                 self.tabs.push(Tab::new(path));
@@ -297,20 +503,37 @@ impl App {
         self.doc = None;
         self.bands.clear();
         self.thumbs.clear();
+        self.load += 1;
+        self.generation += 1;
+        self.glide = 0.0;
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
         self.side_scroll = 0.0;
         self.error = None;
         self.status.clear();
         self.search = None;
-        self.glyphs = None;
+        self.glyphs.clear();
+        self.links.clear();
+        self.hover_link = None;
+        self.back_stack.clear();
+        self.pan_origin = None;
+        self.sel = None;
         self.tdrag = None;
+        self.open_note = None;
+        self.color_menu = false;
+        self.overflow_menu = false;
+        self.ctx_menu = None;
+        self.nav_until = None;
+        self.nav_more = false;
         self.edits = Edits::default();
         if let Some(t) = self.tabs.get(self.active).cloned() {
             self.edits = self.stash.remove(&t.path).unwrap_or_default();
             self.zoom = t.zoom;
             match open_doc(&t.path) {
                 Ok(d) => {
+                    if !d.is_pdf() && !matches!(self.tool, Tool::Select | Tool::Pan) {
+                        self.tool = Tool::Select;
+                    }
                     self.doc = Some(d);
                     self.pending_pos = Some(t.pos);
                 }
@@ -396,6 +619,7 @@ impl App {
     // ---------- edits ----------
 
     fn invalidate(&mut self, page: Option<usize>) {
+        self.generation += 1;
         match page {
             Some(p) => {
                 self.bands.retain(|b| b.page != p);
@@ -409,18 +633,35 @@ impl App {
         self.redraw();
     }
 
-    fn push_edit(&mut self, a: Annot) {
+    fn push_edits(&mut self, items: Vec<Annot>) {
+        if items.is_empty() {
+            return;
+        }
         self.edits.undo.push(self.edits.annots.clone());
         self.edits.redo.clear();
-        let p = a.page;
-        self.edits.annots.push(a);
-        self.invalidate(Some(p));
+        let mut pages: Vec<usize> = items.iter().map(|a| a.page).collect();
+        pages.sort_unstable();
+        pages.dedup();
+        self.edits.annots.extend(items);
+        if pages.len() == 1 {
+            self.invalidate(Some(pages[0]));
+        } else {
+            self.invalidate(None);
+        }
+    }
+
+    fn push_edit(&mut self, a: Annot) {
+        self.push_edits(vec![a]);
     }
 
     fn undo(&mut self) {
         if let Some(prev) = self.edits.undo.pop() {
             let now = std::mem::replace(&mut self.edits.annots, prev);
             self.edits.redo.push(now);
+            self.open_note = None;
+            if self.focus == Some(Field::Note) {
+                self.focus = None;
+            }
             self.invalidate(None);
         }
     }
@@ -429,6 +670,10 @@ impl App {
         if let Some(next) = self.edits.redo.pop() {
             let now = std::mem::replace(&mut self.edits.annots, next);
             self.edits.undo.push(now);
+            self.open_note = None;
+            if self.focus == Some(Field::Note) {
+                self.focus = None;
+            }
             self.invalidate(None);
         }
     }
@@ -439,6 +684,10 @@ impl App {
 
     /// Ctrl+S appends the edits to the file; `copy` asks for a new file instead.
     fn save(&mut self, copy: bool) {
+        if self.doc.as_ref().is_some_and(|d| !d.is_pdf()) {
+            self.status = "Saving edits is only available for PDFs".into();
+            return self.redraw();
+        }
         let Some(t) = self.tabs.get(self.active).cloned() else { return };
         if self.edits.annots.is_empty() && !copy {
             self.status = "No edits to save".into();
@@ -487,6 +736,18 @@ impl App {
         Some((i, self.point_on(i, x, y)))
     }
 
+    /// Like `page_point`, but clamps Y to the page view edges (used when auto-scrolling a drag).
+    fn page_point_clamped(&self, x: f64, y: f64) -> Option<(usize, (f32, f32))> {
+        let d = self.doc.as_ref()?;
+        let (ox, oy) = self.view_origin();
+        let (_, vh) = self.view_size();
+        let vy = (y - oy).clamp(0.0, vh);
+        let s = self.scale();
+        let i = Self::page_at(d, vy + self.scroll_y, s);
+        let cx = x.clamp(ox, ox + self.view_size().0);
+        Some((i, self.point_on(i, cx, oy + vy)))
+    }
+
     /// Window pixel in the points of page `i`, clamped to the page.
     fn point_on(&self, i: usize, x: f64, y: f64) -> (f32, f32) {
         let Some(d) = self.doc.as_ref() else { return (0.0, 0.0) };
@@ -497,57 +758,471 @@ impl App {
         (((x - ox - left) / s).clamp(0.0, w) as f32, ((y - oy - top) / s).clamp(0.0, h) as f32)
     }
 
-    fn page_glyphs(&mut self, p: usize) {
-        if self.glyphs.as_ref().map(|g| g.0) == Some(p) {
+    fn ensure_glyphs(&mut self, p: usize) {
+        if self.glyphs.iter().any(|g| g.0 == p) {
             return;
         }
-        let g = self.doc.as_ref().and_then(|d| catch_unwind(AssertUnwindSafe(|| d.doc.page(p).map(|pg| render::extract_text(&d.doc, &pg)))).ok().flatten());
-        self.glyphs = Some((p, g.unwrap_or_default()));
+        let g = self.doc.as_ref().map(|d| d.extract_text(p)).unwrap_or_default();
+        if self.glyphs.len() >= 10 {
+            self.glyphs.remove(0);
+        }
+        self.glyphs.push((p, g));
     }
 
-    fn selection(&self, td: &ToolDrag) -> Vec<[f32; 4]> {
-        let moved = (td.cur.0 - td.start.0).abs() + (td.cur.1 - td.start.1).abs() > 2.0;
-        match &self.glyphs {
-            Some((p, g)) if *p == td.page && moved => text::line_rects(g, text::select(g, td.start, td.cur)),
-            _ => vec![],
+    fn ensure_links(&mut self, p: usize) {
+        if self.links.iter().any(|l| l.0 == p) {
+            return;
         }
+        let l = self.doc.as_ref().map(|d| d.page_links(p)).unwrap_or_default();
+        if self.links.len() >= 10 {
+            self.links.remove(0);
+        }
+        self.links.push((p, l));
+    }
+
+    fn link_at(&mut self, page: usize, pt: (f32, f32)) -> Option<LinkTarget> {
+        self.ensure_links(page);
+        let list = self.links.iter().find(|l| l.0 == page).map(|l| l.1.as_slice())?;
+        list.iter()
+            .find(|l| pt.0 >= l.rect[0] - 1.0 && pt.0 <= l.rect[2] + 1.0 && pt.1 >= l.rect[1] - 1.0 && pt.1 <= l.rect[3] + 1.0)
+            .map(|l| l.target.clone())
+    }
+
+    fn link_label(t: &LinkTarget) -> String {
+        match t {
+            LinkTarget::Uri(u) => u.clone(),
+            LinkTarget::Page(p, _) => format!("Go to page {}", p + 1),
+            LinkTarget::Anchor(a) => format!("#{a}"),
+            LinkTarget::File(f, p) => match p {
+                Some(n) => format!("Open {f} (page {})", n + 1),
+                None => format!("Open {f}"),
+            },
+        }
+    }
+
+    fn link_copy_text(t: &LinkTarget) -> String {
+        match t {
+            LinkTarget::Uri(u) => u.clone(),
+            LinkTarget::Page(p, _) => format!("page={}", p + 1),
+            LinkTarget::Anchor(a) => format!("#{a}"),
+            LinkTarget::File(f, Some(n)) => format!("{f}#page={}", n + 1),
+            LinkTarget::File(f, None) => f.clone(),
+        }
+    }
+
+    fn open_link_target(&mut self, target: LinkTarget) {
+        match target {
+            LinkTarget::Page(p, y_frac) => {
+                if let Some(cur) = self.position() {
+                    self.back_stack.push(cur);
+                }
+                self.go_to_position(p as f64 + y_frac.unwrap_or(0.0));
+                self.status = format!("Jumped to page {}", p + 1);
+            }
+            LinkTarget::Anchor(id) => {
+                let dest = self.doc.as_ref().and_then(|d| match &d.data {
+                    DocData::Html(h) => h.anchor(&id),
+                    DocData::Pdf(_) => None,
+                });
+                if let Some((p, frac)) = dest {
+                    if let Some(cur) = self.position() {
+                        self.back_stack.push(cur);
+                    }
+                    self.go_to_position(p as f64 + frac);
+                    self.status = format!("Jumped to #{id}");
+                } else {
+                    self.status = format!("Anchor #{id} not found");
+                }
+            }
+            LinkTarget::Uri(url) => {
+                if platform::open_external(&url) {
+                    self.status = format!("Opened {url}");
+                } else {
+                    self.status = "Could not open link".into();
+                }
+            }
+            LinkTarget::File(raw, opt_page) => {
+                let (rel, frag) = match raw.split_once('#') {
+                    Some((a, b)) => (a, Some(b)),
+                    None => (raw.as_str(), None),
+                };
+                let base_dir = self.tabs.get(self.active).and_then(|t| std::path::Path::new(&t.path).parent());
+                let resolved = if rel.is_empty() {
+                    self.tabs.get(self.active).map(|t| std::path::PathBuf::from(&t.path))
+                } else {
+                    let p = std::path::Path::new(rel);
+                    Some(if p.is_absolute() {
+                        p.to_path_buf()
+                    } else if let Some(dir) = base_dir {
+                        dir.join(p)
+                    } else {
+                        p.to_path_buf()
+                    })
+                };
+                if let Some(path) = resolved {
+                    let s = path.to_string_lossy().into_owned();
+                    let lower = s.to_ascii_lowercase();
+                    if path.exists() && (lower.ends_with(".pdf") || lower.ends_with(".html") || lower.ends_with(".htm")) {
+                        self.open(&s);
+                        if let Some(p) = opt_page {
+                            self.pending_pos = Some(p as f64);
+                        } else if let Some(f) = frag {
+                            if let Some(n) = f.strip_prefix("page=").and_then(|v| v.parse::<usize>().ok()) {
+                                self.pending_pos = Some(n.saturating_sub(1) as f64);
+                            } else if let Some(DocData::Html(h)) = self.doc.as_ref().map(|d| &d.data) {
+                                if let Some((p, frac)) = h.anchor(f) {
+                                    self.pending_pos = Some(p as f64 + frac);
+                                }
+                            }
+                        }
+                    } else if !platform::open_external(&s) {
+                        self.status = format!("File not found: {raw}");
+                    }
+                }
+            }
+        }
+        self.redraw();
+    }
+
+    fn cached_glyphs(&self, p: usize) -> Option<&[Glyph]> {
+        self.glyphs.iter().find(|g| g.0 == p).map(|g| g.1.as_slice())
+    }
+
+    fn span_glyphs(&mut self, a: (usize, (f32, f32)), b: (usize, (f32, f32))) -> Vec<(usize, Vec<usize>)> {
+        let ((p0, pt0), (p1, pt1)) = if a.0 <= b.0 { (a, b) } else { (b, a) };
+        let mut out = Vec::new();
+        for p in p0..=p1 {
+            self.ensure_glyphs(p);
+            let Some(g) = self.cached_glyphs(p) else { continue };
+            let idx = if p0 == p1 {
+                text::select(g, pt0, pt1)
+            } else if p == p0 {
+                text::select_from(g, pt0)
+            } else if p == p1 {
+                text::select_to(g, pt1)
+            } else {
+                text::visual_order(g)
+            };
+            if !idx.is_empty() {
+                out.push((p, idx));
+            }
+        }
+        out
+    }
+
+    fn selection_rects(&mut self, a: (usize, (f32, f32)), b: (usize, (f32, f32))) -> Vec<(usize, Vec<[f32; 4]>)> {
+        let moved = a.0 != b.0 || (b.1.0 - a.1.0).abs() + (b.1.1 - a.1.1).abs() > 2.0;
+        if !moved {
+            return vec![];
+        }
+        let span = self.span_glyphs(a, b);
+        span.into_iter()
+            .filter_map(|(p, idx)| {
+                let g = self.cached_glyphs(p)?;
+                let rects = text::line_rects(g, idx);
+                (!rects.is_empty()).then_some((p, rects))
+            })
+            .collect()
+    }
+
+    fn copy_selection(&mut self) {
+        let Some((start, end)) = self.sel.as_ref().map(|s| (s.start, s.end)) else { return };
+        let span = self.span_glyphs(start, end);
+        let parts: Vec<String> = span
+            .iter()
+            .filter_map(|(p, idx)| self.cached_glyphs(*p).map(|g| text::selected_text(g, idx)))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.is_empty() {
+            return;
+        }
+        let txt = parts.join("\n\n");
+        if platform::copy_text(&txt) {
+            self.status = format!("Copied {} chars", txt.chars().count());
+        } else {
+            self.status = "Could not copy to clipboard".into();
+        }
+        self.redraw();
+    }
+
+    fn mark_selection(&mut self, kind: Kind) {
+        let Some((start, end)) = self.sel.take().map(|s| (s.start, s.end)) else { return };
+        let color = self.color;
+        let rects = self.selection_rects(start, end);
+        let items: Vec<Annot> = rects
+            .into_iter()
+            .filter_map(|(p, r)| {
+                let pg = self.doc.as_ref()?.pdf_page(p)?;
+                Some(Annot::markup(&pg, kind, &r).with_color(color))
+            })
+            .collect();
+        if !items.is_empty() {
+            self.push_edits(items);
+        } else {
+            self.redraw();
+        }
+    }
+
+    fn delete_edit_note(&mut self, idx: usize) {
+        if idx < self.edits.annots.len() {
+            self.edits.undo.push(self.edits.annots.clone());
+            self.edits.redo.clear();
+            let p = self.edits.annots.remove(idx).page;
+            self.focus = None;
+            self.status = "Note deleted".into();
+            self.invalidate(Some(p));
+        }
+    }
+
+    fn open_in_browser(&mut self) {
+        if let Some(t) = self.tabs.get(self.active) {
+            if platform::open_external(&t.path) {
+                self.status = "Opened in browser".into();
+            } else {
+                self.status = "Could not open in browser".into();
+            }
+        }
+    }
+
+    /// Vertical auto-scroll speed (device px per ~16 ms frame) when dragging selection near view edges.
+    fn auto_scroll_dy(&self) -> f64 {
+        let dragging = self.sel.as_ref().is_some_and(|s| s.dragging && s.moved)
+            || (matches!(self.tool, Tool::Mark(_)) && self.tdrag.as_ref().is_some_and(|t| t.moved));
+        if !dragging {
+            return 0.0;
+        }
+        let (_, oy) = self.view_origin();
+        let (_, vh) = self.view_size();
+        let k = self.k();
+        let edge = 36.0 * k;
+        let speed = |over: f64| ((over / edge) * 14.0 * k).clamp(3.0 * k, 36.0 * k);
+        if self.cursor.y < oy + edge {
+            -speed((oy + edge - self.cursor.y).max(0.0))
+        } else if self.cursor.y > oy + vh - edge {
+            speed((self.cursor.y - (oy + vh - edge)).max(0.0))
+        } else {
+            0.0
+        }
+    }
+
+    fn update_drag_selection(&mut self, x: f64, y: f64) {
+        let Some((page, pt)) = self.page_point_clamped(x, y) else { return };
+        let sel_span = if let Some(sel) = self.sel.as_mut().filter(|s| s.dragging) {
+            if (x - sel.origin_px.0).hypot(y - sel.origin_px.1) > 4.0 {
+                sel.moved = true;
+            }
+            if sel.moved && sel.end != (page, pt) {
+                sel.end = (page, pt);
+                Some((sel.start, sel.end))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((start, end)) = sel_span {
+            let rects = self.selection_rects(start, end);
+            if let Some(sel) = self.sel.as_mut() {
+                sel.rects = rects;
+            }
+        }
+        let ink_pt = self.tdrag.as_ref().map(|td| self.point_on(td.start_page, x, y));
+        let mark_span = if let Some(td) = self.tdrag.as_mut() {
+            td.end_page = page;
+            if matches!(self.tool, Tool::Mark(_)) {
+                if (page != td.start_page || (pt.0 - td.start.0).abs() + (pt.1 - td.start.1).abs() > 2.0) && (td.end_page != page || td.cur != pt || !td.moved) {
+                    td.moved = true;
+                    td.cur = pt;
+                    Some(((td.start_page, td.start), (td.end_page, td.cur)))
+                } else {
+                    td.cur = pt;
+                    None
+                }
+            } else if let Some(p) = ink_pt {
+                td.moved = true;
+                td.cur = p;
+                td.points.push(p);
+                None
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((start, end)) = mark_span {
+            let rects = self.selection_rects(start, end);
+            if let Some(td) = self.tdrag.as_mut() {
+                td.rects = rects;
+            }
+        }
+    }
+
+    fn hit_note(&self, page: usize, pt: (f32, f32)) -> Option<OpenNote> {
+        let d = self.doc.as_ref()?;
+        let pdf = d.pdf()?;
+        let pg = pdf.page(page)?;
+        let pad = 4.0f32;
+        let contains = |r: [f32; 4]| pt.0 >= r[0] - pad && pt.0 <= r[2] + pad && pt.1 >= r[1] - pad && pt.1 <= r[3] + pad;
+        for (i, a) in self.edits.annots.iter().enumerate().rev() {
+            if a.page == page && a.kind == Kind::Note && contains(render::user_to_view_rect(&pg, a.rect)) {
+                return Some(OpenNote::Edit(i));
+            }
+        }
+        for n in render::page_notes(pdf, &pg).into_iter().rev() {
+            if contains(n.rect) {
+                return Some(OpenNote::Saved(page, n.rect, n.color, n.text));
+            }
+        }
+        None
+    }
+
+    fn open_sticky_note(&mut self, note: OpenNote) {
+        match &note {
+            OpenNote::Edit(idx) => {
+                if let Some(a) = self.edits.annots.get(*idx) {
+                    self.field = a.contents.clone();
+                    self.focus = Some(Field::Note);
+                }
+            }
+            OpenNote::Saved(_, _, _, _) => {
+                self.focus = None;
+            }
+        }
+        self.open_note = Some(note);
+        self.redraw();
     }
 
     fn tool_down(&mut self, x: f64, y: f64) {
         let Some((page, pt)) = self.page_point(x, y) else { return };
+        if matches!(self.tool, Tool::Select | Tool::Note) {
+            if let Some(note) = self.hit_note(page, pt) {
+                self.sel = None;
+                self.open_sticky_note(note);
+                return;
+            }
+        }
+        self.open_note = None;
         match self.tool {
-            Tool::Select => self.drag = Some(self.cursor),
+            Tool::Select => {
+                self.ensure_glyphs(page);
+                let now = Instant::now();
+                let dbl = self.last_click.is_some_and(|(t, pos)| {
+                    now.duration_since(t) < Duration::from_millis(400)
+                        && (pos.x - x).abs() < 5.0
+                        && (pos.y - y).abs() < 5.0
+                });
+                self.last_click = Some((now, PhysicalPosition::new(x, y)));
+                let word_span = if dbl {
+                    self.cached_glyphs(page).and_then(|g| {
+                        let w = text::word_at(g, pt);
+                        let (&first, &last) = (w.first()?, w.last()?);
+                        let (r0, r1) = (g[first].r, g[last].r);
+                        let rects = text::line_rects(g, w);
+                        Some(((r0[0] + 0.5, (r0[1] + r0[3]) * 0.5), ((r1[2] - 0.5).max(r0[0] + 1.5), (r1[1] + r1[3]) * 0.5), rects))
+                    })
+                } else {
+                    None
+                };
+                if let Some((start_pt, end_pt, rects)) = word_span {
+                    self.sel = Some(TextSel {
+                        start: (page, start_pt),
+                        end: (page, end_pt),
+                        origin_px: (x, y),
+                        moved: true,
+                        dragging: false,
+                        rects: vec![(page, rects)],
+                    });
+                    return;
+                }
+                self.sel = Some(TextSel {
+                    start: (page, pt),
+                    end: (page, pt),
+                    origin_px: (x, y),
+                    moved: false,
+                    dragging: true,
+                    rects: Vec::new(),
+                });
+            }
+            Tool::Pan => {
+                self.sel = None;
+                self.drag = Some(self.cursor);
+                self.pan_origin = Some(self.cursor);
+            }
             Tool::Note => {
-                if let Some(pg) = self.doc.as_ref().and_then(|d| d.doc.page(page)) {
-                    self.push_edit(Annot::note(&pg, pt));
+                if let Some(pg) = self.doc.as_ref().and_then(|d| d.pdf_page(page)) {
+                    self.push_edit(Annot::note(&pg, pt).with_color(self.color));
+                    let idx = self.edits.annots.len() - 1;
+                    self.open_note = Some(OpenNote::Edit(idx));
                     self.focus = Some(Field::Note);
                     self.field.clear();
                 }
             }
             t => {
-                if matches!(t, Tool::Mark(_)) {
-                    self.page_glyphs(page);
+                if self.doc.as_ref().is_some_and(|d| !d.is_pdf()) {
+                    return;
                 }
-                self.tdrag = Some(ToolDrag { page, start: pt, cur: pt, points: vec![pt] });
+                self.sel = None;
+                if matches!(t, Tool::Mark(_)) {
+                    self.ensure_glyphs(page);
+                }
+                self.tdrag = Some(ToolDrag { start_page: page, end_page: page, start: pt, cur: pt, moved: false, points: vec![pt], rects: Vec::new() });
             }
         }
     }
 
     fn tool_up(&mut self) {
-        let Some(td) = self.tdrag.take() else { return };
-        let Some(pg) = self.doc.as_ref().and_then(|d| d.doc.page(td.page)) else { return };
-        let a = match self.tool {
-            Tool::Mark(k) => {
-                let r = self.selection(&td);
-                (!r.is_empty()).then(|| Annot::markup(&pg, k, &r))
+        let pan_click = self.pan_origin.take().is_some_and(|o| (self.cursor.x - o.x).hypot(self.cursor.y - o.y) <= 4.0);
+        let mut sel_click = false;
+        if let Some(sel) = self.sel.as_mut() {
+            let clear = sel.dragging && !sel.moved;
+            sel.dragging = false;
+            if clear {
+                self.sel = None;
+                sel_click = true;
             }
-            Tool::Ink if td.points.len() >= 2 => Some(Annot::ink(&pg, &[td.points])),
-            Tool::Shape(k) if (td.cur.0 - td.start.0).abs() > 3.0 && (td.cur.1 - td.start.1).abs() > 3.0 => Some(Annot::shape(&pg, k, td.start, td.cur)),
-            _ => None,
+        }
+        if (sel_click || pan_click) && self.tdrag.is_none() {
+            if let Some((page, pt)) = self.page_point(self.cursor.x, self.cursor.y) {
+                if let Some(target) = self.link_at(page, pt) {
+                    return self.open_link_target(target);
+                }
+            }
+        }
+        let Some(td) = self.tdrag.take() else {
+            return self.redraw();
         };
-        match a {
-            Some(a) => self.push_edit(a),
-            None => self.redraw(),
+        let color = self.color;
+        match self.tool {
+            Tool::Mark(k) => {
+                let rects = if td.rects.is_empty() {
+                    self.selection_rects((td.start_page, td.start), (td.end_page, td.cur))
+                } else {
+                    td.rects
+                };
+                let items: Vec<Annot> = rects
+                    .into_iter()
+                    .filter_map(|(p, r)| {
+                        let pg = self.doc.as_ref()?.pdf_page(p)?;
+                        Some(Annot::markup(&pg, k, &r).with_color(color))
+                    })
+                    .collect();
+                if items.is_empty() {
+                    self.redraw();
+                } else {
+                    self.push_edits(items);
+                }
+            }
+            Tool::Ink if td.points.len() >= 2 => {
+                if let Some(pg) = self.doc.as_ref().and_then(|d| d.pdf_page(td.start_page)) {
+                    self.push_edit(Annot::ink(&pg, &[td.points]).with_color(color));
+                }
+            }
+            Tool::Shape(k) if (td.cur.0 - td.start.0).abs() > 3.0 && (td.cur.1 - td.start.1).abs() > 3.0 => {
+                if let Some(pg) = self.doc.as_ref().and_then(|d| d.pdf_page(td.start_page)) {
+                    self.push_edit(Annot::shape(&pg, k, td.start, td.cur).with_color(color));
+                }
+            }
+            _ => self.redraw(),
         }
     }
 
@@ -577,7 +1252,7 @@ impl App {
         let t0 = Instant::now();
         while s.scanned < n && t0.elapsed() < Duration::from_millis(30) {
             let p = s.next;
-            let g = catch_unwind(AssertUnwindSafe(|| d.doc.page(p).map(|pg| render::extract_text(&d.doc, &pg)))).ok().flatten().unwrap_or_default();
+            let g = d.extract_text(p);
             for h in text::find(&g, &s.query) {
                 s.hits.push((p, h));
             }
@@ -705,8 +1380,28 @@ impl App {
         let s = self.scale();
         let p = (pos.max(0.0) as usize).min(d.sizes.len() - 1);
         self.scroll_y = Self::page_top(d, p, s) + pos.fract() * d.sizes[p].1 * s - GAP;
+        self.glide = 0.0;
         self.clamp_scroll();
         self.redraw();
+    }
+
+    fn scroll_max_y(&self) -> f64 {
+        if self.doc.is_none() {
+            return 0.0;
+        }
+        let (_, vh) = self.view_size();
+        let (_, ch) = self.content_size(self.scale());
+        (ch - vh).max(0.0)
+    }
+
+    fn show_nav(&mut self) {
+        let multi = self.doc.as_ref().is_some_and(|d| d.sizes.len() > 1);
+        if multi || self.scroll_max_y() > 20.0 * self.k() {
+            self.nav_until = Some(Instant::now() + Duration::from_millis(2000));
+        } else {
+            self.nav_until = None;
+            self.nav_more = false;
+        }
     }
 
     fn clamp_scroll(&mut self) {
@@ -718,30 +1413,224 @@ impl App {
     }
 
     fn set_zoom(&mut self, z: Zoom) {
-        let (_, vh) = self.view_size();
-        let anchor = (self.cursor.y - self.view_origin().1).clamp(0.0, vh);
-        let (_, old_h) = self.content_size(self.scale());
-        let frac = (self.scroll_y + anchor) / old_h.max(1.0);
+        let (ox, oy) = self.view_origin();
+        let (vw, vh) = self.view_size();
+        let (vx, vy) = (self.cursor.x - ox, self.cursor.y - oy);
+        let (ax, ay) = if vx >= 0.0 && vx <= vw && vy >= 0.0 && vy <= vh {
+            (vx, vy)
+        } else {
+            (vw / 2.0, vh / 2.0)
+        };
+        let old_s = self.scale();
+        let anchor = self.doc.as_ref().map(|d| {
+            let p = Self::page_at(d, self.scroll_y + ay, old_s);
+            let old_cw = self.content_size(old_s).0;
+            let old_left = ((old_cw.max(vw) - d.sizes[p].0 * old_s) / 2.0).floor() - self.scroll_x;
+            let old_top = Self::page_top(d, p, old_s) - self.scroll_y;
+            (p, (ax - old_left) / old_s, (ay - old_top) / old_s)
+        });
         self.zoom = z;
-        let (_, new_h) = self.content_size(self.scale());
-        self.scroll_y = frac * new_h - anchor;
+        self.glide = 0.0;
+        self.set_hi_timer(false);
+        let new_s = self.scale();
+        if let (Some(d), Some((p, px, py))) = (self.doc.as_ref(), anchor) {
+            let new_cw = self.content_size(new_s).0;
+            let base_left = ((new_cw.max(vw) - d.sizes[p].0 * new_s) / 2.0).floor();
+            let base_top = Self::page_top(d, p, new_s);
+            self.scroll_x = base_left + px * new_s - ax;
+            self.scroll_y = base_top + py * new_s - ay;
+        }
         self.clamp_scroll();
         self.redraw();
     }
 
     fn zoom_step(&mut self, f: f64) {
-        let z = (self.zoom_percent() / 100.0 * f).clamp(0.1, 16.0);
-        self.set_zoom(Zoom::Fixed(z));
+        let cur = self.scale() / (96.0 / 72.0 * self.k());
+        self.set_zoom(Zoom::Fixed((cur * f).clamp(0.1, 16.0)));
     }
 
     fn scroll_by(&mut self, dx: f64, dy: f64) {
         self.scroll_x += dx;
         self.scroll_y += dy;
         self.clamp_scroll();
+        if dy.abs() > 0.0 {
+            self.show_nav();
+        }
         self.redraw();
     }
 
+    fn set_hi_timer(&mut self, on: bool) {
+        if self.hi_timer != on {
+            self.hi_timer = on;
+            platform::high_res_timer(on);
+        }
+    }
+
+    /// Wheel notches and keys glide instead of jumping; draw() eases the distance in.
+    fn glide_by(&mut self, dy: f64) {
+        if self.glide == 0.0 {
+            self.last_frame = Instant::now() - self.frame_time;
+        }
+        self.glide += dy;
+        if dy.abs() > 0.0 {
+            self.show_nav();
+        }
+        self.set_hi_timer(true);
+        self.redraw();
+    }
+
+    fn step_glide(&mut self) {
+        if self.glide == 0.0 {
+            return;
+        }
+        let dt = self.last_frame.elapsed().as_secs_f64().min(0.05);
+        self.last_frame = Instant::now();
+        // exponential ease out, 90% of the way in about 120 ms whatever the frame rate
+        let step = if self.glide.abs() < 0.5 { self.glide } else { self.glide * (1.0 - (-dt / 0.05).exp()) };
+        let before = self.scroll_y;
+        self.scroll_y += step;
+        self.glide -= step;
+        self.clamp_scroll();
+        if (self.scroll_y - before).abs() > 0.0 {
+            self.show_nav();
+        }
+        if self.scroll_y == before && step != 0.0 {
+            // hit the top or the bottom
+            self.glide = 0.0;
+        }
+        if self.glide == 0.0 && self.auto_scroll_dy() == 0.0 {
+            self.set_hi_timer(false);
+        }
+    }
+
     // ---------- layout and input ----------
+
+    /// Single-row toolbar layout: returns inline controls, row height, and any items pushed to overflow.
+    fn toolbar_layout_full(&self) -> (Vec<(Rect, Act)>, f32, Vec<(f32, Act, f32)>) {
+        let rk = self.ribbon_unit();
+        let (w, _) = self.win_size();
+        let w = w as f32;
+        let th = self.tab_h() as f32;
+        let b = 30.0 * rk;
+        let total_h = b + 12.0 * rk;
+        let y = th + 5.0 * rk;
+        let margin = 8.0 * rk;
+        let max_x = (w - margin).max(margin);
+
+        let mut specs: Vec<(f32, Act, f32)> = vec![
+            (b, Act::Open, 3.0 * rk),
+            (b, Act::Pane, 8.0 * rk),
+            (42.0 * rk, Act::Field(Field::Page), 48.0 * rk),
+            (b, Act::ZoomOut, 2.0 * rk),
+            (50.0 * rk, Act::Field(Field::Zoom), 2.0 * rk),
+            (b, Act::ZoomIn, 4.0 * rk),
+            (58.0 * rk, Act::FitWidth, 3.0 * rk),
+            (54.0 * rk, Act::FitPage, 8.0 * rk),
+        ];
+        specs.extend(TOOLS.iter().map(|(t, _)| (b, Act::Tool(*t), 2.0 * rk)));
+        specs.push((36.0 * rk, Act::ColorMenu, 8.0 * rk));
+        specs.extend([
+            (b, Act::Undo, 2.0 * rk),
+            (b, Act::Redo, 2.0 * rk),
+            (b, Act::Save, 3.0 * rk),
+            (b, Act::OpenBrowser, 8.0 * rk),
+        ]);
+        let prefix_w: f32 = specs.iter().map(|(iw, _, gap)| *iw + *gap).sum();
+        let search_extras = 2.0 * b + 6.0 * rk;
+        let avail_search = (max_x - margin) - prefix_w - search_extras;
+        if avail_search >= 90.0 * rk {
+            let sw = avail_search.min(180.0 * rk);
+            let mut out = Vec::new();
+            let mut x = margin;
+            for (iw, a, gap) in &specs {
+                out.push((Rect::new(x, y, *iw, b), *a));
+                x += *iw + *gap;
+            }
+            let sx = (max_x - sw - search_extras).max(x);
+            out.push((Rect::new(sx, y, sw, b), Act::Field(Field::Search)));
+            out.push((Rect::new(sx + sw + 4.0 * rk, y, b, b), Act::SearchPrev));
+            out.push((Rect::new(sx + sw + 4.0 * rk + b + 2.0 * rk, y, b, b), Act::SearchNext));
+            return (out, total_h, Vec::new());
+        }
+
+        specs.push((120.0 * rk, Act::Field(Field::Search), 4.0 * rk));
+        specs.push((b, Act::SearchPrev, 2.0 * rk));
+        specs.push((b, Act::SearchNext, 0.0));
+
+        let mut out = Vec::new();
+        let mut overflow = Vec::new();
+        let more_w = b;
+        let limit = (max_x - more_w - 6.0 * rk).max(margin);
+        let mut x = margin;
+        for (idx, (iw, a, gap)) in specs.iter().enumerate() {
+            // Reserve room for `/ n_pages` label next to Page field so it doesn't collide with Overflow.
+            let extra = if *a == Act::Field(Field::Page) { 40.0 * rk } else { 0.0 };
+            if x + *iw + extra <= limit && overflow.is_empty() {
+                out.push((Rect::new(x, y, *iw, b), *a));
+                x += *iw + *gap;
+            } else {
+                overflow.extend_from_slice(&specs[idx..]);
+                break;
+            }
+        }
+        if !overflow.is_empty() && max_x - margin >= more_w {
+            out.push((Rect::new((max_x - more_w).max(margin), y, more_w, b), Act::Overflow));
+        }
+        (out, total_h, overflow)
+    }
+
+    fn toolbar_layout(&self) -> (Vec<(Rect, Act)>, f32) {
+        let (out, h, _) = self.toolbar_layout_full();
+        (out, h)
+    }
+
+    /// Floating panel holding toolbar controls that did not fit on the single ribbon row.
+    fn overflow_menu_layout(&self) -> Option<(Rect, Vec<(Rect, Act)>)> {
+        if !self.overflow_menu || self.compact {
+            return None;
+        }
+        let (inline, _, specs) = self.toolbar_layout_full();
+        if specs.is_empty() {
+            return None;
+        }
+        let btn = inline.iter().find(|(_, a)| *a == Act::Overflow)?.0;
+        let k = self.k() as f32;
+        let rk = self.ribbon_unit();
+        let (w, h) = self.win_size();
+        let b = 30.0 * rk;
+        let pad = 8.0 * rk;
+        let row_h = b + 6.0 * rk;
+        let max_inner = ((w as f32 - 28.0 * k).min(340.0 * rk)).max(150.0 * rk);
+        let mut items = Vec::new();
+        let mut rx = 0.0f32;
+        let mut row = 0usize;
+        let mut max_rx = 0.0f32;
+        for (iw, a, gap) in specs {
+            let gap = gap.min(8.0 * rk);
+            let item_w = if a == Act::Field(Field::Search) {
+                (max_inner - 2.0 * b - 8.0 * rk).max(90.0 * rk)
+            } else {
+                iw
+            };
+            let need = item_w + if a == Act::Field(Field::Page) { 40.0 * rk } else { 0.0 };
+            if rx > 0.0 && rx + need > max_inner {
+                row += 1;
+                rx = 0.0;
+            }
+            items.push((Rect::new(rx, row as f32 * row_h, item_w, b), a));
+            max_rx = max_rx.max(rx + need);
+            rx += need + gap;
+        }
+        let pw = (max_rx + pad * 2.0).min(w as f32 - 8.0 * k).max(80.0 * k);
+        let ph = ((row as f32 + 1.0) * row_h - 6.0 * rk + pad * 2.0).min((h as f32 - self.top_h() as f32 - 12.0 * k).max(b + pad * 2.0));
+        let px = (btn.x + btn.w - pw).clamp(4.0 * k, (w as f32 - pw - 4.0 * k).max(4.0 * k));
+        let py = (self.top_h() as f32 + 4.0 * k).min((h as f32 - ph - 4.0 * k).max(4.0 * k));
+        for (r, _) in &mut items {
+            r.x += px + pad;
+            r.y += py + pad;
+        }
+        Some((Rect::new(px, py, pw, ph), items))
+    }
 
     /// Every clickable thing in the tab bar and toolbar, in window pixels.
     fn layout(&self) -> Vec<(Rect, Act)> {
@@ -750,62 +1639,380 @@ impl App {
         let w = w as f32;
         let th = self.tab_h() as f32;
         let mut out = Vec::new();
+        let cmp_w = 26.0 * k;
+        out.push((Rect::new((w - cmp_w - 6.0 * k).max(2.0 * k), 4.0 * k, cmp_w, th - 8.0 * k), Act::CompactRibbon));
         // tabs
         let n = self.tabs.len().max(1) as f32;
-        let tab_w = (220.0 * k).min((w - 16.0 * k) / n);
+        let avail_tab_w = (w - cmp_w - 22.0 * k).max(16.0 * k);
+        let tab_w = (220.0 * k).min(avail_tab_w / n);
         for i in 0..self.tabs.len() {
-            let r = Rect::new(8.0 * k + i as f32 * tab_w, 4.0 * k, tab_w - 2.0 * k, th - 4.0 * k);
-            out.push((Rect::new(r.x + r.w - 26.0 * k, r.y + 4.0 * k, 22.0 * k, r.h - 8.0 * k), Act::CloseTab(i)));
+            let r = Rect::new(8.0 * k + i as f32 * tab_w, 4.0 * k, (tab_w - 2.0 * k).max(12.0 * k), th - 4.0 * k);
+            if tab_w >= 54.0 * k {
+                out.push((Rect::new(r.x + r.w - 26.0 * k, r.y + 4.0 * k, 22.0 * k, r.h - 8.0 * k), Act::CloseTab(i)));
+            }
             out.push((r, Act::Tab(i)));
         }
-        // toolbar
-        let b = 32.0 * k;
-        let y = th + (self.tool_h() as f32 - b) / 2.0;
-        let mut x = 8.0 * k;
-        let push = |out: &mut Vec<(Rect, Act)>, x: &mut f32, w: f32, a: Act, gap: f32| {
-            out.push((Rect::new(*x, y, w, b), a));
-            *x += w + gap;
-        };
-        push(&mut out, &mut x, b, Act::Open, 4.0 * k);
-        push(&mut out, &mut x, b, Act::Pane, 16.0 * k);
-        push(&mut out, &mut x, 48.0 * k, Act::Field(Field::Page), 70.0 * k);
-        push(&mut out, &mut x, b, Act::ZoomOut, 4.0 * k);
-        push(&mut out, &mut x, 60.0 * k, Act::Field(Field::Zoom), 4.0 * k);
-        push(&mut out, &mut x, b, Act::ZoomIn, 8.0 * k);
-        push(&mut out, &mut x, 74.0 * k, Act::FitWidth, 4.0 * k);
-        push(&mut out, &mut x, 66.0 * k, Act::FitPage, 18.0 * k);
-        for (t, _) in TOOLS {
-            push(&mut out, &mut x, b, Act::Tool(t), 2.0 * k);
+        if self.tool_h() > 0.0 {
+            out.extend(self.toolbar_layout().0);
         }
-        x += 14.0 * k;
-        push(&mut out, &mut x, b, Act::Undo, 2.0 * k);
-        push(&mut out, &mut x, b, Act::Redo, 2.0 * k);
-        push(&mut out, &mut x, b, Act::Save, 14.0 * k);
-        // search sits at the right edge when there is room, else right after the tools
-        let sw = (190.0 * k).min(w - x - 2.0 * b - 16.0 * k).max(110.0 * k);
-        x = x.max(w - sw - 2.0 * b - 16.0 * k);
-        push(&mut out, &mut x, sw, Act::Field(Field::Search), 4.0 * k);
-        push(&mut out, &mut x, b, Act::SearchPrev, 2.0 * k);
-        push(&mut out, &mut x, b, Act::SearchNext, 0.0);
         out
+    }
+
+    fn open_ctx_menu(&mut self, x: f64, y: f64) {
+        self.color_menu = false;
+        self.drag = None;
+        if self.doc.is_none() {
+            self.ctx_menu = None;
+            return;
+        }
+        let is_pdf = self.doc.as_ref().is_some_and(|d| d.is_pdf());
+        let page_pt = self.page_point(x, y);
+        let link = page_pt.and_then(|(p, pt)| self.link_at(p, pt));
+        let note = page_pt.and_then(|(p, pt)| self.hit_note(p, pt));
+        let mut items = Vec::new();
+        if link.is_some() {
+            items.push(("Open link", CtxAct::OpenLink));
+            items.push(("Copy link", CtxAct::CopyLink));
+        }
+        if self.sel.is_some() {
+            items.push(("Copy", CtxAct::Copy));
+            if is_pdf {
+                items.push(("Highlight", CtxAct::Mark(Kind::Highlight)));
+                items.push(("Underline", CtxAct::Mark(Kind::Underline)));
+                items.push(("Strike out", CtxAct::Mark(Kind::StrikeOut)));
+            }
+        }
+        if let Some(n) = &note {
+            match n {
+                OpenNote::Edit(_) => {
+                    items.push(("Edit note", CtxAct::EditNote));
+                    items.push(("Delete note", CtxAct::DeleteNote));
+                }
+                OpenNote::Saved(..) => items.push(("Open note", CtxAct::EditNote)),
+            }
+        }
+        items.push(("Fit width", CtxAct::FitWidth));
+        items.push(("Fit page", CtxAct::FitPage));
+        if !self.tabs.is_empty() {
+            items.push(("Open in browser", CtxAct::OpenBrowser));
+        }
+        self.ctx_menu = Some(CtxMenu { x: x as f32, y: y as f32, link, note, items });
+    }
+
+    /// Floating context menu geometry in window pixels.
+    fn ctx_menu_layout(&self) -> Option<(Rect, Vec<(Rect, usize, &'static str)>)> {
+        let menu = self.ctx_menu.as_ref()?;
+        if menu.items.is_empty() {
+            return None;
+        }
+        let k = self.k() as f32;
+        let (w, h) = self.win_size();
+        let mw = 156.0 * k;
+        let rh = 26.0 * k;
+        let pad = 4.0 * k;
+        let mh = menu.items.len() as f32 * rh + pad * 2.0;
+        let mx = menu.x.clamp(4.0 * k, (w as f32 - mw - 4.0 * k).max(4.0 * k));
+        let my = menu.y.clamp(4.0 * k, (h as f32 - mh - 4.0 * k).max(4.0 * k));
+        let rows = menu
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, (label, _))| (Rect::new(mx + pad, my + pad + i as f32 * rh, mw - pad * 2.0, rh), i, *label))
+            .collect();
+        Some((Rect::new(mx, my, mw, mh), rows))
+    }
+
+    fn run_ctx_act(&mut self, i: usize) {
+        let Some(ctx) = self.ctx_menu.take() else { return };
+        let Some((_, action)) = ctx.items.get(i).copied() else { return };
+        match action {
+            CtxAct::OpenLink => {
+                if let Some(t) = ctx.link {
+                    self.open_link_target(t);
+                }
+            }
+            CtxAct::CopyLink => {
+                if let Some(t) = ctx.link {
+                    let s = Self::link_copy_text(&t);
+                    if platform::copy_text(&s) {
+                        self.status = format!("Copied {s}");
+                    } else {
+                        self.status = "Could not copy link".into();
+                    }
+                }
+            }
+            CtxAct::Copy => self.copy_selection(),
+            CtxAct::Mark(k) => self.mark_selection(k),
+            CtxAct::EditNote => {
+                if let Some(n) = ctx.note {
+                    self.open_sticky_note(n);
+                }
+            }
+            CtxAct::DeleteNote => {
+                if let Some(OpenNote::Edit(idx)) = ctx.note {
+                    self.delete_edit_note(idx);
+                }
+            }
+            CtxAct::FitWidth => self.set_zoom(Zoom::FitWidth),
+            CtxAct::FitPage => self.set_zoom(Zoom::FitPage),
+            CtxAct::OpenBrowser => self.open_in_browser(),
+        }
+    }
+
+    /// Floating dropdown menu for choosing the annotation color.
+    fn color_menu_layout(&self) -> Option<(Rect, Vec<(Rect, usize)>)> {
+        if !self.color_menu {
+            return None;
+        }
+        let btn = self
+            .toolbar_layout()
+            .0
+            .into_iter()
+            .find(|(_, a)| *a == Act::ColorMenu)
+            .or_else(|| self.overflow_menu_layout()?.1.into_iter().find(|(_, a)| *a == Act::ColorMenu))?
+            .0;
+        let k = self.k() as f32;
+        let (w, h) = self.win_size();
+        let mw = 114.0 * k;
+        let rh = 26.0 * k;
+        let pad = 4.0 * k;
+        let mh = crate::annot::PALETTE.len() as f32 * rh + pad * 2.0;
+        let mx = btn.x.clamp(4.0 * k, (w as f32 - mw - 4.0 * k).max(4.0 * k));
+        let my = (btn.y + btn.h + 4.0 * k)
+            .max(self.top_h() as f32 + 2.0 * k)
+            .min((h as f32 - mh - 4.0 * k).max(4.0 * k));
+        let menu = Rect::new(mx, my, mw, mh);
+        let rows = (0..crate::annot::PALETTE.len())
+            .map(|i| (Rect::new(mx + pad, my + pad + i as f32 * rh, mw - pad * 2.0, rh), i))
+            .collect();
+        Some((menu, rows))
+    }
+
+    fn wrap_lines(&self, text: &str, fs: f32, max_w: f32) -> Vec<String> {
+        let mut lines = Vec::new();
+        for para in text.split('\n') {
+            let mut cur = String::new();
+            for word in para.split_inclusive(' ') {
+                if !cur.is_empty() && self.ui.width(&(cur.clone() + word), fs) > max_w {
+                    lines.push(cur.trim_end().to_string());
+                    cur.clear();
+                }
+                if self.ui.width(word, fs) > max_w {
+                    for ch in word.chars() {
+                        let mut next = cur.clone();
+                        next.push(ch);
+                        if !cur.is_empty() && self.ui.width(&next, fs) > max_w {
+                            lines.push(cur);
+                            cur = ch.to_string();
+                        } else {
+                            cur = next;
+                        }
+                    }
+                } else {
+                    cur.push_str(word);
+                }
+            }
+            lines.push(cur.trim_end().to_string());
+        }
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines
+    }
+
+    /// Computes geometry and wrapped text for the currently open sticky note card.
+    fn note_card_layout(&self) -> Option<(Rect, Rect, Option<Rect>, bool, u32, Vec<String>)> {
+        let d = self.doc.as_ref()?;
+        let (page, vrect, color, raw, editable) = match self.open_note.as_ref()? {
+            OpenNote::Edit(idx) => {
+                let a = self.edits.annots.get(*idx)?;
+                let pg = d.pdf_page(a.page)?;
+                let raw = if self.focus == Some(Field::Note) {
+                    format!("{}|", self.field)
+                } else {
+                    a.contents.clone()
+                };
+                (a.page, render::user_to_view_rect(&pg, a.rect), crate::annot::rgb_u32(a.color), raw, true)
+            }
+            OpenNote::Saved(page, vrect, color, text) => (*page, *vrect, *color, text.clone(), false),
+        };
+        let k = self.k() as f32;
+        let s = self.scale();
+        let (ox, oy) = self.view_origin();
+        let (vw, vh) = self.view_size();
+        let (ox, oy, vw, vh) = (ox as f32, oy as f32, vw as f32, vh as f32);
+        let (left, top) = self.page_origin(d, page, s);
+        let nx = ox + left as f32 + vrect[2] * s as f32;
+        let ny = oy + top as f32 + vrect[1] * s as f32;
+        if ny + 40.0 * k < oy || ny - 40.0 * k > oy + vh {
+            return None;
+        }
+        let card_w = (250.0 * k).min((vw - 24.0 * k).max(160.0 * k));
+        let pad = 10.0 * k;
+        let fs = 13.0 * k;
+        let line_h = 18.0 * k;
+        let header_h = 28.0 * k;
+        let footer_h = if editable { 24.0 * k } else { 0.0 };
+        let display = if raw.is_empty() && !editable { "(Empty note)".to_string() } else { raw };
+        let lines = self.wrap_lines(&display, fs, card_w - pad * 2.0);
+        let card_h = (header_h + lines.len() as f32 * line_h + pad * 1.5 + footer_h).min((vh - 20.0 * k).max(100.0 * k));
+        let mut cx = nx + 8.0 * k;
+        if cx + card_w > ox + vw - 8.0 * k {
+            cx = (ox + left as f32 + vrect[0] * s as f32 - card_w - 8.0 * k).max(ox + 8.0 * k);
+        }
+        let cy = ny.clamp(oy + 8.0 * k, (oy + vh - card_h - 8.0 * k).max(oy + 8.0 * k));
+        let card = Rect::new(cx, cy, card_w, card_h);
+        let close_r = Rect::new(cx + card_w - 24.0 * k, cy + 4.0 * k, 20.0 * k, 20.0 * k);
+        let del_r = editable.then(|| Rect::new(cx + card_w - 58.0 * k, cy + card_h - 22.0 * k, 50.0 * k, 18.0 * k));
+        Some((card, close_r, del_r, editable, color, lines))
+    }
+
+    /// Brief floating Page-Up / Page-Down pill, with an extra-step Top / Bottom card when expanded.
+    fn nav_pill_layout(&self) -> Option<(Rect, Rect, Rect, Rect, Option<(Rect, Rect, Rect)>)> {
+        let until = self.nav_until?;
+        let multi = self.doc.as_ref().is_some_and(|d| d.sizes.len() > 1);
+        if self.ctx_menu.is_some() || (!multi && self.scroll_max_y() <= 20.0 * self.k()) {
+            return None;
+        }
+        if Instant::now() >= until && !is_nav_act(self.hover) {
+            return None;
+        }
+        let k = self.k() as f32;
+        let (ox, oy) = self.view_origin();
+        let (vw, vh) = self.view_size();
+        let (ox, oy, vw, vh) = (ox as f32, oy as f32, vw as f32, vh as f32);
+        let bw = 32.0 * k;
+        let prev_h = 28.0 * k;
+        let more_h = 22.0 * k;
+        let pad = 4.0 * k;
+        let gap = 2.0 * k;
+        let pw = bw + pad * 2.0;
+        let ph = prev_h * 2.0 + more_h + gap * 2.0 + pad * 2.0;
+        if vw <= pw + 24.0 * k || vh <= ph + 24.0 * k {
+            return None;
+        }
+        let px = ox + vw - pw - 14.0 * k;
+        let py = oy + vh - ph - 14.0 * k;
+        let prev_r = Rect::new(px + pad, py + pad, bw, prev_h);
+        let next_r = Rect::new(px + pad, py + pad + prev_h + gap, bw, prev_h);
+        let more_r = Rect::new(px + pad, py + pad + (prev_h + gap) * 2.0, bw, more_h);
+        let extra = self.nav_more.then(|| {
+            let mw = 74.0 * k;
+            let rh = 26.0 * k;
+            let mh = rh * 2.0 + gap + pad * 2.0;
+            let mx = (px - mw - 6.0 * k).max(ox + 4.0 * k);
+            let my = (py + ph - mh).max(oy + 4.0 * k);
+            let top_r = Rect::new(mx + pad, my + pad, mw - pad * 2.0, rh);
+            let bot_r = Rect::new(mx + pad, my + pad + rh + gap, mw - pad * 2.0, rh);
+            (Rect::new(mx, my, mw, mh), top_r, bot_r)
+        });
+        Some((Rect::new(px, py, pw, ph), prev_r, next_r, more_r, extra))
     }
 
     fn hit(&self) -> Option<Act> {
         let (x, y) = (self.cursor.x as f32, self.cursor.y as f32);
+        if let Some((menu, rows)) = self.ctx_menu_layout() {
+            if let Some((_, i, _)) = rows.iter().find(|(r, _, _)| r.contains(x, y)) {
+                return Some(Act::Ctx(*i));
+            }
+            if menu.contains(x, y) {
+                return Some(Act::Ctx(usize::MAX));
+            }
+        }
+        if let Some((menu, rows)) = self.color_menu_layout() {
+            if let Some((_, i)) = rows.iter().find(|(r, _)| r.contains(x, y)) {
+                return Some(Act::Color(*i));
+            }
+            if menu.contains(x, y) {
+                return Some(Act::ColorMenu);
+            }
+        }
+        if let Some((_, items)) = self.overflow_menu_layout() {
+            if let Some((_, a)) = items.iter().find(|(r, _)| r.contains(x, y)) {
+                return Some(*a);
+            }
+        }
+        if let Some((card, close_r, del_r, ..)) = self.note_card_layout() {
+            if close_r.contains(x, y) {
+                return Some(Act::CloseNote);
+            }
+            if del_r.is_some_and(|r| r.contains(x, y)) {
+                return Some(Act::DeleteNote);
+            }
+            if card.contains(x, y) {
+                return Some(Act::NoteCard);
+            }
+        }
+        if let Some((_, prev_r, next_r, more_r, extra)) = self.nav_pill_layout() {
+            if let Some((_, top_r, bot_r)) = extra {
+                if top_r.contains(x, y) {
+                    return Some(Act::GoTop);
+                }
+                if bot_r.contains(x, y) {
+                    return Some(Act::GoBottom);
+                }
+            }
+            if prev_r.contains(x, y) {
+                return Some(Act::PrevPage);
+            }
+            if next_r.contains(x, y) {
+                return Some(Act::NextPage);
+            }
+            if more_r.contains(x, y) {
+                return Some(Act::NavMore);
+            }
+        }
         self.layout().into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, a)| a)
     }
 
     fn act(&mut self, a: Act) {
+        if !matches!(a, Act::Ctx(_)) {
+            self.ctx_menu = None;
+        }
+        if !matches!(a, Act::NavMore) {
+            self.nav_more = false;
+        }
+        if !matches!(a, Act::ColorMenu | Act::Color(_)) {
+            self.color_menu = false;
+        }
+        if matches!(
+            a,
+            Act::Tab(_)
+                | Act::CloseTab(_)
+                | Act::CompactRibbon
+                | Act::Open
+                | Act::OpenBrowser
+                | Act::Save
+                | Act::FitWidth
+                | Act::FitPage
+                | Act::Tool(_)
+                | Act::Color(_)
+                | Act::GoTop
+                | Act::GoBottom
+                | Act::Ctx(_)
+        ) {
+            self.overflow_menu = false;
+        }
         // a click elsewhere keeps the note text typed so far
-        if self.focus == Some(Field::Note) {
+        if self.focus == Some(Field::Note) && !matches!(a, Act::NoteCard | Act::DeleteNote | Act::ColorMenu | Act::Color(_)) {
             self.commit_field();
         }
-        if !matches!(a, Act::Field(_)) {
+        if !matches!(a, Act::Field(_) | Act::NoteCard | Act::ColorMenu | Act::Color(_) | Act::Overflow | Act::SearchPrev | Act::SearchNext) {
             self.focus = None;
         }
         match a {
             Act::Tab(i) => self.switch(i),
             Act::CloseTab(i) => self.close_tab(i),
+            Act::CompactRibbon => {
+                self.compact = !self.compact;
+                self.overflow_menu = false;
+                self.ribbon_resize = None;
+                self.clamp_scroll();
+            }
+            Act::Overflow => {
+                self.overflow_menu = !self.overflow_menu;
+                self.color_menu = false;
+            }
             Act::Open => self.open_dialog(),
             Act::Pane => {
                 self.sidebar = !self.sidebar;
@@ -817,6 +2024,7 @@ impl App {
             Act::FitWidth => self.set_zoom(Zoom::FitWidth),
             Act::FitPage => self.set_zoom(Zoom::FitPage),
             Act::Field(f) => {
+                self.open_note = None;
                 self.focus = Some(f);
                 self.field = match (f, &self.search) {
                     (Field::Search, Some(s)) => s.query.clone(),
@@ -826,12 +2034,91 @@ impl App {
             Act::Tool(t) => {
                 self.tool = t;
                 self.tdrag = None;
+                if t != Tool::Select {
+                    self.sel = None;
+                }
+            }
+            Act::ColorMenu => {
+                self.color_menu = !self.color_menu;
+            }
+            Act::Color(i) => {
+                if let Some(&c) = crate::annot::PALETTE.get(i) {
+                    self.color = c;
+                    if let Some(OpenNote::Edit(idx)) = self.open_note {
+                        if let Some(a) = self.edits.annots.get_mut(idx) {
+                            a.color = crate::annot::rgb_f64(c);
+                            let p = a.page;
+                            self.invalidate(Some(p));
+                        }
+                    }
+                }
+                self.color_menu = false;
             }
             Act::Undo => self.undo(),
             Act::Redo => self.redo(),
             Act::Save => self.save(self.mods.shift_key()),
+            Act::OpenBrowser => self.open_in_browser(),
             Act::SearchPrev => self.search_step(-1),
             Act::SearchNext => self.search_step(1),
+            Act::NoteCard => {
+                if let Some(OpenNote::Edit(idx)) = self.open_note {
+                    if self.focus != Some(Field::Note) {
+                        if let Some(a) = self.edits.annots.get(idx) {
+                            self.field = a.contents.clone();
+                            self.focus = Some(Field::Note);
+                        }
+                    }
+                }
+            }
+            Act::CloseNote => {
+                if self.focus == Some(Field::Note) {
+                    self.commit_field();
+                }
+                self.open_note = None;
+            }
+            Act::DeleteNote => {
+                if let Some(OpenNote::Edit(idx)) = self.open_note.take() {
+                    self.delete_edit_note(idx);
+                }
+            }
+            Act::Ctx(i) => self.run_ctx_act(i),
+            Act::PrevPage => {
+                let cur = self.current_page();
+                if cur > 0 {
+                    self.go_to_position((cur - 1) as f64);
+                    self.show_nav();
+                }
+            }
+            Act::NextPage => {
+                let cur = self.current_page();
+                if self.doc.as_ref().is_some_and(|d| cur + 1 < d.sizes.len()) {
+                    self.go_to_position((cur + 1) as f64);
+                    self.show_nav();
+                }
+            }
+            Act::NavMore => {
+                self.nav_more = !self.nav_more;
+                self.show_nav();
+            }
+            Act::GoTop => {
+                if self.scroll_y > 0.5 {
+                    if let Some(pos) = self.position() {
+                        self.back_stack.push(pos);
+                    }
+                    self.glide = 0.0;
+                    self.scroll_by(0.0, -f64::MAX / 4.0);
+                }
+            }
+            Act::GoBottom => {
+                let max_y = self.scroll_max_y();
+                if self.scroll_y + 0.5 < max_y {
+                    if let Some(pos) = self.position() {
+                        self.back_stack.push(pos);
+                    }
+                    self.glide = 0.0;
+                    self.scroll_by(0.0, f64::MAX / 4.0);
+                }
+            }
         }
         self.redraw();
     }
@@ -856,10 +2143,15 @@ impl App {
                 self.start_search(&q);
             }
             Some(Field::Note) => {
-                if let Some(a) = self.edits.annots.last_mut().filter(|a| a.kind == Kind::Note) {
+                let idx = match self.open_note {
+                    Some(OpenNote::Edit(i)) => Some(i),
+                    _ => self.edits.annots.iter().rposition(|a| a.kind == Kind::Note),
+                };
+                if let Some(a) = idx.and_then(|i| self.edits.annots.get_mut(i)).filter(|a| a.kind == Kind::Note) {
                     a.contents = self.field.clone();
-                    self.status = "Note added".into();
+                    self.status = "Note kept".into();
                 }
+                self.open_note = None;
             }
             None => {}
         }
@@ -869,40 +2161,69 @@ impl App {
     fn key(&mut self, key: &Key, text: Option<&str>) {
         let ctrl = self.mods.control_key();
         let shift = self.mods.shift_key();
-        if self.focus.is_some() && !ctrl {
-            match key {
-                Key::Named(NamedKey::Enter) if self.focus == Some(Field::Search) && shift => self.search_step(-1),
-                Key::Named(NamedKey::Enter) => self.commit_field(),
-                Key::Named(NamedKey::Escape) => {
-                    if self.focus == Some(Field::Search) {
-                        self.search = None;
+        if self.focus.is_some() {
+            if ctrl {
+                if let Key::Character(c) = key {
+                    if c.eq_ignore_ascii_case("v") {
+                        if let Some(pasted) = platform::paste_text() {
+                            let max: usize = if matches!(self.focus, Some(Field::Search | Field::Note)) { 400 } else { 12 };
+                            let clean: String = if self.focus == Some(Field::Note) {
+                                pasted
+                            } else {
+                                pasted.replace('\n', " ")
+                            };
+                            let room = max.saturating_sub(self.field.chars().count());
+                            self.field.extend(clean.chars().take(room));
+                            self.redraw();
+                        }
+                        return;
                     }
-                    self.focus = None;
                 }
-                Key::Named(NamedKey::Backspace) => {
-                    self.field.pop();
-                }
-                _ => {
-                    let max = if matches!(self.focus, Some(Field::Search | Field::Note)) { 200 } else { 12 };
-                    if let Some(t) = text.filter(|t| t.chars().all(|c| !c.is_control())) {
-                        if self.field.chars().count() < max {
-                            self.field.push_str(t);
+            } else {
+                match key {
+                    Key::Named(NamedKey::Enter) if self.focus == Some(Field::Search) && shift => self.search_step(-1),
+                    Key::Named(NamedKey::Enter) => self.commit_field(),
+                    Key::Named(NamedKey::Escape) => {
+                        if self.focus == Some(Field::Search) {
+                            self.search = None;
+                        }
+                        if self.focus == Some(Field::Note) {
+                            self.open_note = None;
+                        }
+                        self.focus = None;
+                    }
+                    Key::Named(NamedKey::Backspace) => {
+                        self.field.pop();
+                    }
+                    _ => {
+                        let max = if matches!(self.focus, Some(Field::Search | Field::Note)) { 400 } else { 12 };
+                        if let Some(t) = text.filter(|t| t.chars().all(|c| !c.is_control())) {
+                            if self.field.chars().count() < max {
+                                self.field.push_str(t);
+                            }
                         }
                     }
                 }
+                self.redraw();
+                return;
             }
-            self.redraw();
-            return;
         }
         match key {
             Key::Named(NamedKey::F3) => return self.search_step(if shift { -1 } else { 1 }),
             Key::Named(NamedKey::Escape) => {
                 self.tool = Tool::Select;
                 self.tdrag = None;
+                self.sel = None;
+                self.open_note = None;
+                self.color_menu = false;
+                self.overflow_menu = false;
+                self.nav_more = false;
+                self.ctx_menu = None;
                 self.search = None;
                 return self.redraw();
             }
             Key::Character(c) if ctrl => match c.to_lowercase().as_str() {
+                "c" if self.sel.is_some() => return self.copy_selection(),
                 "f" => return self.act(Act::Field(Field::Search)),
                 "z" if shift => return self.redo(),
                 "z" => return self.undo(),
@@ -914,14 +2235,25 @@ impl App {
         }
         let (_, vh) = self.view_size();
         match key {
-            Key::Named(NamedKey::ArrowDown) => self.scroll_by(0.0, LINE),
-            Key::Named(NamedKey::ArrowUp) => self.scroll_by(0.0, -LINE),
+            Key::Named(NamedKey::ArrowDown) => self.glide_by(LINE),
+            Key::Named(NamedKey::ArrowUp) => self.glide_by(-LINE),
             Key::Named(NamedKey::ArrowRight) => self.scroll_by(LINE, 0.0),
+            Key::Named(NamedKey::ArrowLeft) if self.mods.alt_key() => {
+                if let Some(pos) = self.back_stack.pop() {
+                    self.go_to_position(pos);
+                }
+            }
             Key::Named(NamedKey::ArrowLeft) => self.scroll_by(-LINE, 0.0),
-            Key::Named(NamedKey::PageDown) | Key::Named(NamedKey::Space) => self.scroll_by(0.0, vh * 0.9),
-            Key::Named(NamedKey::PageUp) => self.scroll_by(0.0, -vh * 0.9),
-            Key::Named(NamedKey::Home) => self.scroll_by(0.0, -f64::MAX / 4.0),
-            Key::Named(NamedKey::End) => self.scroll_by(0.0, f64::MAX / 4.0),
+            Key::Named(NamedKey::PageDown) | Key::Named(NamedKey::Space) => self.glide_by(vh * 0.9),
+            Key::Named(NamedKey::PageUp) => self.glide_by(-vh * 0.9),
+            Key::Named(NamedKey::Home) => {
+                self.glide = 0.0;
+                self.scroll_by(0.0, -f64::MAX / 4.0)
+            }
+            Key::Named(NamedKey::End) => {
+                self.glide = 0.0;
+                self.scroll_by(0.0, f64::MAX / 4.0)
+            }
             Key::Named(NamedKey::Tab) if ctrl && !self.tabs.is_empty() => {
                 let n = self.tabs.len();
                 let i = if self.mods.shift_key() { (self.active + n - 1) % n } else { (self.active + 1) % n };
@@ -960,16 +2292,74 @@ impl App {
 
     // ---------- drawing ----------
 
+    fn top_key(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        let (ww, wh) = self.win_size();
+        (ww as u32, wh as u32, self.k().to_bits(), self.active, self.tabs.len()).hash(&mut h);
+        for t in &self.tabs {
+            t.path.hash(&mut h);
+        }
+        (
+            self.hover,
+            self.focus,
+            &self.field,
+            self.tool,
+            self.color,
+            self.color_menu,
+            self.overflow_menu,
+            self.compact,
+            self.tool_h() > 0.0,
+            self.ribbon_scale.to_bits(),
+            self.divider_hover || self.ribbon_resize.is_some(),
+        )
+            .hash(&mut h);
+        (
+            self.sidebar,
+            self.shown_page,
+            self.doc.as_ref().map(|d| (d.sizes.len(), d.is_pdf())),
+            self.zoom_percent() as i64,
+            matches!(self.zoom, Zoom::FitWidth),
+            matches!(self.zoom, Zoom::FitPage),
+            self.edits.undo.is_empty(),
+            self.edits.redo.is_empty(),
+            self.edits.annots.is_empty(),
+            self.search.as_ref().map(|s| (&s.query, s.hits.len(), s.cur)),
+        )
+            .hash(&mut h);
+        h.finish()
+    }
+
+    fn status_key(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        let (ww, _) = self.win_size();
+        (
+            ww as u32,
+            self.k().to_bits(),
+            self.doc.as_ref().map(|d| d.sizes.len()),
+            self.shown_page,
+            self.zoom_percent() as i64,
+            self.focus == Some(Field::Note),
+            &self.hover_link,
+            &self.status,
+            &self.ram,
+            self.search.as_ref().map(|s| (s.scanned, s.hits.len(), s.cur, &s.query)),
+        )
+            .hash(&mut h);
+        h.finish()
+    }
+
     fn draw(&mut self) {
         if let Some(p) = self.pending_pos.take() {
             self.go_to_position(p);
         }
+        self.step_glide();
         self.clamp_scroll();
         let (ww, wh) = self.win_size();
         let (Some(win_w), Some(win_h)) = (NonZeroU32::new(ww as u32), NonZeroU32::new(wh as u32)) else { return };
-        let title = match self.tabs.get(self.active) {
-            Some(t) => format!("{} - Azaro Reader", t.name()),
-            None => "Azaro Reader".to_string(),
+        let title = match (self.doc.as_ref().and_then(|d| d.title()), self.tabs.get(self.active)) {
+            (Some(ht), _) => format!("{ht} - Azaro Reader"),
+            (None, Some(t)) => format!("{} - Azaro Reader", t.name()),
+            (None, None) => "Azaro Reader".to_string(),
         };
         if let Some(w) = &self.window {
             if w.title() != title {
@@ -982,9 +2372,20 @@ impl App {
         }
         self.shown_page = page_now;
         let visible = self.render_bands();
+        if self.doc.as_ref().is_some_and(|d| d.is_pdf()) {
+            for &(p, ..) in &visible {
+                self.ensure_links(p);
+            }
+        }
         let side = if self.sidebar { self.draw_sidebar() } else { None };
-        let top = self.draw_top();
-        let status = self.draw_status();
+        let tk = self.top_key();
+        if self.top_cache.as_ref().is_none_or(|(k, _)| *k != tk) {
+            self.top_cache = Some((tk, self.draw_top()));
+        }
+        let sk = self.status_key();
+        if self.status_cache.as_ref().is_none_or(|(k, _)| *k != sk) {
+            self.status_cache = Some((sk, self.draw_status()));
+        }
 
         let (ox, oy) = self.view_origin();
         let (vw, vh) = self.view_size();
@@ -992,7 +2393,7 @@ impl App {
         let status_y = (wh - self.status_h()) as i32;
         let message = match (&self.error, self.tabs.is_empty()) {
             (Some(e), _) => Some((format!("Could not open this file: {e}"), ui::RED)),
-            (None, true) => Some(("Open a PDF with Ctrl+O, or drop one here".to_string(), ui::MUTED)),
+            (None, true) => Some(("Open a PDF or HTML file with Ctrl+O, or drop one here".to_string(), ui::MUTED)),
             _ => None,
         };
         let message = message.map(|(msg, c)| {
@@ -1002,15 +2403,168 @@ impl App {
             self.ui.text(&mut pm, &msg, (vw as f32 - tw) / 2.0, 20.0 * k, 15.0 * k, c);
             pm
         });
+        let note_card = self.note_card_layout().and_then(|(card, close_r, del_r, editable, color, lines)| {
+            let mut pm = Pixmap::new(card.w.ceil().max(1.0) as u32, card.h.ceil().max(1.0) as u32)?;
+            let local = Rect::new(0.0, 0.0, card.w, card.h);
+            ui::round_rect(&mut pm, local, 6.0 * k, ui::BORDER);
+            ui::round_rect(&mut pm, Rect::new(k, k, card.w - 2.0 * k, card.h - 2.0 * k), 5.0 * k, ui::SURFACE);
+            ui::fill(&mut pm, Rect::new(k, k, card.w - 2.0 * k, 3.0 * k), color);
+            let title = if editable { "Sticky Note" } else { "Saved Note" };
+            self.ui.text(&mut pm, title, 10.0 * k, 15.0 * k, 11.5 * k, ui::MUTED);
+            let lc = Rect::new(close_r.x - card.x, close_r.y - card.y, close_r.w, close_r.h);
+            if self.hover == Some(Act::CloseNote) {
+                ui::round_rect(&mut pm, lc, 3.0 * k, ui::SELECTION);
+            }
+            self.ui.icon(&mut pm, ui::I_CLOSE, lc, 10.0 * k, ui::MUTED);
+            let mut ty = 34.0 * k;
+            let line_h = 18.0 * k;
+            for line in &lines {
+                if ty + line_h * 0.5 > card.h - if editable { 24.0 * k } else { 6.0 * k } {
+                    break;
+                }
+                self.ui.text(&mut pm, line, 10.0 * k, ty, 13.0 * k, ui::TEXT);
+                ty += line_h;
+            }
+            if let Some(dr) = del_r {
+                let ld = Rect::new(dr.x - card.x, dr.y - card.y, dr.w, dr.h);
+                if self.hover == Some(Act::DeleteNote) {
+                    ui::round_rect(&mut pm, ld, 3.0 * k, ui::SELECTION);
+                }
+                let dw = self.ui.width("Delete", 11.5 * k);
+                self.ui.text(&mut pm, "Delete", ld.x + (ld.w - dw) / 2.0, ld.y + ld.h / 2.0, 11.5 * k, ui::RED);
+            }
+            Some((card.x.round() as i32, card.y.round() as i32, pm))
+        });
+        let n_pages = self.doc.as_ref().map(|d| d.sizes.len()).unwrap_or(0);
+        let overflow_panel = self.overflow_menu_layout().and_then(|(panel, items)| {
+            let mut pm = Pixmap::new(panel.w.ceil().max(1.0) as u32, panel.h.ceil().max(1.0) as u32)?;
+            ui::round_rect(&mut pm, Rect::new(0.0, 0.0, panel.w, panel.h), 6.0 * k, ui::BORDER);
+            ui::round_rect(&mut pm, Rect::new(k, k, panel.w - 2.0 * k, panel.h - 2.0 * k), 5.0 * k, ui::CHROME);
+            for (r, a) in items {
+                self.draw_toolbar_item(&mut pm, Rect::new(r.x - panel.x, r.y - panel.y, r.w, r.h), a, n_pages);
+            }
+            Some((panel.x.round() as i32, panel.y.round() as i32, pm))
+        });
+        let color_menu = self.color_menu_layout().and_then(|(menu, rows)| {
+            let mut pm = Pixmap::new(menu.w.ceil().max(1.0) as u32, menu.h.ceil().max(1.0) as u32)?;
+            ui::round_rect(&mut pm, Rect::new(0.0, 0.0, menu.w, menu.h), 6.0 * k, ui::BORDER);
+            ui::round_rect(&mut pm, Rect::new(k, k, menu.w - 2.0 * k, menu.h - 2.0 * k), 5.0 * k, ui::SURFACE);
+            for (r, i) in rows {
+                let lr = Rect::new(r.x - menu.x, r.y - menu.y, r.w, r.h);
+                let sw = crate::annot::PALETTE[i];
+                let selected = self.color == sw;
+                let hover = self.hover == Some(Act::Color(i));
+                if hover || selected {
+                    ui::round_rect(&mut pm, lr, 4.0 * k, if selected { ui::SELECTION } else { ui::CHROME });
+                }
+                let (cx, cy) = (lr.x + 14.0 * k, lr.y + lr.h / 2.0);
+                if selected {
+                    ui::circle(&mut pm, cx, cy, 7.5 * k, ui::TEXT);
+                    ui::circle(&mut pm, cx, cy, 6.0 * k, ui::SURFACE);
+                }
+                ui::circle(&mut pm, cx, cy, 5.0 * k, sw);
+                self.ui.text(&mut pm, crate::annot::PALETTE_NAMES[i], lr.x + 28.0 * k, cy, 12.5 * k, if selected { ui::YELLOW } else { ui::TEXT });
+            }
+            Some((menu.x.round() as i32, menu.y.round() as i32, pm))
+        });
+        let nav_pill = self.nav_pill_layout().map(|(pill, prev_r, next_r, more_r, extra)| {
+            let main_pm = Pixmap::new(pill.w.ceil().max(1.0) as u32, pill.h.ceil().max(1.0) as u32).map(|mut pm| {
+                ui::round_rect(&mut pm, Rect::new(0.0, 0.0, pill.w, pill.h), 7.0 * k, ui::BORDER);
+                ui::round_rect(&mut pm, Rect::new(k, k, pill.w - 2.0 * k, pill.h - 2.0 * k), 6.0 * k, ui::SURFACE);
+                let cur = self.current_page();
+                let at_first = cur == 0;
+                let at_last = n_pages == 0 || cur + 1 >= n_pages;
+                let lp = Rect::new(prev_r.x - pill.x, prev_r.y - pill.y, prev_r.w, prev_r.h);
+                let ln = Rect::new(next_r.x - pill.x, next_r.y - pill.y, next_r.w, next_r.h);
+                let lm = Rect::new(more_r.x - pill.x, more_r.y - pill.y, more_r.w, more_r.h);
+                if self.hover == Some(Act::PrevPage) && !at_first {
+                    ui::round_rect(&mut pm, lp, 4.0 * k, ui::SELECTION);
+                }
+                if self.hover == Some(Act::NextPage) && !at_last {
+                    ui::round_rect(&mut pm, ln, 4.0 * k, ui::SELECTION);
+                }
+                if self.hover == Some(Act::NavMore) || self.nav_more {
+                    ui::round_rect(&mut pm, lm, 4.0 * k, if self.nav_more { ui::SELECTION } else { ui::CHROME });
+                }
+                let pc = if at_first { ui::DIM } else if self.hover == Some(Act::PrevPage) { ui::YELLOW } else { ui::TEXT };
+                let nc = if at_last { ui::DIM } else if self.hover == Some(Act::NextPage) { ui::YELLOW } else { ui::TEXT };
+                let mc = if self.nav_more { ui::YELLOW } else if self.hover == Some(Act::NavMore) { ui::TEXT } else { ui::MUTED };
+                self.ui.icon(&mut pm, ui::I_UP, lp, 13.0 * k, pc);
+                ui::fill(&mut pm, Rect::new(6.0 * k, lp.y + lp.h + k, pill.w - 12.0 * k, k), ui::BORDER);
+                self.ui.icon(&mut pm, ui::I_DOWN, ln, 13.0 * k, nc);
+                ui::fill(&mut pm, Rect::new(6.0 * k, ln.y + ln.h + k, pill.w - 12.0 * k, k), ui::BORDER);
+                self.ui.icon(&mut pm, ui::I_MORE, lm, 12.0 * k, mc);
+                (pill.x.round() as i32, pill.y.round() as i32, pm)
+            });
+            let extra_pm = extra.and_then(|(card, top_r, bot_r)| {
+                let mut pm = Pixmap::new(card.w.ceil().max(1.0) as u32, card.h.ceil().max(1.0) as u32)?;
+                ui::round_rect(&mut pm, Rect::new(0.0, 0.0, card.w, card.h), 6.0 * k, ui::BORDER);
+                ui::round_rect(&mut pm, Rect::new(k, k, card.w - 2.0 * k, card.h - 2.0 * k), 5.0 * k, ui::SURFACE);
+                let at_top = self.scroll_y <= 0.5;
+                let at_bot = self.scroll_y + 0.5 >= self.scroll_max_y();
+                let lt = Rect::new(top_r.x - card.x, top_r.y - card.y, top_r.w, top_r.h);
+                let lb = Rect::new(bot_r.x - card.x, bot_r.y - card.y, bot_r.w, bot_r.h);
+                if self.hover == Some(Act::GoTop) && !at_top {
+                    ui::round_rect(&mut pm, lt, 4.0 * k, ui::SELECTION);
+                }
+                if self.hover == Some(Act::GoBottom) && !at_bot {
+                    ui::round_rect(&mut pm, lb, 4.0 * k, ui::SELECTION);
+                }
+                let tc = if at_top { ui::DIM } else if self.hover == Some(Act::GoTop) { ui::YELLOW } else { ui::TEXT };
+                let bc = if at_bot { ui::DIM } else if self.hover == Some(Act::GoBottom) { ui::YELLOW } else { ui::TEXT };
+                let tw = self.ui.width("Top", 12.0 * k);
+                self.ui.text(&mut pm, "Top", lt.x + (lt.w - tw) / 2.0, lt.y + lt.h / 2.0, 12.0 * k, tc);
+                let bw2 = self.ui.width("Bottom", 12.0 * k);
+                self.ui.text(&mut pm, "Bottom", lb.x + (lb.w - bw2) / 2.0, lb.y + lb.h / 2.0, 12.0 * k, bc);
+                Some((card.x.round() as i32, card.y.round() as i32, pm))
+            });
+            (main_pm, extra_pm)
+        });
+        let ctx_menu = self.ctx_menu_layout().and_then(|(menu, rows)| {
+            let mut pm = Pixmap::new(menu.w.ceil().max(1.0) as u32, menu.h.ceil().max(1.0) as u32)?;
+            ui::round_rect(&mut pm, Rect::new(0.0, 0.0, menu.w, menu.h), 6.0 * k, ui::BORDER);
+            ui::round_rect(&mut pm, Rect::new(k, k, menu.w - 2.0 * k, menu.h - 2.0 * k), 5.0 * k, ui::SURFACE);
+            for (r, i, label) in rows {
+                let lr = Rect::new(r.x - menu.x, r.y - menu.y, r.w, r.h);
+                let hover = self.hover == Some(Act::Ctx(i));
+                if hover {
+                    ui::round_rect(&mut pm, lr, 4.0 * k, ui::SELECTION);
+                }
+                self.ui.text(&mut pm, label, lr.x + 10.0 * k, lr.y + lr.h / 2.0, 12.5 * k, if hover { ui::YELLOW } else { ui::TEXT });
+            }
+            Some((menu.x.round() as i32, menu.y.round() as i32, pm))
+        });
         // overlays in window pixels: tinted boxes (multiplied, so text stays readable) and the live pen
         let s = self.scale();
         let mut tints: Vec<([f64; 4], u32)> = Vec::new();
+        let mut link_texts: Vec<[f64; 4]> = Vec::new();
         let mut pen: Option<Pixmap> = None;
         if let Some(d) = &self.doc {
             let to_win = |p: usize, r: &[f32; 4]| {
                 let (left, top) = self.page_origin(d, p, s);
                 [ox + left + r[0] as f64 * s, oy + top + r[1] as f64 * s, ox + left + r[2] as f64 * s, oy + top + r[3] as f64 * s]
             };
+            if d.is_pdf() {
+                let hover_pt = if self.hover_link.is_some() && self.hit().is_none() {
+                    self.page_point(self.cursor.x, self.cursor.y)
+                } else {
+                    None
+                };
+                for &(p, ..) in &visible {
+                    if let Some((_, list)) = self.links.iter().find(|l| l.0 == p) {
+                        for link in list {
+                            let r = link.rect;
+                            let is_hover = hover_pt.is_some_and(|(hp, pt)| {
+                                hp == p && pt.0 >= r[0] - 1.0 && pt.0 <= r[2] + 1.0 && pt.1 >= r[1] - 1.0 && pt.1 <= r[3] + 1.0
+                            });
+                            if is_hover {
+                                tints.push((to_win(p, &r), 0xDBEAFE));
+                            }
+                            link_texts.push(to_win(p, &r));
+                        }
+                    }
+                }
+            }
             if let Some(sr) = &self.search {
                 for (hi, (p, rects)) in sr.hits.iter().enumerate() {
                     if visible.iter().any(|v| v.0 == *p) {
@@ -1019,35 +2573,46 @@ impl App {
                     }
                 }
             }
+            if let Some(sel) = &self.sel {
+                for (p, rects) in &sel.rects {
+                    if visible.iter().any(|v| v.0 == *p) {
+                        tints.extend(rects.iter().map(|r| (to_win(*p, r), 0x9FD0FF)));
+                    }
+                }
+            }
             if let Some(td) = &self.tdrag {
-                match self.tool {
-                    Tool::Mark(_) => tints.extend(self.selection(td).iter().map(|r| (to_win(td.page, r), 0x9FD0FF))),
-                    Tool::Ink | Tool::Shape(_) => {
-                        let (left, top) = self.page_origin(d, td.page, s);
-                        let pt = |p: (f32, f32)| ((left + p.0 as f64 * s) as f32, (top + p.1 as f64 * s) as f32);
-                        let mut pb = tiny_skia::PathBuilder::new();
-                        match self.tool {
-                            Tool::Ink => {
-                                for (i, p) in td.points.iter().enumerate() {
-                                    let (x, y) = pt(*p);
-                                    if i == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
-                                }
-                            }
-                            Tool::Shape(kind) => {
-                                let ((x0, y0), (x1, y1)) = (pt(td.start), pt(td.cur));
-                                if let Some(r) = tiny_skia::Rect::from_ltrb(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)) {
-                                    if kind == Kind::Circle { pb.push_oval(r) } else { pb.push_rect(r) }
-                                }
-                            }
-                            _ => {}
-                        }
-                        if let (Some(path), Some(mut pm)) = (pb.finish(), Pixmap::new(vw as u32, vh as u32)) {
-                            let st = tiny_skia::Stroke { width: (2.0 * s) as f32, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Default::default() };
-                            pm.stroke_path(&path, &ui::paint(0xE61F33), &st, tiny_skia::Transform::identity(), None);
-                            pen = Some(pm);
+                if matches!(self.tool, Tool::Mark(_)) {
+                    let c = if self.tool == Tool::Mark(Kind::Highlight) { self.color } else { 0x9FD0FF };
+                    for (p, rects) in &td.rects {
+                        if visible.iter().any(|v| v.0 == *p) {
+                            tints.extend(rects.iter().map(|r| (to_win(*p, r), c)));
                         }
                     }
-                    _ => {}
+                }
+                if matches!(self.tool, Tool::Ink | Tool::Shape(_)) {
+                    let (left, top) = self.page_origin(d, td.start_page, s);
+                    let pt = |p: (f32, f32)| ((left + p.0 as f64 * s) as f32, (top + p.1 as f64 * s) as f32);
+                    let mut pb = tiny_skia::PathBuilder::new();
+                    match self.tool {
+                        Tool::Ink => {
+                            for (i, p) in td.points.iter().enumerate() {
+                                let (x, y) = pt(*p);
+                                if i == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
+                            }
+                        }
+                        Tool::Shape(kind) => {
+                            let ((x0, y0), (x1, y1)) = (pt(td.start), pt(td.cur));
+                            if let Some(r) = tiny_skia::Rect::from_ltrb(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)) {
+                                if kind == Kind::Circle { pb.push_oval(r) } else { pb.push_rect(r) }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let (Some(path), Some(mut pm)) = (pb.finish(), Pixmap::new(vw as u32, vh as u32)) {
+                        let st = tiny_skia::Stroke { width: (2.0 * s) as f32, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Default::default() };
+                        pm.stroke_path(&path, &ui::paint(self.color), &st, tiny_skia::Transform::identity(), None);
+                        pen = Some(pm);
+                    }
                 }
             }
         }
@@ -1061,20 +2626,73 @@ impl App {
         // pages, clipped to the page view
         let (cx0, cy0, cx1, cy1) = (ox as i32, oy as i32, (ox + vw) as i32, (oy + vh) as i32);
         for &(i, left, top, pw, ph) in &visible {
-            let band = self.bands.iter().find(|b| b.page == i);
+            let band = self
+                .bands
+                .iter()
+                .find(|b| b.page == i && (b.scale - s).abs() < 1e-6)
+                .or_else(|| self.bands.iter().find(|b| b.page == i));
+            let thumb = if band.is_none() { self.thumbs.iter().find(|t| t.0 == i).map(|t| &t.1) } else { None };
+            let (xa, xb) = ((left + cx0).max(cx0), (left + cx0 + pw).min(cx1));
+            if xa >= xb {
+                continue;
+            }
             for y in (top + cy0).max(cy0)..(top + cy0 + ph).min(cy1) {
                 let py = y - cy0 - top;
                 let row = &mut buf[y as usize * bw..(y as usize + 1) * bw];
-                for x in (left + cx0).max(cx0)..(left + cx0 + pw).min(cx1) {
-                    let px = x - cx0 - left;
-                    // white where the band is missing (page failed to render) so the page still shows
-                    row[x as usize] = band
-                        .filter(|b| px >= b.x0 && py >= b.y0)
-                        .and_then(|b| b.pm.pixel((px - b.x0) as u32, (py - b.y0) as u32))
-                        .map(|c| (c.red() as u32) << 16 | (c.green() as u32) << 8 | c.blue() as u32)
-                        .unwrap_or(0xffffff);
+                // white where the band does not reach yet (still on the worker, or the page failed)
+                row[xa as usize..xb as usize].fill(0xffffff);
+                if let Some(b) = band {
+                    if (b.scale - s).abs() < 1e-6 {
+                        let (by, bwid) = (py - b.y0, b.pm.width() as i32);
+                        if by < 0 || by >= b.pm.height() as i32 {
+                            continue;
+                        }
+                        let bx = cx0 + left + b.x0;
+                        let (x0, x1) = (bx.max(xa), (bx + bwid).min(xb));
+                        if x0 >= x1 {
+                            continue;
+                        }
+                        let src = &b.pm.pixels()[(by * bwid + x0 - bx) as usize..(by * bwid + x1 - bx) as usize];
+                        for (d, c) in row[x0 as usize..x1 as usize].iter_mut().zip(src) {
+                            *d = (c.red() as u32) << 16 | (c.green() as u32) << 8 | c.blue() as u32;
+                        }
+                    } else {
+                        // Zooming placeholder: fast fixed-point stretch until the worker finishes the new scale.
+                        let ratio = b.scale / s;
+                        let step = (ratio * 65536.0).round() as i64;
+                        let by = ((py as i64 * step) >> 16) as i32 - b.y0;
+                        let (bwid, bhei) = (b.pm.width() as i32, b.pm.height() as i32);
+                        if by >= 0 && by < bhei {
+                            let px_row = &b.pm.pixels()[(by * bwid) as usize..((by + 1) * bwid) as usize];
+                            let mut sx_fp = (xa - cx0 - left) as i64 * step;
+                            for x in xa..xb {
+                                let bx = (sx_fp >> 16) as i32 - b.x0;
+                                sx_fp += step;
+                                if bx >= 0 && bx < bwid {
+                                    let c = px_row[bx as usize];
+                                    row[x as usize] = (c.red() as u32) << 16 | (c.green() as u32) << 8 | c.blue() as u32;
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(th) = thumb {
+                    let (tw, thei) = (th.width() as i32, th.height() as i32);
+                    let ty = ((py as f64 * thei as f64) / ph.max(1) as f64).floor() as i32;
+                    if ty >= 0 && ty < thei {
+                        let px_row = &th.pixels()[(ty * tw) as usize..((ty + 1) * tw) as usize];
+                        for x in xa..xb {
+                            let tx = (((x - cx0 - left) as f64 * tw as f64) / pw.max(1) as f64).floor() as i32;
+                            if tx >= 0 && tx < tw {
+                                let c = px_row[tx as usize];
+                                row[x as usize] = (c.red() as u32) << 16 | (c.green() as u32) << 8 | c.blue() as u32;
+                            }
+                        }
+                    }
                 }
             }
+        }
+        for r in &link_texts {
+            ui::tint_text(&mut buf, bw, [r[0].max(ox), r[1].max(oy), r[2].min(ox + vw), r[3].min(oy + vh)], 0x2563EB);
         }
         for (r, c) in &tints {
             ui::tint(&mut buf, bw, [r[0].max(ox), r[1].max(oy), r[2].min(ox + vw), r[3].min(oy + vh)], *c);
@@ -1082,71 +2700,287 @@ impl App {
         if let Some(pm) = &pen {
             ui::blend(&mut buf, bw, bh, pm, ox as i32, oy as i32);
         }
+        if let Some((nx, ny, pm)) = &note_card {
+            ui::blit(&mut buf, bw, bh, pm, *nx, *ny);
+        }
+        if let Some((main_pm, extra_pm)) = &nav_pill {
+            if let Some((nx, ny, pm)) = main_pm {
+                ui::blit(&mut buf, bw, bh, pm, *nx, *ny);
+            }
+            if let Some((ex, ey, pm)) = extra_pm {
+                ui::blit(&mut buf, bw, bh, pm, *ex, *ey);
+            }
+        }
         if let Some(pm) = &message {
             ui::blit(&mut buf, bw, bh, pm, ox as i32, (oy + vh / 2.0) as i32 - pm.height() as i32);
         }
         if let Some(pm) = &side {
             ui::blit(&mut buf, bw, bh, pm, 0, oy as i32);
         }
-        ui::blit(&mut buf, bw, bh, &top, 0, 0);
-        ui::blit(&mut buf, bw, bh, &status, 0, status_y);
+        if let Some((_, top)) = &self.top_cache {
+            ui::blit(&mut buf, bw, bh, top, 0, 0);
+        }
+        if let Some((ox, oy, pm)) = &overflow_panel {
+            ui::blit(&mut buf, bw, bh, pm, *ox, *oy);
+        }
+        if let Some((mx, my, pm)) = &color_menu {
+            ui::blit(&mut buf, bw, bh, pm, *mx, *my);
+        }
+        if let Some((mx, my, pm)) = &ctx_menu {
+            ui::blit(&mut buf, bw, bh, pm, *mx, *my);
+        }
+        if let Some((_, status)) = &self.status_cache {
+            ui::blit(&mut buf, bw, bh, status, 0, status_y);
+        }
         let _ = buf.present();
     }
 
-    /// Renders what is missing on screen; returns (page, left, top, width, height) in view pixels.
+    /// Keeps a band around each page near the screen, rendered ahead on the worker.
+    /// Returns the pages on screen as (page, left, top, width, height) in view pixels.
     fn render_bands(&mut self) -> Vec<(usize, i32, i32, i32, i32)> {
+        self.take_done();
         let s = self.scale();
         let (vw, vh) = self.view_size();
+        let (vw, vh) = (vw as i32, vh as i32);
         let (cw, _) = self.content_size(s);
-        let mut visible = Vec::new();
+        if self.scroll_y != self.last_y {
+            self.down = self.scroll_y > self.last_y;
+            self.last_y = self.scroll_y;
+        }
+        let ahead = match (self.idle_done, self.down) {
+            (true, _) => (0, 0, 0),
+            (false, true) => (vw / 4, 0, vh / 4),
+            (false, false) => (vw / 4, vh / 4, 0),
+        };
+        let reach = if self.down { (vw / 2, vh / 4, vh * 3 / 4) } else { (vw / 2, vh * 3 / 4, vh / 4) };
+        let mut near = Vec::new();
         if let Some(d) = self.doc.as_ref() {
-            for i in Self::page_at(d, self.scroll_y, s)..d.sizes.len() {
+            for i in Self::page_at(d, (self.scroll_y - reach.1 as f64).max(0.0), s)..d.sizes.len() {
                 let top = Self::page_top(d, i, s) - self.scroll_y;
-                if top >= vh {
+                if top >= (vh + reach.2) as f64 {
                     break;
                 }
                 let (pw, ph) = (d.sizes[i].0 * s, d.sizes[i].1 * s);
-                if top + ph <= 0.0 {
+                if top + ph <= -reach.1 as f64 {
                     continue;
                 }
-                let left = ((cw.max(vw) - pw) / 2.0).floor() - self.scroll_x;
-                visible.push((i, left.round() as i32, top.round() as i32, pw.ceil() as i32, ph.ceil() as i32));
+                let left = ((cw.max(vw as f64) - pw) / 2.0).floor() - self.scroll_x;
+                near.push((i, left.round() as i32, top.round() as i32, pw.ceil() as i32, ph.ceil() as i32));
             }
         }
-        self.bands.retain(|b| b.scale == s && visible.iter().any(|v| v.0 == b.page));
-        for &(i, left, top, pw, ph) in &visible {
-            // the part of the page on screen, in page pixels
-            let (vx0, vy0) = ((-left).max(0), (-top).max(0));
-            let (vx1, vy1) = ((vw as i32 - left).min(pw), (vh as i32 - top).min(ph));
-            let covered = self.bands.iter().any(|b| b.page == i && b.x0 <= vx0 && b.y0 <= vy0 && b.x0 + b.pm.width() as i32 >= vx1 && b.y0 + b.pm.height() as i32 >= vy1);
-            if covered {
+        // Keep exact-scale bands (plus recent off-screen ones up to ~10 MB) and old-scale placeholders for near pages.
+        self.bands.retain(|b| (b.scale - s).abs() < 1e-6 || near.iter().any(|v| v.0 == b.page));
+        let mut total_px: usize = self.bands.iter().map(|b| b.pm.width() as usize * b.pm.height() as usize).sum();
+        while total_px > 2_500_000 {
+            if let Some(pos) = self.bands.iter().position(|b| !near.iter().any(|v| v.0 == b.page)) {
+                let rm = self.bands.remove(pos);
+                total_px -= rm.pm.width() as usize * rm.pm.height() as usize;
+            } else {
+                break;
+            }
+        }
+        let part = |left: i32, top: i32, pw: i32, ph: i32, (mx, up, dn): (i32, i32, i32)| {
+            ((-left - mx).max(0), (-top - up).max(0), (vw - left + mx).min(pw), (vh - top + dn).min(ph))
+        };
+        let on_screen = |&(_, left, top, pw, ph): &(usize, i32, i32, i32, i32)| {
+            let (x0, y0, x1, y1) = part(left, top, pw, ph, (0, 0, 0));
+            x0 < x1 && y0 < y1
+        };
+        let mut order: Vec<_> = near.iter().copied().filter(on_screen).collect();
+        order.extend(near.iter().copied().filter(|v| !on_screen(v)));
+        for (i, left, top, pw, ph) in order {
+            let (ax0, ay0, ax1, ay1) = part(left, top, pw, ph, ahead);
+            if ax0 >= ax1 || ay0 >= ay1 {
                 continue;
             }
-            // half a screen extra on each side, so normal scrolling reuses the band
-            let (mx, my) = (vw as i32 / 2, vh as i32 / 2);
-            let (x0, y0) = ((vx0 - mx).max(0), (vy0 - my).max(0));
-            let (x1, y1) = ((vx1 + mx).min(pw), (vy1 + my).min(ph));
-            let extra = self.extras(i);
-            let d = self.doc.as_ref().unwrap();
-            self.bands.retain(|b| b.page != i);
-            match render_safe(&d.doc, i, s, x0, y0, (x1 - x0).max(1) as u32, (y1 - y0).max(1) as u32, &extra) {
-                Some(pm) => self.bands.push(Band { page: i, scale: s, x0, y0, pm }),
-                None => self.status = format!("Page {} could not be drawn", i + 1),
+            let exact = self.bands.iter().find(|b| b.page == i && (b.scale - s).abs() < 1e-6);
+            if exact.is_some_and(|b| b.x0 <= ax0 && b.y0 <= ay0 && b.x0 + b.pm.width() as i32 >= ax1 && b.y0 + b.pm.height() as i32 >= ay1) {
+                continue;
+            }
+            // Small/slide pages (<= 4 MB) are rendered whole once so scrolling across them never re-renders.
+            let (x0, y0, w, h) = if (pw as i64) * (ph as i64) <= 1_000_000 {
+                (0, 0, pw.max(1) as u32, ph.max(1) as u32)
+            } else {
+                let (x0, y0, x1, y1) = part(left, top, pw, ph, reach);
+                (x0, y0, (x1 - x0).max(1) as u32, (y1 - y0).max(1) as u32)
+            };
+            let has_any = self.bands.iter().any(|b| b.page == i);
+            if !has_any && on_screen(&(i, left, top, pw, ph)) {
+                self.render_band_now(i, s, x0, y0, w, h);
+            } else if self.worker.as_ref().is_some_and(|w| w.idle()) {
+                self.send_job(i, s, x0, y0, w, h, false);
             }
         }
-        visible
+        near.into_iter().filter(on_screen).collect()
+    }
+
+    fn render_band_now(&mut self, i: usize, s: f64, x0: i32, y0: i32, w: u32, h: u32) {
+        let extra = self.extras(i);
+        let Some(d) = self.doc.as_ref() else { return };
+        let pm = match d.render_region(i, s, x0, y0, w, h, &extra) {
+            Some(pm) => Some(pm),
+            None => {
+                self.status = format!("Page {} could not be drawn", i + 1);
+                // white, so a broken page shows blank instead of being tried again every frame
+                Pixmap::new(w, h).map(|mut pm| {
+                    pm.fill(tiny_skia::Color::WHITE);
+                    pm
+                })
+            }
+        };
+        self.bands.retain(|b| b.page != i);
+        if let Some(pm) = pm {
+            self.bands.push(Band { page: i, scale: s, x0, y0, pm });
+        }
+    }
+
+    fn send_job(&mut self, page: usize, scale: f64, x0: i32, y0: i32, w: u32, h: u32, thumb: bool) {
+        let Some(t) = self.tabs.get(self.active) else { return };
+        let annots = self.edits.annots.iter().filter(|a| a.page == page).cloned().collect();
+        let job = Job { load: self.load, generation: self.generation, path: t.path.clone(), page, scale, x0, y0, w, h, annots, thumb };
+        if let Some(wk) = self.worker.as_mut() {
+            wk.send(job);
+        }
+    }
+
+    /// Puts finished worker pages in place; what the worker could not draw is drawn here instead.
+    fn take_done(&mut self) {
+        while let Some((job, pm)) = self.worker.as_mut().and_then(|w| w.take()) {
+            if job.generation != self.generation {
+                continue;
+            }
+            match (job.thumb, pm) {
+                (true, pm) => {
+                    let pm = pm.or_else(|| {
+                        let extra = self.extras(job.page);
+                        self.doc.as_ref()?.render_region(job.page, job.scale, 0, 0, job.w, job.h, &extra)
+                    });
+                    // a 1 px pixmap keeps a thumbnail that cannot be drawn from being asked for again
+                    if let Some(pm) = pm.or_else(|| Pixmap::new(1, 1)) {
+                        self.thumbs.retain(|t| t.0 != job.page);
+                        self.thumbs.push((job.page, pm));
+                    }
+                }
+                (false, Some(pm)) => {
+                    self.bands.retain(|b| b.page != job.page);
+                    self.bands.push(Band { page: job.page, scale: job.scale, x0: job.x0, y0: job.y0, pm });
+                }
+                (false, None) => self.render_band_now(job.page, job.scale, job.x0, job.y0, job.w, job.h),
+            }
+        }
+    }
+
+    fn draw_toolbar_item(&self, pm: &mut Pixmap, r: Rect, a: Act, n_pages: usize) {
+        let k = self.k() as f32;
+        let rk = self.ribbon_unit();
+        let fs = 12.5 * rk;
+        let icon_sz = 15.0 * rk;
+        let hover = self.hover == Some(a);
+        if let Act::Field(f) = a {
+            let focused = self.focus == Some(f);
+            ui::round_rect(pm, r, 4.0 * rk, if focused { ui::YELLOW } else { ui::BORDER });
+            ui::round_rect(pm, Rect::new(r.x + k, r.y + k, r.w - 2.0 * k, r.h - 2.0 * k), 3.0 * rk, ui::SURFACE);
+            let t = if focused {
+                format!("{}|", self.field)
+            } else {
+                match f {
+                    Field::Page if n_pages > 0 => format!("{}", self.current_page() + 1),
+                    Field::Zoom if self.doc.is_some() => format!("{}%", self.zoom_percent()),
+                    Field::Search => self.search.as_ref().map(|s| s.query.clone()).unwrap_or_default(),
+                    _ => String::new(),
+                }
+            };
+            if f == Field::Search {
+                // search: icon, then the query left aligned (or a muted placeholder)
+                self.ui.icon(pm, ui::I_SEARCH, Rect::new(r.x, r.y, 26.0 * rk, r.h), 13.0 * rk, ui::MUTED);
+                let room = (r.w - 32.0 * rk).max(0.0);
+                let hint = if self.ui.width("Search (Ctrl+F)", fs) <= room { "Search (Ctrl+F)" } else { "Search" };
+                let (t, c) = if t.is_empty() { (hint.to_string(), ui::MUTED) } else { (self.ui.fit(&t, fs, room), ui::TEXT) };
+                self.ui.text(pm, &t, r.x + 26.0 * rk, r.y + r.h / 2.0, fs, c);
+                return;
+            }
+            let tw = self.ui.width(&t, fs);
+            self.ui.text(pm, &t, r.x + (r.w - tw) / 2.0, r.y + r.h / 2.0, fs, ui::TEXT);
+            if f == Field::Page {
+                self.ui.text(pm, &format!("/ {n_pages}"), r.x + r.w + 6.0 * rk, r.y + r.h / 2.0, fs, ui::MUTED);
+            }
+            return;
+        }
+        let on = (a == Act::Pane && self.sidebar)
+            || (a == Act::FitWidth && self.zoom == Zoom::FitWidth)
+            || (a == Act::FitPage && self.zoom == Zoom::FitPage)
+            || (a == Act::ColorMenu && self.color_menu)
+            || (a == Act::Overflow && self.overflow_menu)
+            || a == Act::Tool(self.tool);
+        let is_pdf = self.doc.as_ref().is_some_and(|d| d.is_pdf());
+        let dim = match a {
+            Act::Undo => self.edits.undo.is_empty(),
+            Act::Redo => self.edits.redo.is_empty(),
+            Act::Save => !is_pdf || self.edits.annots.is_empty(),
+            Act::OpenBrowser => self.tabs.is_empty(),
+            Act::ColorMenu | Act::Tool(Tool::Mark(_)) | Act::Tool(Tool::Ink) | Act::Tool(Tool::Shape(_)) | Act::Tool(Tool::Note) => !is_pdf,
+            Act::SearchPrev | Act::SearchNext => self.search.as_ref().is_none_or(|s| s.hits.is_empty()),
+            _ => false,
+        };
+        if (hover && !dim) || on {
+            ui::round_rect(pm, r, 4.0 * rk, if on { ui::SELECTION } else { ui::SURFACE });
+        }
+        let c = if on { ui::YELLOW } else if dim { ui::DIM } else { ui::TEXT };
+        if let Act::Tool(t) = a {
+            if let Some((_, ic)) = TOOLS.iter().find(|x| x.0 == t) {
+                self.ui.icon(pm, *ic, r, icon_sz, c);
+            }
+            return;
+        }
+        if a == Act::ColorMenu {
+            let cy = r.y + r.h / 2.0;
+            ui::circle(pm, r.x + 12.0 * rk, cy, 6.5 * rk, ui::BORDER);
+            ui::circle(pm, r.x + 12.0 * rk, cy, 5.5 * rk, self.color);
+            self.ui.icon(pm, ui::I_DOWN, Rect::new(r.x + 18.0 * rk, r.y, r.w - 19.0 * rk, r.h), 10.0 * rk, ui::MUTED);
+            return;
+        }
+        match a {
+            Act::Overflow => self.ui.icon(pm, ui::I_MORE, r, icon_sz, c),
+            Act::Undo => self.ui.icon(pm, ui::I_UNDO, r, icon_sz, c),
+            Act::Redo => self.ui.icon(pm, ui::I_REDO, r, icon_sz, c),
+            Act::Save => {
+                self.ui.icon(pm, ui::I_SAVE, r, icon_sz, c);
+                if !dim {
+                    // unsaved edits: small yellow dot on the save button
+                    ui::round_rect(pm, Rect::new(r.x + r.w - 9.0 * rk, r.y + 5.0 * rk, 5.0 * rk, 5.0 * rk), 2.5 * rk, ui::YELLOW);
+                }
+            }
+            Act::OpenBrowser => self.ui.icon(pm, ui::I_BROWSER, r, icon_sz, if self.doc.as_ref().is_some_and(|d| !d.is_pdf()) && !dim { ui::AQUA } else { c }),
+            Act::SearchPrev => self.ui.icon(pm, ui::I_UP, r, 13.0 * rk, c),
+            Act::SearchNext => self.ui.icon(pm, ui::I_DOWN, r, 13.0 * rk, c),
+            Act::Open => self.ui.icon(pm, ui::I_OPEN, r, icon_sz, c),
+            Act::Pane => self.ui.icon(pm, ui::I_PANE, r, icon_sz, c),
+            Act::ZoomOut => self.ui.icon(pm, ui::I_ZOOM_OUT, r, icon_sz, c),
+            Act::ZoomIn => self.ui.icon(pm, ui::I_ZOOM_IN, r, icon_sz, c),
+            Act::FitWidth | Act::FitPage => {
+                let t = if a == Act::FitWidth { "Fit width" } else { "Fit page" };
+                let tw = self.ui.width(t, fs);
+                self.ui.text(pm, t, r.x + (r.w - tw) / 2.0, r.y + r.h / 2.0, fs, c);
+            }
+            _ => {}
+        }
     }
 
     fn draw_top(&self) -> Pixmap {
         let k = self.k() as f32;
         let (w, _) = self.win_size();
         let th = self.tab_h() as f32;
+        let tool_h = self.tool_h() as f32;
         let mut pm = Pixmap::new(w as u32, self.top_h() as u32).unwrap();
         ui::fill(&mut pm, Rect::new(0.0, 0.0, w as f32, th), ui::BG);
-        ui::fill(&mut pm, Rect::new(0.0, th, w as f32, self.tool_h() as f32), ui::CHROME);
+        if tool_h > 0.0 {
+            ui::fill(&mut pm, Rect::new(0.0, th, w as f32, tool_h), ui::CHROME);
+        }
         let ph = pm.height() as f32;
-        ui::fill(&mut pm, Rect::new(0.0, ph - k, w as f32, k), ui::BORDER);
-        let fs = 13.0 * k;
+        let div_c = if self.ribbon_resize.is_some() { ui::YELLOW } else if self.divider_hover { ui::MUTED } else { ui::BORDER };
+        let div_h = if self.divider_hover || self.ribbon_resize.is_some() { 2.0 * k } else { k };
+        ui::fill(&mut pm, Rect::new(0.0, ph - div_h, w as f32, div_h), div_c);
+        let tab_fs = 13.0 * k;
         let n_pages = self.doc.as_ref().map(|d| d.sizes.len()).unwrap_or(0);
         for (r, a) in self.layout() {
             let hover = self.hover == Some(a);
@@ -1154,86 +2988,25 @@ impl App {
                 Act::Tab(i) => {
                     let active = i == self.active;
                     ui::round_rect(&mut pm, Rect::new(r.x, r.y, r.w, r.h + 6.0 * k), 6.0 * k, if active { ui::CHROME } else if hover { ui::SURFACE } else { ui::BG });
-                    if active {
+                    if active && r.w > 18.0 * k {
                         ui::fill(&mut pm, Rect::new(r.x + 8.0 * k, r.y, r.w - 16.0 * k, 2.0 * k), ui::YELLOW);
                     }
-                    let name = self.ui.fit(&self.tabs[i].name(), fs, r.w - 44.0 * k);
-                    self.ui.text(&mut pm, &name, r.x + 12.0 * k, r.y + r.h / 2.0, fs, if active { ui::TEXT } else { ui::MUTED });
+                    let room = if r.w >= 54.0 * k { r.w - 44.0 * k } else { r.w - 12.0 * k };
+                    if room > 10.0 * k {
+                        let name = self.ui.fit(&self.tabs[i].name(), tab_fs, room);
+                        self.ui.text(&mut pm, &name, r.x + 8.0 * k, r.y + r.h / 2.0, tab_fs, if active { ui::TEXT } else { ui::MUTED });
+                    }
                 }
                 Act::CloseTab(_) => {}
-                Act::Field(f) => {
-                    let focused = self.focus == Some(f);
-                    ui::round_rect(&mut pm, r, 4.0 * k, if focused { ui::YELLOW } else { ui::BORDER });
-                    ui::round_rect(&mut pm, Rect::new(r.x + k, r.y + k, r.w - 2.0 * k, r.h - 2.0 * k), 3.0 * k, ui::SURFACE);
-                    let t = if focused {
-                        format!("{}|", self.field)
-                    } else {
-                        match f {
-                            Field::Page if n_pages > 0 => format!("{}", self.current_page() + 1),
-                            Field::Zoom if self.doc.is_some() => format!("{}%", self.zoom_percent()),
-                            Field::Search => self.search.as_ref().map(|s| s.query.clone()).unwrap_or_default(),
-                            _ => String::new(),
-                        }
-                    };
-                    if f == Field::Search {
-                        // search: icon, then the query left aligned (or a muted placeholder)
-                        self.ui.icon(&mut pm, ui::I_SEARCH, Rect::new(r.x, r.y, 30.0 * k, r.h), 13.0 * k, ui::MUTED);
-                        let (t, c) = if t.is_empty() { ("Search (Ctrl+F)".to_string(), ui::MUTED) } else { (self.ui.fit(&t, fs, r.w - 40.0 * k), ui::TEXT) };
-                        self.ui.text(&mut pm, &t, r.x + 30.0 * k, r.y + r.h / 2.0, fs, c);
-                        continue;
+                Act::CompactRibbon => {
+                    if hover || self.compact {
+                        ui::round_rect(&mut pm, r, 4.0 * k, if self.compact { ui::SELECTION } else { ui::SURFACE });
                     }
-                    let tw = self.ui.width(&t, fs);
-                    self.ui.text(&mut pm, &t, r.x + (r.w - tw) / 2.0, r.y + r.h / 2.0, fs, ui::TEXT);
-                    if f == Field::Page {
-                        self.ui.text(&mut pm, &format!("/ {n_pages}"), r.x + r.w + 8.0 * k, r.y + r.h / 2.0, fs, ui::MUTED);
-                    }
+                    let ic = if self.compact { ui::I_DOWN } else { ui::I_UP };
+                    let c = if self.compact { ui::YELLOW } else if hover { ui::TEXT } else { ui::MUTED };
+                    self.ui.icon(&mut pm, ic, r, 12.0 * k, c);
                 }
-                _ => {
-                    let on = (a == Act::Pane && self.sidebar)
-                        || (a == Act::FitWidth && self.zoom == Zoom::FitWidth)
-                        || (a == Act::FitPage && self.zoom == Zoom::FitPage)
-                        || a == Act::Tool(self.tool);
-                    let dim = match a {
-                        Act::Undo => self.edits.undo.is_empty(),
-                        Act::Redo => self.edits.redo.is_empty(),
-                        Act::Save => self.edits.annots.is_empty(),
-                        Act::SearchPrev | Act::SearchNext => self.search.as_ref().is_none_or(|s| s.hits.is_empty()),
-                        _ => false,
-                    };
-                    if (hover && !dim) || on {
-                        ui::round_rect(&mut pm, r, 4.0 * k, if on { ui::SELECTION } else { ui::SURFACE });
-                    }
-                    let c = if on { ui::YELLOW } else if dim { ui::DIM } else { ui::TEXT };
-                    if let Act::Tool(t) = a {
-                        if let Some((_, ic)) = TOOLS.iter().find(|x| x.0 == t) {
-                            self.ui.icon(&mut pm, *ic, r, 16.0 * k, c);
-                        }
-                        continue;
-                    }
-                    match a {
-                        Act::Undo => self.ui.icon(&mut pm, ui::I_UNDO, r, 16.0 * k, c),
-                        Act::Redo => self.ui.icon(&mut pm, ui::I_REDO, r, 16.0 * k, c),
-                        Act::Save => {
-                            self.ui.icon(&mut pm, ui::I_SAVE, r, 16.0 * k, c);
-                            if !dim {
-                                // unsaved edits: small yellow dot on the save button
-                                ui::round_rect(&mut pm, Rect::new(r.x + r.w - 9.0 * k, r.y + 5.0 * k, 5.0 * k, 5.0 * k), 2.5 * k, ui::YELLOW);
-                            }
-                        }
-                        Act::SearchPrev => self.ui.icon(&mut pm, ui::I_UP, r, 13.0 * k, c),
-                        Act::SearchNext => self.ui.icon(&mut pm, ui::I_DOWN, r, 13.0 * k, c),
-                        Act::Open => self.ui.icon(&mut pm, ui::I_OPEN, r, 16.0 * k, c),
-                        Act::Pane => self.ui.icon(&mut pm, ui::I_PANE, r, 16.0 * k, c),
-                        Act::ZoomOut => self.ui.icon(&mut pm, ui::I_ZOOM_OUT, r, 16.0 * k, c),
-                        Act::ZoomIn => self.ui.icon(&mut pm, ui::I_ZOOM_IN, r, 16.0 * k, c),
-                        Act::FitWidth | Act::FitPage => {
-                            let t = if a == Act::FitWidth { "Fit width" } else { "Fit page" };
-                            let tw = self.ui.width(t, fs);
-                            self.ui.text(&mut pm, t, r.x + (r.w - tw) / 2.0, r.y + r.h / 2.0, fs, c);
-                        }
-                        _ => {}
-                    }
-                }
+                _ => self.draw_toolbar_item(&mut pm, r, a, n_pages),
             }
         }
         // close buttons drawn last so they sit on top of their tab
@@ -1264,8 +3037,11 @@ impl App {
         let lw = self.ui.width(&left, fs);
         let x = 36.0 * k + lw;
         if self.focus == Some(Field::Note) {
-            let t = format!("Note text, Enter to keep: {}|", self.field);
-            self.ui.text(&mut pm, &t, x, h / 2.0, fs, ui::YELLOW);
+            self.ui.text(&mut pm, "Editing note (Enter to keep, Esc to cancel)", x, h / 2.0, fs, ui::YELLOW);
+        } else if let Some(link) = &self.hover_link {
+            let max_w = (w as f32 - x - self.ui.width(&self.ram, fs) - 24.0 * k).max(60.0 * k);
+            let txt = self.ui.fit(link, fs, max_w);
+            self.ui.text(&mut pm, &txt, x, h / 2.0, fs, ui::AQUA);
         } else {
             let msg = self.search_status().unwrap_or_else(|| self.status.clone());
             self.ui.text(&mut pm, &msg, x, h / 2.0, fs, ui::AQUA);
@@ -1289,7 +3065,7 @@ impl App {
         self.side_scroll = self.side_scroll.max(0.0);
     }
 
-    /// Thumbnails on screen only; at most two new ones per frame so scrolling stays smooth.
+    /// Thumbnails on screen only, drawn on the worker so scrolling stays smooth.
     fn draw_sidebar(&mut self) -> Option<Pixmap> {
         let k = self.k();
         let (_, vh) = self.view_size();
@@ -1313,21 +3089,10 @@ impl App {
             shown.push((i, top, th));
         }
         self.thumbs.retain(|t| shown.iter().any(|s| s.0 == t.0));
-        let mut budget = 2;
-        let mut missing = false;
-        for &(i, _, th) in &shown {
-            if self.thumbs.iter().any(|t| t.0 == i) {
-                continue;
-            }
-            if budget == 0 {
-                missing = true;
-                continue;
-            }
-            budget -= 1;
-            let extra = self.extras(i);
-            let d = self.doc.as_ref().unwrap();
-            if let Some(p) = render_safe(&d.doc, i, ts, 0, 0, tw.ceil() as u32, th.ceil().max(1.0) as u32, &extra) {
-                self.thumbs.push((i, p));
+        // one at a time on the worker, after the page bands; each finished one wakes the next frame
+        if let Some(&(i, _, th)) = shown.iter().find(|s| !self.thumbs.iter().any(|t| t.0 == s.0)) {
+            if self.worker.as_ref().is_some_and(|w| w.idle()) {
+                self.send_job(i, ts, 0, 0, tw.ceil() as u32, th.ceil().max(1.0) as u32, true);
             }
         }
         let x = ((sw - tw) / 2.0) as f32;
@@ -1344,9 +3109,6 @@ impl App {
             let n = format!("{}", i + 1);
             let nw = self.ui.width(&n, fs);
             self.ui.text(&mut pm, &n, r.x + (r.w - nw) / 2.0, r.y + r.h + label as f32 / 2.0, fs, if i == cur { ui::YELLOW } else { ui::MUTED });
-        }
-        if missing {
-            self.redraw();
         }
         Some(pm)
     }
@@ -1387,6 +3149,10 @@ impl App {
                 }
             }
         }
+        self.glyphs.clear();
+        self.glyphs.shrink_to_fit();
+        self.links.clear();
+        self.links.shrink_to_fit();
         self.thumbs.clear();
         self.thumbs.shrink_to_fit();
         self.bands.shrink_to_fit();
@@ -1396,6 +3162,11 @@ impl App {
     }
 
     fn tick(&mut self) {
+        if self.nav_until.is_some_and(|t| Instant::now() >= t) && !is_nav_act(self.hover) {
+            self.nav_until = None;
+            self.nav_more = false;
+            self.redraw();
+        }
         let ram = platform::private_bytes().map(|b| format!("RAM {:.1} MB", b as f64 / 1048576.0)).unwrap_or_default();
         if ram != self.ram {
             self.ram = ram;
@@ -1408,7 +3179,7 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<AppEvent> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -1427,10 +3198,23 @@ impl ApplicationHandler for App {
             // Icon 1 is brand/logo/apps/pdf/azaro-pdf.ico, put into the exe by build.rs
             attrs.with_window_icon(Icon::from_resource(1, None).ok()).with_taskbar_icon(Icon::from_resource(1, None).ok())
         };
+        #[cfg(target_os = "linux")]
+        let attrs = {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            use winit::platform::x11::WindowAttributesExtX11;
+            // X11 shows this icon; Wayland takes it from linux/azaro-reader.desktop, matched by the app id
+            let png = include_bytes!("../../../brand/logo/apps/pdf/hicolor/48x48/apps/azaro-pdf.png");
+            let icon = Pixmap::decode_png(png).ok().and_then(|p| winit::window::Icon::from_rgba(p.data().to_vec(), p.width(), p.height()).ok());
+            let attrs = WindowAttributesExtX11::with_name(attrs.with_window_icon(icon), "azaro-reader", "azaro-reader");
+            WindowAttributesExtWayland::with_name(attrs, "azaro-reader", "azaro-reader")
+        };
         let Ok(w) = el.create_window(attrs) else {
             el.exit();
             return;
         };
+        if let Some(mhz) = w.current_monitor().and_then(|m| m.refresh_rate_millihertz()) {
+            self.frame_time = Duration::from_secs_f64(1000.0 / mhz.max(24_000) as f64);
+        }
         let w = Rc::new(w);
         let surface = softbuffer::Context::new(w.clone()).and_then(|c| softbuffer::Surface::new(&c, w.clone()));
         match surface {
@@ -1446,18 +3230,62 @@ impl ApplicationHandler for App {
 
     fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
         if let StartCause::ResumeTimeReached { .. } = cause {
+            let auto_dy = self.auto_scroll_dy();
+            if auto_dy != 0.0 {
+                self.last_frame = Instant::now();
+                self.scroll_by(0.0, auto_dy);
+                self.update_drag_selection(self.cursor.x, self.cursor.y);
+                return self.redraw();
+            }
+            if self.glide != 0.0 {
+                return self.redraw();
+            }
             self.tick();
         }
     }
 
+    /// The worker finished a page, or another instance asked us to open/focus.
+    fn user_event(&mut self, _el: &ActiveEventLoop, ev: AppEvent) {
+        match ev {
+            AppEvent::Wake => self.redraw(),
+            AppEvent::Open(msg) => {
+                let p = msg.trim();
+                if !p.is_empty() && p != "FOCUS" {
+                    self.open(p);
+                }
+                if let Some(w) = &self.window {
+                    w.set_minimized(false);
+                    w.focus_window();
+                }
+                self.redraw();
+            }
+        }
+    }
+
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let gliding = self.glide != 0.0 || self.auto_scroll_dy() != 0.0;
+        self.set_hi_timer(gliding);
+        if gliding {
+            let target = self.last_frame + self.frame_time;
+            if Instant::now() >= target {
+                self.redraw();
+            } else {
+                el.set_control_flow(ControlFlow::WaitUntil(target));
+            }
+            return;
+        }
         if self.scan() {
             // keep scanning between frames until every page is searched
             el.set_control_flow(ControlFlow::Poll);
             return;
         }
-        // one wake up a second for the RAM reading and the idle check
-        el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_secs(1)));
+        // one wake up a second for the RAM reading and the idle check (or sooner to hide nav pill)
+        let now = Instant::now();
+        let next = self
+            .nav_until
+            .filter(|_| !is_nav_act(self.hover))
+            .map_or(now + Duration::from_secs(1), |t| t.min(now + Duration::from_secs(1)));
+        el.set_control_flow(ControlFlow::WaitUntil(next));
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -1484,42 +3312,127 @@ impl ApplicationHandler for App {
                 el.exit();
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                if self.overflow_menu && self.overflow_menu_layout().is_none() {
+                    self.overflow_menu = false;
+                }
                 self.clamp_scroll();
                 self.redraw();
             }
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = position;
+                if let Some((y0, s0)) = self.ribbon_resize {
+                    self.ribbon_scale = (s0 + (position.y - y0) / (44.0 * self.k())).clamp(0.75, 1.45);
+                    self.clamp_scroll();
+                    self.redraw();
+                    return;
+                }
                 if let Some(d) = self.drag {
                     self.scroll_by(d.x - position.x, d.y - position.y);
                     self.drag = Some(position);
+                    return;
                 }
-                if let Some(page) = self.tdrag.as_ref().map(|t| t.page) {
-                    let p = self.point_on(page, position.x, position.y);
-                    if let Some(td) = self.tdrag.as_mut() {
-                        td.cur = p;
-                        td.points.push(p);
+                if self.sel.as_ref().is_some_and(|s| s.dragging) || self.tdrag.is_some() {
+                    self.update_drag_selection(position.x, position.y);
+                    self.redraw();
+                    return;
+                }
+                let (ox, oy) = self.view_origin();
+                let (vw, vh) = self.view_size();
+                let corner = position.x >= ox + vw - 110.0 * self.k()
+                    && position.x <= ox + vw
+                    && position.y >= oy + vh - 120.0 * self.k()
+                    && position.y <= oy + vh;
+                let was_nav = self.nav_pill_layout().is_some();
+                if corner || (was_nav && is_nav_act(self.hit())) {
+                    self.show_nav();
+                }
+                let on_div = self.tool_h() > 0.0 && (position.y - self.top_h()).abs() <= 5.0 * self.k() && !self.color_menu && !self.overflow_menu && self.ctx_menu.is_none();
+                let h = if on_div { None } else { self.hit() };
+                let link_msg = if !on_div && !self.color_menu && !self.overflow_menu && self.ctx_menu.is_none() && matches!(self.tool, Tool::Select | Tool::Pan) && h.is_none() {
+                    self.page_point(position.x, position.y).and_then(|(p, pt)| self.link_at(p, pt)).map(|t| Self::link_label(&t))
+                } else {
+                    None
+                };
+                let nav_hover_changed = is_nav_act(h) != is_nav_act(self.hover);
+                if on_div != self.divider_hover || link_msg != self.hover_link || nav_hover_changed {
+                    self.divider_hover = on_div;
+                    self.hover_link = link_msg;
+                    if let Some(w) = &self.window {
+                        let icon = if self.divider_hover {
+                            CursorIcon::NsResize
+                        } else if self.hover_link.is_some() || is_nav_act(h) {
+                            CursorIcon::Pointer
+                        } else {
+                            CursorIcon::Default
+                        };
+                        w.set_cursor(icon);
                     }
                     self.redraw();
                 }
-                self.cursor = position;
-                let h = self.hit();
-                if h != self.hover {
+                if h != self.hover || (!was_nav && self.nav_pill_layout().is_some()) {
                     self.hover = h;
                     self.redraw();
                 }
             }
             WindowEvent::CursorLeft { .. } => {
                 self.hover = None;
+                self.divider_hover = false;
+                self.hover_link = None;
+                self.redraw();
+            }
+            WindowEvent::MouseInput { state, button: MouseButton::Middle, .. } => {
+                self.drag = if state == ElementState::Pressed { Some(self.cursor) } else { None };
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
+                self.overflow_menu = false;
+                self.nav_more = false;
+                self.open_ctx_menu(self.cursor.x, self.cursor.y);
+                self.hover = self.hit();
                 self.redraw();
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 if state == ElementState::Released {
                     self.drag = None;
+                    if self.ribbon_resize.take().is_some() {
+                        if let Some(w) = &self.window {
+                            w.set_cursor(CursorIcon::Default);
+                        }
+                        self.redraw();
+                        return;
+                    }
                     return self.tool_up();
+                }
+                if self.tool_h() > 0.0 && (self.cursor.y - self.top_h()).abs() <= 5.0 * self.k() && !self.color_menu && !self.overflow_menu && self.ctx_menu.is_none() {
+                    let now = Instant::now();
+                    if self.divider_click.is_some_and(|t| now.duration_since(t) < Duration::from_millis(400)) {
+                        self.ribbon_scale = 1.0;
+                        self.divider_click = None;
+                        self.clamp_scroll();
+                    } else {
+                        self.divider_click = Some(now);
+                        self.ribbon_resize = Some((self.cursor.y, self.ribbon_scale));
+                    }
+                    return self.redraw();
                 }
                 if let Some(a) = self.hit() {
                     return self.act(a);
+                }
+                self.color_menu = false;
+                self.nav_more = false;
+                let in_overflow = self.overflow_menu_layout().is_some_and(|(p, _)| p.contains(self.cursor.x as f32, self.cursor.y as f32));
+                if !in_overflow {
+                    let closed_overflow = self.overflow_menu;
+                    self.overflow_menu = false;
+                    if closed_overflow {
+                        return self.redraw();
+                    }
+                } else {
+                    return self.redraw();
+                }
+                if self.ctx_menu.take().is_some() {
+                    return self.redraw();
                 }
                 let (ox, oy) = self.view_origin();
                 let (x, y) = (self.cursor.x, self.cursor.y);
@@ -1528,18 +3441,19 @@ impl ApplicationHandler for App {
                 }
                 self.focus = None;
                 if y > oy && x < ox {
+                    self.open_note = None;
                     self.sidebar_click(y);
                 } else if y > oy && x >= ox {
-                    // the select tool drags the page like a hand, the others edit
                     self.tool_down(x, y);
                 }
                 self.redraw();
             }
             WindowEvent::DroppedFile(p) => self.open(&p.to_string_lossy()),
             WindowEvent::MouseWheel { delta, .. } => {
-                let (dx, dy) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => (x as f64 * LINE, y as f64 * LINE),
-                    MouseScrollDelta::PixelDelta(p) => (p.x, p.y),
+                // touchpads send pixels and are smooth already, mouse wheels send notches that glide
+                let (dx, dy, notch) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x as f64 * LINE, y as f64 * LINE, true),
+                    MouseScrollDelta::PixelDelta(p) => (p.x, p.y, false),
                 };
                 if self.sidebar && self.cursor.x < self.side_w() {
                     self.side_scroll = (self.side_scroll - dy).max(0.0);
@@ -1548,6 +3462,9 @@ impl ApplicationHandler for App {
                     self.zoom_step(if dy > 0.0 { 1.1 } else { 1.0 / 1.1 });
                 } else if self.mods.shift_key() {
                     self.scroll_by(-dy, 0.0);
+                } else if notch {
+                    self.scroll_by(-dx, 0.0);
+                    self.glide_by(-dy);
                 } else {
                     self.scroll_by(-dx, -dy);
                 }
@@ -1557,5 +3474,11 @@ impl ApplicationHandler for App {
             }
             _ => {}
         }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.set_hi_timer(false);
     }
 }
