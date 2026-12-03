@@ -2,6 +2,19 @@
 
 Where work stopped each time I said stop. Newest on top, each entry only has what's new since the one below it. App notes live in my vault under Azaro
 
+## 3 Dec 2026, Azaro Code parked
+
+### Done
+1- research copied into the repo (`Apps/Azaro Code/docs`): Editor Research, Languages, Markdown, Notebooks, links in `docs/research/Sources.md`, all linked from `docs/README.md`. The vault notes stay as they were
+2- my test files in `D:\Dev\scratch` deleted (js-spike, reader-zip, reader-test.png and zwake are other sessions', left alone)
+
+### State
+a- Code is parked: the editor test build, tree-sitter grammar DLLs and the markdown reader and preview are all committed on `azaro-pdf-v0.2`
+b- the exe and DLLs in `Apps/Azaro Code/dist` are not in git, `cargo build --release` and `./build-grammars.sh` make them again
+
+### Next
+1- when I come back to Code: talk through the plan first, then v0.1 (folder sidebar, tabs, undo, selection, the other 14 grammars, then LSP with rust-analyzer)
+
 ## 30 Nov 2026, Azaro Code markdown reader and preview
 
 ### Done
