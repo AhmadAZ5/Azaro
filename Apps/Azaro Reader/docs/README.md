@@ -1,6 +1,6 @@
-# Azaro PDF docs
+# Azaro Reader docs
 
-[Product Requirements Document](Azaro%20PDF%20Product%20Requirements%20Document.md)
+[Product Requirements Document](Azaro%20Reader%20Product%20Requirements%20Document.md)
 
 [Full plan notes](../PLAN.md)
 

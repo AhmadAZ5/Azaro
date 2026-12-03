@@ -10,7 +10,7 @@ Website: azaro.org (coming soon)
 
 | App | What it is | Status |
 |---|---|---|
-| [Azaro PDF](Apps/Azaro%20PDF) | Very light PDF and HTML reader and editor | Early development |
+| [Azaro Reader](Apps/Azaro%20Reader) | Very light PDF and HTML reader and editor | Early development |
 | [Azaro Code](Apps/Azaro%20Code) | Light code editor | Idea |
 | [Azaro Terminal](Apps/Azaro%20Terminal) | Light terminal emulator | Idea |
 | [Azaro Files](Apps/Azaro%20Files) | Light file explorer | Planning |

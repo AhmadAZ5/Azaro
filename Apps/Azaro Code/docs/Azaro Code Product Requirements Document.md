@@ -4,7 +4,7 @@ Nov 30, 2026 · @Eng Awni
 
 ## 1. Overview
 
-Azaro Code is a light code editor for Windows and Linux that works like VS Code (folder sidebar, tabs, command palette, autocomplete, errors, notebooks) but uses a small part of its RAM and close to no CPU when idle. Written in Rust from scratch, same window stack as Azaro PDF and Azaro Terminal
+Azaro Code is a light code editor for Windows and Linux that works like VS Code (folder sidebar, tabs, command palette, autocomplete, errors, notebooks) but uses a small part of its RAM and close to no CPU when idle. Written in Rust from scratch, same window stack as Azaro Reader and Azaro Terminal
 
 1- **Why:** VS Code on this PC is 12 processes and 1.2 GB of private RAM with one window open. Zed is 190 MB with a folder open and no file. The owner codes all day on Windows and is moving to Linux for RAM and battery
 2- **Who:** students and developers on low RAM laptops who work in many languages (uni work in Python and notebooks, Rust, web, C family, Java, Dart)
@@ -46,7 +46,7 @@ Language servers run as their own programs and are not counted in the editor's R
 
 ## 3. Platforms, stack and build rules
 
-1- Rust, edition 2024, Windows first, Linux from the same code (same way as Azaro PDF)
+1- Rust, edition 2024, Windows first, Linux from the same code (same way as Azaro Reader)
 2- window and pixels: `winit` and `softbuffer`, drawing with `tiny-skia`, letters with `ttf-parser` and a glyph cache like the Terminal's `font.rs`. CPU drawing, no GPU, the same reason Lite XL is the lightest editor in every review
 3- text: `ropey` rope (about 10% over the file size in memory)
 4- colours: tree-sitter (MIT). Each grammar is its own DLL (`.so` on Linux) in `grammars/` next to the exe with its `highlights.scm`, loaded the first time a file of that language opens, so an unused language costs nothing. The tree is kept per open file and reparsed after each key, only the visible lines get queried for colours. LSP semantic tokens paint over them when a server is running. The tree also gives folding, smart select and an outline later

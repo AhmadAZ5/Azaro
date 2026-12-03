@@ -11,7 +11,7 @@ Pixel art, italic woven AZ with a red dissolve (italic 4 in `brand/logo-drafts/c
 | Square logo for big spots | `svg/mark-dissolve.svg`, `png/mark-dissolve-512.png` |
 | Website | `web/` (favicon.ico, favicon-16/32/48, apple-touch-icon, icon-192/512, site.webmanifest, og-image) |
 | Windows app | `app/azaro.ico` (16 to 256) |
-| Azaro PDF exe and window | `apps/pdf/azaro-pdf.ico`, Linux `apps/pdf/hicolor/<size>/apps/azaro-pdf.png` |
+| Azaro Reader exe and window | `apps/pdf/azaro-pdf.ico`, Linux `apps/pdf/hicolor/<size>/apps/azaro-pdf.png` |
 | Azaro Terminal exe and window | `apps/terminal/azaro-terminal.ico`, Linux `apps/terminal/hicolor/<size>/apps/azaro-terminal.png` |
 | Azaro Code exe and window | `apps/code/azaro-code.ico`, Linux `apps/code/hicolor/<size>/apps/azaro-code.png` |
 | Azaro Files exe and window | `apps/files/azaro-files.ico`, Linux `apps/files/hicolor/<size>/apps/azaro-files.png` |

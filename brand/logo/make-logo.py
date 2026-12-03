@@ -37,7 +37,7 @@ def grid(name, bg=BLACK):
 
 
 FAV16 = grid("fav16.txt")  # hand placed 16 px AZ, auto drawing is mush at this size
-# Azaro PDF, shaped with no box around it so it has a silhouette like other apps (row 1 in brand/pdf-icon/compare-pdf-icon-shape.png).
+# Azaro Reader, shaped with no box around it so it has a silhouette like other apps (row 1 in brand/pdf-icon/compare-pdf-icon-shape.png).
 # Brand spots (folder, favicon, social) stay on black
 APPS = {app: {int(p.stem[len(app):]): grid(p.relative_to(HERE), CLEAR) for p in (HERE / where).glob(f"{app}[0-9]*.txt")}  # <app><size>.txt
         for app, where in (("pdf", "."), ("term", "."), ("code", "."), ("files", "apps/files"))}  # pdf drawn by brand/pdf-icon/pdf-icon.py, term and code by brand/app-icons/app-icons.py, files by files-icons.py

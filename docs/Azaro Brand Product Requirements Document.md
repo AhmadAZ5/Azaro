@@ -4,7 +4,7 @@ Nov 28, 2026 · @Eng Awni
 
 ## 1. Brand overview
 
-Azaro is Ahmad Al-Dalaeen's umbrella brand for free, open source apps that are built from scratch and made to use very little RAM and battery. Azaro PDF, a Rust PDF reader, is the first product.
+Azaro is Ahmad Al-Dalaeen's umbrella brand for free, open source apps that are built from scratch and made to use very little RAM and battery. Azaro Reader, a Rust PDF reader, is the first product.
 
 - **Owner:** Ahmad Al-Dalaeen (nicknames AZ, MAZ, Ahmad AZ, Eng. Awni). Azaro is his own brand and project.
 - **Mission:** build the everyday tools people open all day (reader, editor, terminal, player) as light, fast, clean programs that anyone can read, use and improve.
@@ -36,8 +36,8 @@ The name is Azaro. It was chosen from a short list of made up words that are eas
 
 **Naming rules for products**
 
-- Pattern: Azaro plus a plain word for what the app does (Azaro PDF, Azaro Terminal). One exception is allowed when a pun is clearer, such as Azaroify.
-- Folder names in the repo match the product name (Apps/Azaro PDF).
+- Pattern: Azaro plus a plain word for what the app does (Azaro Reader, Azaro Terminal). One exception is allowed when a pun is clearer, such as Azaroify.
+- Folder names in the repo match the product name (Apps/Azaro Reader).
 - Each product has a one line description that starts with what it replaces or improves.
 - Cargo package names are lowercase with hyphens (azaro-reader, azaro-terminal). The shipped exe uses the product name: Azaro Reader.exe, Azaro Terminal.exe.
 
@@ -49,11 +49,11 @@ The name is Azaro. It was chosen from a short list of made up words that are eas
 
 ## 4. Product portfolio
 
-Nine apps are planned and each has a folder and README in the repo. Only Azaro PDF is in development, so it comes first and sets the standard for the rest.
+Nine apps are planned and each has a folder and README in the repo. Only Azaro Reader is in development, so it comes first and sets the standard for the rest.
 
 | App | What it is | Status |
 | --- | --- | --- |
-| Azaro PDF | Very light PDF and HTML reader and editor, replaces browser PDF viewing | Early development (parser done, renderer in progress) |
+| Azaro Reader | Very light PDF and HTML reader and editor, replaces browser PDF viewing | Early development (parser done, renderer in progress) |
 | Azaro Code | Light code editor | Idea |
 | Azaro Terminal | Light terminal emulator | Idea |
 | Azaro Repo | Light Git manager | Idea |
@@ -65,7 +65,7 @@ Nine apps are planned and each has a folder and README in the repo. Only Azaro P
 
 **Rules for starting a new app**
 
-- Finish the View tab of Azaro PDF before starting a second app.
+- Finish the View tab of Azaro Reader before starting a second app.
 - A new app starts only with a written PRD and a measured RAM target.
 - Azaroify depends on Spotify developer rules (a developer mode app allows only a handful of users, so the bring your own Client ID design is required). Its name may need to change to follow Spotify brand rules.
 
@@ -99,7 +99,7 @@ GitHub is the home of the code and downloads. azaro.org is the front door and ca
 | GitHub: AhmadAZ5/Azaro | Monorepo with an Apps folder, issues, discussions, releases | Created by the owner. Initial commit, phase 1 parser and docs are in |
 | azaro.org | Landing page: what Azaro is, the apps, download links, contributing | Domain ownership not verified by us. The README says coming soon |
 | Portfolio | Ahmad Al-Dalaeen as the builder: about, projects, contact | Planned, to live on azaro.org or ahmadaz.com |
-| GitHub Releases | Windows and Linux downloads for each app | Planned from the first usable Azaro PDF build |
+| GitHub Releases | Windows and Linux downloads for each app | Planned from the first usable Azaro Reader build |
 | Social handles | X, Instagram, LinkedIn page | Availability not checked |
 
 **Requirements for azaro.org**
@@ -125,14 +125,14 @@ The name has not been cleared. Claude is not a lawyer, and the items below are t
 
 ## 8. Roadmap, launch checklist and success measures
 
-The brand grows one finished app at a time. Azaro PDF reaching a usable View tab is the gate for everything public.
+The brand grows one finished app at a time. Azaro Reader reaching a usable View tab is the gate for everything public.
 
 **Roadmap**
 
 1. Foundation: repo, README, LICENSE, CONTRIBUTING, app folders. Done.
-2. Azaro PDF phases 1 to 3: parser, renderer, viewer within the RAM limits. In progress.
-3. First public release of Azaro PDF on GitHub Releases, with azaro.org live.
-4. Azaro PDF phases 4 to 6: annotations, editor, assistant.
+2. Azaro Reader phases 1 to 3: parser, renderer, viewer within the RAM limits. In progress.
+3. First public release of Azaro Reader on GitHub Releases, with azaro.org live.
+4. Azaro Reader phases 4 to 6: annotations, editor, assistant.
 5. Second app, chosen by need and measured against the same principles.
 
 **Launch checklist**
@@ -141,17 +141,17 @@ The brand grows one finished app at a time. Azaro PDF reaching a usable View tab
 - [ ] Reserve the GitHub, X, Instagram and LinkedIn handles
 - [ ] Run a trademark search for software classes (USPTO, WIPO, Jordan)
 - [ ] Turn on GitHub Issues and Discussions, add labels and a pull request template
-- [ ] Commit and push the Azaro PDF code and docs
+- [ ] Commit and push the Azaro Reader code and docs
 - [ ] Build and publish the landing page on azaro.org
 - [ ] Add the portfolio section for Ahmad Al-Dalaeen
-- [ ] Publish the first Azaro PDF release for Windows and Linux
+- [ ] Publish the first Azaro Reader release for Windows and Linux
 - [ ] Review Spotify terms before building Azaroify
 
 **Success measures**
 
 | Measure | Target |
 | --- | --- |
-| Azaro PDF private RAM with 15 PDFs open | 20 MB or less, published with each release |
+| Azaro Reader private RAM with 15 PDFs open | 20 MB or less, published with each release |
 | Apps with a measured RAM target and PRD before coding | All |
 | Outside contributors with a merged change | First one within 3 months of the first release |
 | Time for a new contributor to build the app | Under 15 minutes from a README |

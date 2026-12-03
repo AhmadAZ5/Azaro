@@ -161,7 +161,7 @@ pub fn open_file(path: &Path) -> Result<String, String> {
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
         "pdf" | "html" | "htm" => {
-            if let Some(exe) = find_azaro_exe("Azaro PDF", "Azaro Reader.exe", "azaro-reader") {
+            if let Some(exe) = find_azaro_exe("Azaro Reader", "Azaro Reader.exe", "azaro-reader") {
                 if Command::new(&exe).arg(path).spawn().is_ok() {
                     return Ok("Opened in Azaro Reader".into());
                 }

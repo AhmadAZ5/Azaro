@@ -1,6 +1,6 @@
-# Azaro PDF
+# Azaro Reader
 
-A very light PDF and HTML reader and editor (also called Azaro Reader).
+A very light PDF and HTML reader and editor.
 
 ## Goals
 

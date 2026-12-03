@@ -1,4 +1,4 @@
-# Run: python brand/pdf-icon/pdf-icon.py   draws the 4 Azaro PDF icon directions at 16 and 32 px, writes their grids and brand/pdf-icon/compare-pdf-icon.png
+# Run: python brand/pdf-icon/pdf-icon.py   draws the 4 Azaro Reader icon directions at 16 and 32 px, writes their grids and brand/pdf-icon/compare-pdf-icon.png
 import math
 import random
 from pathlib import Path

@@ -1,15 +1,15 @@
-# Azaro PDF: Product Requirements Document
+# Azaro Reader: Product Requirements Document
 
 Nov 28, 2026 · @Eng Awni
 
 ## 1. Overview
 
-Azaro PDF is a very light PDF and HTML reader and editor for Windows and Linux, written in Rust with its own PDF engine, to replace opening PDFs in Firefox or Brave. It is the first product of Azaro, Ahmad Al-Dalaeen's umbrella brand for free, open source apps built from scratch.
+Azaro Reader is a very light PDF and HTML reader and editor for Windows and Linux, written in Rust with its own PDF engine, to replace opening PDFs in Firefox or Brave. It is the first product of Azaro, Ahmad Al-Dalaeen's umbrella brand for free, open source apps built from scratch.
 
 - **Why:** browsers use hundreds of MB to show a PDF. The owner is moving gradually from Windows to Linux because of RAM and battery use, and wants every tool he uses to be lean.
 - **Who:** students and developers who keep many PDFs open (lecture notes, papers), on low RAM laptops.
-- **Brand and publishing:** Azaro (azaro.org), GitHub repo AhmadAZ5/Azaro with an Apps folder, one README per app, MIT license, open to contributions. This app lives in Apps/Azaro PDF.
-- **Working name:** FeatherPDF, replaced by Azaro PDF.
+- **Brand and publishing:** Azaro (azaro.org), GitHub repo AhmadAZ5/Azaro with an Apps folder, one README per app, MIT license, open to contributions. This app lives in Apps/Azaro Reader.
+- **Working name:** FeatherPDF, replaced by Azaro PDF, now Azaro Reader.
 
 ## 2. Goals, non-goals and hard limits
 
@@ -134,7 +134,7 @@ Phase 1 (parser) is done, phase 2 (renderer) is mostly done, phase 3 (viewer) is
 | assistant | Extraction, BM25, lazy embeddings, providers, key storage | Not started |
 | platform | Paths, RAM measure, fonts, open links | Done for v0.2: file dialogs, save prompt, RAM reading, memory trim, settings folder, UI fonts (Windows; Linux paths written, not built yet) |
 
-Code location: D:\\AZ\\Azaro\\Apps\\Azaro PDF (Cargo.toml and src). PLAN.md in the same folder holds the longer notes this document is built from.
+Code location: D:\\AZ\\Azaro\\Apps\\Azaro Reader (Cargo.toml and src). PLAN.md in the same folder holds the longer notes this document is built from.
 
 ## 7. Phases with acceptance criteria
 
@@ -174,6 +174,6 @@ A phase is finished only when its acceptance criteria pass. The order below is t
 
 **Repo and publishing**
 
-- Repo: github.com/AhmadAZ5/Azaro, folder Apps/Azaro PDF, MIT license, CONTRIBUTING.md at the root.
+- Repo: github.com/AhmadAZ5/Azaro, folder Apps/Azaro Reader, MIT license, CONTRIBUTING.md at the root.
 - Each release is a GitHub Release with Windows and Linux builds.
 - Contributors must never upload private documents, passwords or API keys.

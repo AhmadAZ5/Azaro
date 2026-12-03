@@ -1,6 +1,6 @@
 # HTML Engine Spike
 
-Can Azaro PDF (Azaro Reader) run interactive HTML with our own engine instead of WebView2. Spike run 3 Dec 2026 on my 9 ML lecture files (`D:\Uni\Y3S1\Machine Learning\Material\Html`). Raw numbers in [HTML Engine Spike Raw](research/HTML%20Engine%20Spike%20Raw.md)
+Can Azaro Reader run interactive HTML with our own engine instead of WebView2. Spike run 3 Dec 2026 on my 9 ML lecture files (`D:\Uni\Y3S1\Machine Learning\Material\Html`). Raw numbers in [HTML Engine Spike Raw](research/HTML%20Engine%20Spike%20Raw.md)
 
 ## Why
 1- opening an interactive lecture shows only the text, every chart, button and slider is missing
