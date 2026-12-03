@@ -189,7 +189,7 @@ mod tests {
     use super::*;
     use crate::annot::{Annot, Kind};
 
-    fn base_pdf() -> std::path::PathBuf {
+    fn base_pdf(name: &str) -> std::path::PathBuf {
         let content = "BT ET";
         let mut out = b"%PDF-1.4\n".to_vec();
         let mut offs = vec![];
@@ -209,7 +209,7 @@ mod tests {
             out.extend_from_slice(format!("{:010} 00000 n \n", o).as_bytes());
         }
         out.extend_from_slice(format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", x).as_bytes());
-        let p = std::env::temp_dir().join(format!("azaro_w_{}.pdf", std::process::id()));
+        let p = std::env::temp_dir().join(format!("azaro_w_{name}_{}.pdf", std::process::id()));
         std::fs::write(&p, out).unwrap();
         p
     }
@@ -255,8 +255,31 @@ mod tests {
     }
 
     #[test]
+    fn saved_text_box_survives_reopen_and_draws() {
+        let p = base_pdf("text");
+        let path = p.to_str().unwrap();
+        let d = Document::open(path).unwrap();
+        let a = Annot::free_text(&d.page(0).unwrap(), (10.0, 10.0), 20.0, "HHH (ok)\\\nHH");
+        assert!(a.rect[2] - a.rect[0] > 50.0);
+        save(&d, path, path, &[a]).unwrap();
+        drop(d);
+        let d = Document::open(path).unwrap();
+        assert!(!d.recovered);
+        let page = d.page(0).unwrap();
+        let first = d.resolve(&d.dict_get(&page.dict, "Annots").as_array().unwrap()[0]);
+        let dict = first.as_dict().unwrap();
+        assert_eq!(d.dict_get(dict, "Subtype").as_name(), Some("FreeText"));
+        assert!(!dict.contains_key("C"), "a /C would paint a box behind the text");
+        let pm = crate::render::render_page(&d, &page, 1.0).unwrap();
+        let dark = |y0: u32, y1: u32| (y0..y1).any(|y| (10..90).any(|x| pm.pixel(x, y).unwrap().red() < 100));
+        assert!(dark(12, 32) && dark(36, 56), "both lines are drawn");
+        assert!(!dark(70, 100), "and nothing far below them");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
     fn saved_highlight_survives_reopen_and_draws() {
-        let p = base_pdf();
+        let p = base_pdf("highlight");
         let path = p.to_str().unwrap();
         let original = std::fs::read(&p).unwrap();
         let d = Document::open(path).unwrap();

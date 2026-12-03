@@ -12,9 +12,13 @@ A very light PDF and HTML reader and editor.
 
 ## Status
 
-Version 0.2, early but usable on Windows: tabs, thumbnails, search, session restore, and edits (highlight, underline, strike out, ink, boxes, ellipses, sticky notes) saved into the PDF so other readers show them. The engine draws vector graphics, TrueType and CFF text, system font stand-ins for fonts that are not embedded, and JPEG and Flate images. Black and white fax style scans (CCITT) are not supported yet.
+Version 0.2, early but usable on Windows: tabs, thumbnails, search, session restore, and edits (highlight, underline, strike out, ink, boxes, ellipses, sticky notes, typed text boxes) saved into the PDF so other readers show them. The engine draws vector graphics, TrueType and CFF text, system font stand-ins for fonts that are not embedded, and JPEG and Flate images. Black and white fax style scans (CCITT) are not supported yet.
 
 Shortcuts: Ctrl+O open, Ctrl+W close tab, Ctrl+Tab switch tab, Ctrl+F search (Enter or F3 next, Shift+Enter previous), Ctrl+G go to page, Ctrl+Z and Ctrl+Y undo and redo, Ctrl+S save edits, Ctrl+Shift+S save a copy, Ctrl+0, 1, 2 fit page, 100%, fit width, Esc back to the select tool.
+
+Text box: pick the T tool, click the page and type. Enter keeps it, Shift+Enter starts a new line, Ctrl+[ and Ctrl+] change the size, the colour button changes its colour. Drag it to move it, click it to edit it, until the file is saved. Latin letters only for now.
+
+Note beside the page: Ctrl+Shift+N opens a lined notebook, Ctrl+Shift+B an empty page (the same keys close it). Type, draw, erase and undo. Each file has one notebook and one empty page, saved by themselves next to it as `<file name>.note`. The PDF is not changed.
 
 Settings (open tabs) live in `azaro-reader-data` next to the exe.
 

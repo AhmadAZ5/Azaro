@@ -7,6 +7,8 @@ mod filter;
 mod font;
 mod html;
 mod image;
+mod note;
+mod notepane;
 mod object;
 mod platform;
 mod render;

@@ -59,6 +59,9 @@ pub const I_UP: Icon = ('\u{E70E}', "^");
 pub const I_DOWN: Icon = ('\u{E70D}', "v");
 pub const I_CLOSE: Icon = ('\u{E711}', "x");
 pub const I_MORE: Icon = ('\u{E712}', "...");
+pub const I_TEXT: Icon = ('\u{E8D2}', "T");
+pub const I_ERASE: Icon = ('\u{E75C}', "Er");
+pub const I_NOTEBOOK: Icon = ('\u{E70B}', "Nb");
 
 struct CachedGlyph {
     adv: f32,

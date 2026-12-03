@@ -86,6 +86,8 @@ The View tab is the main focus of v1. Everything else supports it.
 - Page navigation: scroll, page number, thumbnails or outline later.
 - Highlight and freehand drawing. Saved as standard PDF annotations by incremental save, so other readers show them.
 - Text search and copy.
+- Typed text boxes on a page, saved as standard FreeText annotations. Latin letters only so far.
+- A note beside the page: a lined notebook (Ctrl+Shift+N) and an empty page (Ctrl+Shift+B) with typing, pen, eraser and undo. Kept in `<file name>.note` next to the document, which is never changed by it.
 
 **5.2 Tabs and session**
 
@@ -116,7 +118,7 @@ The View tab is the main focus of v1. Everything else supports it.
 
 ## 6. Module design and current status
 
-Phase 1 (parser) is done, phase 2 (renderer) is mostly done, phase 3 (viewer) is well along and phase 4 (View tab edits) has its first version. Version 0.2 is a 1.7 MB Windows exe with tabs, a toolbar, thumbnails, search, session restore and annotation editing. 20 unit tests pass. RAM: 16 to 21 MB private with a 191 page PDF open, searched and edited.
+Phase 1 (parser) is done, phase 2 (renderer) is mostly done, phase 3 (viewer) is well along and phase 4 (View tab edits) has its first version. Version 0.2 is a 1.7 MB Windows exe with tabs, a toolbar, thumbnails, search, session restore and annotation editing. 32 unit tests pass. RAM: 16 to 21 MB private with a 191 page PDF open, searched and edited.
 
 | Module | Responsibility | Status |
 | --- | --- | --- |
@@ -128,7 +130,8 @@ Phase 1 (parser) is done, phase 2 (renderer) is mostly done, phase 3 (viewer) is
 | viewer | Window, zoom, scrolling, page window, band drawing | Done for v0.2: tabs (only the active one loaded), toolbar, page and zoom boxes, thumbnail sidebar, status bar with live RAM, Ctrl+O, Ctrl+G, drag and drop, pages drawn ahead on a second thread (three quarters of a screen in the scroll direction, a quarter behind) so scrolling never waits for a page, mouse wheel and arrow keys glide, a page that crashes the renderer shows blank instead of closing the app |
 | session and journal | Tabs, session file, unsaved edit journal, incremental save | Session restore and incremental save done (session.txt next to the exe). No crash journal yet: unsaved edits are kept per tab in memory and the app asks before closing |
 | governor | Counting allocator, shed order, idle shrink | Idle shrink done (after 10 s: bands cut to the screen, thumbnails dropped, working set trimmed). No counting allocator or shed order yet |
-| annotations | Highlight and drawing as PDF annotations | First version: highlight, underline, strike out, ink, box, ellipse, sticky note, undo and redo, saved with appearance streams. Existing annotations in files are drawn. No moving or deleting saved ones yet |
+| annotations | Highlight and drawing as PDF annotations | First version: highlight, underline, strike out, ink, box, ellipse, sticky note, text box, undo and redo, saved with appearance streams. Existing annotations in files are drawn. No moving or deleting saved ones yet |
+| note.rs, notepane.rs | The note beside the page: content and its file, drawing and mouse | First version: two pages per document, typing, pen, eraser, undo, autosave |
 | editor | Line level text edit and font subset embedding | Not started |
 | html | Light HTML renderer, source and visual and split modes | Not started |
 | assistant | Extraction, BM25, lazy embeddings, providers, key storage | Not started |

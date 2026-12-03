@@ -2,9 +2,11 @@
 //! Only the active tab's document is loaded; other tabs keep path, zoom and position.
 //! Only the part of each visible page near the screen is rendered and kept.
 
-use crate::annot::{Annot, Kind};
+use crate::annot::{self, Annot, Kind};
 use crate::document::Document;
 use crate::html::{self, HtmlDoc};
+use crate::note::Paper;
+use crate::notepane::NotePane;
 use crate::platform;
 use crate::render;
 use crate::session::{self, Tab, Zoom};
@@ -30,6 +32,7 @@ use winit::window::{CursorIcon, Window, WindowId};
 const GAP: f64 = 12.0;
 const LINE: f64 = 60.0;
 const IDLE: Duration = Duration::from_secs(10);
+const TEXT_SIZES: [f32; 6] = [10.0, 12.0, 14.0, 18.0, 24.0, 36.0];
 
 /// A rendered window of one page, in page pixels at `scale`.
 struct Band {
@@ -111,6 +114,7 @@ enum Tool {
     Ink,
     Shape(Kind),
     Note,
+    Text,
 }
 
 #[derive(Debug)]
@@ -155,6 +159,8 @@ enum Act {
     Tool(Tool),
     ColorMenu,
     Color(usize),
+    TextSize,
+    Notebook,
     Overflow,
     Undo,
     Redo,
@@ -177,7 +183,7 @@ fn is_nav_act(a: Option<Act>) -> bool {
     matches!(a, Some(Act::PrevPage | Act::NextPage | Act::NavMore | Act::GoTop | Act::GoBottom))
 }
 
-const TOOLS: [(Tool, ui::Icon); 9] = [
+const TOOLS: [(Tool, ui::Icon); 10] = [
     (Tool::Select, ui::I_SELECT),
     (Tool::Pan, ui::I_PAN),
     (Tool::Mark(Kind::Highlight), ui::I_HIGHLIGHT),
@@ -187,7 +193,24 @@ const TOOLS: [(Tool, ui::Icon); 9] = [
     (Tool::Shape(Kind::Square), ui::I_RECT),
     (Tool::Shape(Kind::Circle), ui::I_ELLIPSE),
     (Tool::Note, ui::I_NOTE),
+    (Tool::Text, ui::I_TEXT),
 ];
+
+/// A text box being typed on a page, not yet one of the edits.
+struct Typing {
+    page: usize,
+    /// top left corner in page points
+    at: (f32, f32),
+    text: String,
+    /// the unsaved box this replaces
+    replaces: Option<usize>,
+}
+
+/// A press on an unsaved text box: a drag moves it, a click opens it.
+struct TextMove {
+    index: usize,
+    from: PhysicalPosition<f64>,
+}
 
 /// Search runs a few pages per frame from the current page onwards, wrapping round.
 struct Search {
@@ -286,6 +309,14 @@ struct App {
     sel: Option<TextSel>,
     tdrag: Option<ToolDrag>,
     open_note: Option<OpenNote>,
+    typing: Option<Typing>,
+    text_move: Option<TextMove>,
+    /// text has its own colour, so typing in black does not turn the highlighter black
+    text_color: u32,
+    text_size: f32,
+    pane: NotePane,
+    /// closing again after a note failed to save quits anyway
+    close_warned: bool,
     last_click: Option<(Instant, PhysicalPosition<f64>)>,
     top_cache: Option<(u64, Pixmap)>,
     status_cache: Option<(u64, Pixmap)>,
@@ -355,6 +386,12 @@ pub fn run(path: Option<String>) {
         sel: None,
         tdrag: None,
         open_note: None,
+        typing: None,
+        text_move: None,
+        text_color: annot::BLACK,
+        text_size: 14.0,
+        pane: NotePane::default(),
+        close_warned: false,
         last_click: None,
         top_cache: None,
         status_cache: None,
@@ -470,7 +507,172 @@ impl App {
 
     fn view_size(&self) -> (f64, f64) {
         let (w, h) = self.win_size();
-        ((w - self.side_w()).max(1.0), (h - self.top_h() - self.status_h()).max(1.0))
+        ((w - self.side_w() - self.note_w()).max(1.0), (h - self.top_h() - self.status_h()).max(1.0))
+    }
+
+    fn note_w(&self) -> f64 {
+        self.pane.width(self.win_size().0, self.k())
+    }
+
+    /// The note pane as (left, top, width, height) in window pixels.
+    fn pane_rect(&self) -> (f32, f32, f32, f32) {
+        let (w, h) = self.win_size();
+        let nw = self.note_w();
+        ((w - nw) as f32, self.top_h() as f32, nw as f32, (h - self.top_h() - self.status_h()).max(1.0) as f32)
+    }
+
+    fn in_pane(&self) -> bool {
+        let (x, y, w, h) = self.pane_rect();
+        w > 0.0 && Rect::new(x, y, w, h).contains(self.cursor.x as f32, self.cursor.y as f32)
+    }
+
+    fn report(&mut self, r: Result<(), String>) {
+        if let Err(e) = r {
+            self.status = e;
+        }
+    }
+
+    fn toggle_note(&mut self, paper: Paper) {
+        self.commit_text();
+        let Some(path) = self.tabs.get(self.active).map(|t| t.path.clone()) else {
+            self.status = "Open a file first, the note belongs to it".into();
+            return self.redraw();
+        };
+        // the page view changes width, so keep the place being read
+        let pos = self.position();
+        self.focus = None;
+        let r = self.pane.toggle(paper, &path);
+        self.report(r);
+        if let Some(pos) = pos {
+            self.go_to_position(pos);
+        }
+        self.clamp_scroll();
+        self.redraw();
+    }
+
+    // ---------- text boxes ----------
+
+    fn hit_text(&self, page: usize, pt: (f32, f32)) -> Option<usize> {
+        let pg = self.doc.as_ref()?.pdf_page(page)?;
+        self.edits.annots.iter().rposition(|a| {
+            let r = render::user_to_view_rect(&pg, a.rect);
+            a.page == page && a.kind == Kind::FreeText && pt.0 >= r[0] && pt.0 <= r[2] && pt.1 >= r[1] && pt.1 <= r[3]
+        })
+    }
+
+    fn edit_text(&mut self, index: usize) {
+        let Some(a) = self.edits.annots.get(index) else { return };
+        let Some(t) = a.text else { return };
+        self.text_color = annot::rgb_u32(a.color);
+        self.text_size = t.size;
+        let page = a.page;
+        self.typing = Some(Typing { page, at: t.at, text: a.contents.clone(), replaces: Some(index) });
+        // redraw the page without the box, the typing overlay stands in for it
+        self.invalidate(Some(page));
+    }
+
+    fn commit_text(&mut self) {
+        let Some(t) = self.typing.take() else { return };
+        let Some(pg) = self.doc.as_ref().and_then(|d| d.pdf_page(t.page)) else { return };
+        let text = t.text.trim_end();
+        let made = (!text.is_empty()).then(|| Annot::free_text(&pg, t.at, self.text_size, text).with_color(self.text_color));
+        match t.replaces {
+            None => {
+                if let Some(a) = made {
+                    self.push_edit(a);
+                }
+            }
+            Some(i) if i < self.edits.annots.len() => {
+                if made.as_ref() != Some(&self.edits.annots[i]) {
+                    self.edits.undo.push(self.edits.annots.clone());
+                    self.edits.redo.clear();
+                    match made {
+                        Some(a) => self.edits.annots[i] = a,
+                        None => {
+                            self.edits.annots.remove(i);
+                        }
+                    }
+                }
+                self.invalidate(Some(t.page));
+            }
+            Some(_) => {}
+        }
+        self.redraw();
+    }
+
+    fn cancel_text(&mut self) {
+        if let Some(t) = self.typing.take() {
+            self.invalidate(Some(t.page));
+        }
+    }
+
+    fn move_text(&mut self, index: usize, dx: f64, dy: f64) {
+        let s = self.scale();
+        let Some(a) = self.edits.annots.get(index) else { return };
+        let (Some(t), Some(d)) = (a.text, self.doc.as_ref()) else { return };
+        let Some(pg) = d.pdf_page(a.page) else { return };
+        let (w, h) = d.sizes[a.page];
+        let at = ((t.at.0 + (dx / s) as f32).clamp(0.0, (w as f32 - 8.0).max(0.0)), (t.at.1 + (dy / s) as f32).clamp(0.0, (h as f32 - 8.0).max(0.0)));
+        let moved = Annot::free_text(&pg, at, t.size, &a.contents).with_color(annot::rgb_u32(a.color));
+        let page = a.page;
+        self.edits.undo.push(self.edits.annots.clone());
+        self.edits.redo.clear();
+        self.edits.annots[index] = moved;
+        self.invalidate(Some(page));
+    }
+
+    fn type_text(&mut self, s: &str) {
+        let Some(t) = self.typing.as_mut() else { return };
+        let room = 2000usize.saturating_sub(t.text.chars().count());
+        let s = s.replace('\r', "");
+        if !s.chars().all(annot::printable) {
+            self.status = "Text boxes take Latin letters only for now".into();
+        }
+        t.text.extend(s.chars().filter(|&c| annot::printable(c)).take(room));
+    }
+
+    fn typing_key(&mut self, key: &Key, text: Option<&str>) -> bool {
+        if self.typing.is_none() {
+            return false;
+        }
+        if self.mods.control_key() {
+            let Key::Character(c) = key else { return false };
+            match c.as_str() {
+                "v" | "V" => {
+                    if let Some(p) = platform::paste_text() {
+                        self.type_text(&p);
+                    }
+                }
+                "]" | "[" => {
+                    let i = TEXT_SIZES.iter().position(|&s| s >= self.text_size).unwrap_or(0);
+                    let i = if c.as_str() == "]" { (i + 1).min(TEXT_SIZES.len() - 1) } else { i.saturating_sub(1) };
+                    self.text_size = TEXT_SIZES[i];
+                }
+                // any other shortcut keeps what was typed and then does its own job
+                _ => {
+                    self.commit_text();
+                    return false;
+                }
+            }
+        } else {
+            match key {
+                Key::Named(NamedKey::Enter) if self.mods.shift_key() => self.type_text("\n"),
+                Key::Named(NamedKey::Enter) => self.commit_text(),
+                Key::Named(NamedKey::Escape) => self.cancel_text(),
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some(t) = self.typing.as_mut() {
+                        t.text.pop();
+                    }
+                }
+                _ => {
+                    if let Some(t) = text.filter(|t| t.chars().all(|c| !c.is_control())) {
+                        self.type_text(t);
+                    }
+                }
+            }
+        }
+        self.redraw();
+        true
     }
 
     // ---------- tabs ----------
@@ -520,6 +722,8 @@ impl App {
         self.sel = None;
         self.tdrag = None;
         self.open_note = None;
+        self.typing = None;
+        self.text_move = None;
         self.color_menu = false;
         self.overflow_menu = false;
         self.ctx_menu = None;
@@ -539,6 +743,15 @@ impl App {
                 }
                 Err(e) => self.error = Some(e),
             }
+            if self.pane.paper.is_some() {
+                let r = self.pane.load(&t.path);
+                self.report(r);
+            }
+        } else {
+            self.pane.finish();
+            let r = self.pane.flush();
+            self.report(r);
+            self.pane.paper = None;
         }
         session::save(&self.tabs, self.active);
         self.redraw();
@@ -564,6 +777,9 @@ impl App {
 
     /// Parks the active tab's unsaved edits, so switching tabs never loses them.
     fn stash_edits(&mut self) {
+        // every way of leaving a document comes through here
+        self.commit_text();
+        self.pane.finish();
         let e = std::mem::take(&mut self.edits);
         if let Some(t) = self.tabs.get(self.active) {
             if !e.annots.is_empty() || !e.undo.is_empty() {
@@ -655,6 +871,7 @@ impl App {
     }
 
     fn undo(&mut self) {
+        self.commit_text();
         if let Some(prev) = self.edits.undo.pop() {
             let now = std::mem::replace(&mut self.edits.annots, prev);
             self.edits.redo.push(now);
@@ -667,6 +884,7 @@ impl App {
     }
 
     fn redo(&mut self) {
+        self.commit_text();
         if let Some(next) = self.edits.redo.pop() {
             let now = std::mem::replace(&mut self.edits.annots, next);
             self.edits.undo.push(now);
@@ -679,11 +897,13 @@ impl App {
     }
 
     fn extras(&self, page: usize) -> Vec<render::Appearance> {
-        self.edits.annots.iter().filter(|a| a.page == page).map(|a| a.appearance()).collect()
+        let hidden = self.typing.as_ref().and_then(|t| t.replaces);
+        self.edits.annots.iter().enumerate().filter(|(i, a)| a.page == page && Some(*i) != hidden).map(|(_, a)| a.appearance()).collect()
     }
 
     /// Ctrl+S appends the edits to the file; `copy` asks for a new file instead.
     fn save(&mut self, copy: bool) {
+        self.commit_text();
         if self.doc.as_ref().is_some_and(|d| !d.is_pdf()) {
             self.status = "Saving edits is only available for PDFs".into();
             return self.redraw();
@@ -1103,6 +1323,17 @@ impl App {
         }
         self.open_note = None;
         match self.tool {
+            Tool::Text => {
+                if self.doc.as_ref().is_some_and(|d| !d.is_pdf()) {
+                    return;
+                }
+                self.sel = None;
+                match self.hit_text(page, pt) {
+                    Some(index) => self.text_move = Some(TextMove { index, from: self.cursor }),
+                    // the click lands in the middle of the first line
+                    None => self.typing = Some(Typing { page, at: (pt.0, (pt.1 - self.text_size * 0.6).max(0.0)), text: String::new(), replaces: None }),
+                }
+            }
             Tool::Select => {
                 self.ensure_glyphs(page);
                 let now = Instant::now();
@@ -1171,6 +1402,15 @@ impl App {
     }
 
     fn tool_up(&mut self) {
+        if let Some(m) = self.text_move.take() {
+            let (dx, dy) = (self.cursor.x - m.from.x, self.cursor.y - m.from.y);
+            if dx.hypot(dy) > 4.0 {
+                self.move_text(m.index, dx, dy);
+            } else {
+                self.edit_text(m.index);
+            }
+            return self.redraw();
+        }
         let pan_click = self.pan_origin.take().is_some_and(|o| (self.cursor.x - o.x).hypot(self.cursor.y - o.y) <= 4.0);
         let mut sel_click = false;
         if let Some(sel) = self.sel.as_mut() {
@@ -1528,7 +1768,9 @@ impl App {
             (54.0 * rk, Act::FitPage, 8.0 * rk),
         ];
         specs.extend(TOOLS.iter().map(|(t, _)| (b, Act::Tool(*t), 2.0 * rk)));
-        specs.push((36.0 * rk, Act::ColorMenu, 8.0 * rk));
+        specs.push((36.0 * rk, Act::ColorMenu, 2.0 * rk));
+        specs.push((40.0 * rk, Act::TextSize, 2.0 * rk));
+        specs.push((b, Act::Notebook, 8.0 * rk));
         specs.extend([
             (b, Act::Undo, 2.0 * rk),
             (b, Act::Redo, 2.0 * rk),
@@ -1975,6 +2217,11 @@ impl App {
         if !matches!(a, Act::ColorMenu | Act::Color(_)) {
             self.color_menu = false;
         }
+        if !matches!(a, Act::ColorMenu | Act::Color(_) | Act::TextSize | Act::Overflow) {
+            self.commit_text();
+        }
+        self.pane.finish();
+        self.pane.focused = false;
         if matches!(
             a,
             Act::Tab(_)
@@ -1987,6 +2234,7 @@ impl App {
                 | Act::FitPage
                 | Act::Tool(_)
                 | Act::Color(_)
+                | Act::Notebook
                 | Act::GoTop
                 | Act::GoBottom
                 | Act::Ctx(_)
@@ -2041,8 +2289,18 @@ impl App {
             Act::ColorMenu => {
                 self.color_menu = !self.color_menu;
             }
+            Act::TextSize => {
+                let next = TEXT_SIZES.iter().position(|&s| s > self.text_size).unwrap_or(0);
+                self.text_size = TEXT_SIZES[next];
+            }
+            Act::Notebook => self.toggle_note(self.pane.paper.unwrap_or(Paper::Lined)),
             Act::Color(i) => {
                 if let Some(&c) = crate::annot::PALETTE.get(i) {
+                    if self.tool == Tool::Text {
+                        self.text_color = c;
+                        self.color_menu = false;
+                        return self.redraw();
+                    }
                     self.color = c;
                     if let Some(OpenNote::Edit(idx)) = self.open_note {
                         if let Some(a) = self.edits.annots.get_mut(idx) {
@@ -2161,6 +2419,20 @@ impl App {
     fn key(&mut self, key: &Key, text: Option<&str>) {
         let ctrl = self.mods.control_key();
         let shift = self.mods.shift_key();
+        if let Key::Character(c) = key {
+            if ctrl && shift && c.eq_ignore_ascii_case("n") {
+                return self.toggle_note(Paper::Lined);
+            }
+            if ctrl && shift && c.eq_ignore_ascii_case("b") {
+                return self.toggle_note(Paper::Blank);
+            }
+        }
+        if self.typing_key(key, text) {
+            return;
+        }
+        if self.focus.is_none() && self.pane.key(key, text, ctrl, shift, platform::paste_text) {
+            return self.redraw();
+        }
         if self.focus.is_some() {
             if ctrl {
                 if let Key::Character(c) = key {
@@ -2215,6 +2487,7 @@ impl App {
                 self.tdrag = None;
                 self.sel = None;
                 self.open_note = None;
+                self.text_move = None;
                 self.color_menu = false;
                 self.overflow_menu = false;
                 self.nav_more = false;
@@ -2313,6 +2586,7 @@ impl App {
             self.divider_hover || self.ribbon_resize.is_some(),
         )
             .hash(&mut h);
+        (self.text_color, self.text_size.to_bits(), self.pane.paper.is_some()).hash(&mut h);
         (
             self.sidebar,
             self.shown_page,
@@ -2339,6 +2613,8 @@ impl App {
             self.shown_page,
             self.zoom_percent() as i64,
             self.focus == Some(Field::Note),
+            self.typing.is_some(),
+            self.text_size.to_bits(),
             &self.hover_link,
             &self.status,
             &self.ram,
@@ -2452,7 +2728,7 @@ impl App {
             for (r, i) in rows {
                 let lr = Rect::new(r.x - menu.x, r.y - menu.y, r.w, r.h);
                 let sw = crate::annot::PALETTE[i];
-                let selected = self.color == sw;
+                let selected = if self.tool == Tool::Text { self.text_color } else { self.color } == sw;
                 let hover = self.hover == Some(Act::Color(i));
                 if hover || selected {
                     ui::round_rect(&mut pm, lr, 4.0 * k, if selected { ui::SELECTION } else { ui::CHROME });
@@ -2616,6 +2892,47 @@ impl App {
                 }
             }
         }
+        // the box being typed or dragged
+        let mut text_layer: Option<Pixmap> = None;
+        if let Some(d) = &self.doc {
+            let outline = |pm: &mut Pixmap, r: Rect| {
+                let w = k.max(1.0);
+                for side in [Rect::new(r.x, r.y, r.w, w), Rect::new(r.x, r.y + r.h - w, r.w, w), Rect::new(r.x, r.y, w, r.h), Rect::new(r.x + r.w - w, r.y, w, r.h)] {
+                    ui::fill(pm, side, 0x00A8A2);
+                }
+            };
+            if let Some(t) = &self.typing {
+                if let Some(mut pm) = Pixmap::new(vw as u32, vh as u32) {
+                    let (left, top) = self.page_origin(d, t.page, s);
+                    let (x, y) = ((left + t.at.0 as f64 * s) as f32, (top + t.at.1 as f64 * s) as f32);
+                    let (s, size) = (s as f32, self.text_size);
+                    let px = size * s;
+                    let lines: Vec<&str> = t.text.split('\n').collect();
+                    let mut widest = px * 3.0;
+                    for (i, line) in lines.iter().enumerate() {
+                        let base = y + (annot::TEXT_PAD + size * (annot::TEXT_ASCENT + i as f32 * annot::TEXT_LEADING)) * s;
+                        let tw = self.ui.text(&mut pm, line, x + annot::TEXT_PAD * s, base - px * 0.36, px, self.text_color);
+                        widest = widest.max(tw);
+                        if i + 1 == lines.len() {
+                            ui::fill(&mut pm, Rect::new(x + annot::TEXT_PAD * s + tw + 1.0, base - px * 0.8, k.max(1.0), px), self.text_color);
+                        }
+                    }
+                    let h = (lines.len() as f32 * size * annot::TEXT_LEADING + 2.0 * annot::TEXT_PAD) * s;
+                    outline(&mut pm, Rect::new(x, y, widest + 3.0 * annot::TEXT_PAD * s, h));
+                    text_layer = Some(pm);
+                }
+            } else if let Some(m) = &self.text_move {
+                let boxed = self.edits.annots.get(m.index).and_then(|a| Some((a.page, render::user_to_view_rect(&d.pdf_page(a.page)?, a.rect))));
+                if let (Some((page, r)), Some(mut pm)) = (boxed, Pixmap::new(vw as u32, vh as u32)) {
+                    let (left, top) = self.page_origin(d, page, s);
+                    let (dx, dy) = (self.cursor.x - m.from.x, self.cursor.y - m.from.y);
+                    outline(&mut pm, Rect::new((left + r[0] as f64 * s + dx) as f32, (top + r[1] as f64 * s + dy) as f32, ((r[2] - r[0]) as f64 * s) as f32, ((r[3] - r[1]) as f64 * s) as f32));
+                    text_layer = Some(pm);
+                }
+            }
+        }
+        let (px, py, pw, ph) = self.pane_rect();
+        let note_pane = self.pane.draw(&self.ui, pw, ph, k);
         let Some(surface) = self.surface.as_mut() else { return };
         if surface.resize(win_w, win_h).is_err() {
             return;
@@ -2699,6 +3016,12 @@ impl App {
         }
         if let Some(pm) = &pen {
             ui::blend(&mut buf, bw, bh, pm, ox as i32, oy as i32);
+        }
+        if let Some(pm) = &text_layer {
+            ui::blend(&mut buf, bw, bh, pm, ox as i32, oy as i32);
+        }
+        if let Some(pm) = &note_pane {
+            ui::blit(&mut buf, bw, bh, pm, px as i32, py as i32);
         }
         if let Some((nx, ny, pm)) = &note_card {
             ui::blit(&mut buf, bw, bh, pm, *nx, *ny);
@@ -2911,6 +3234,7 @@ impl App {
             || (a == Act::FitPage && self.zoom == Zoom::FitPage)
             || (a == Act::ColorMenu && self.color_menu)
             || (a == Act::Overflow && self.overflow_menu)
+            || (a == Act::Notebook && self.pane.paper.is_some())
             || a == Act::Tool(self.tool);
         let is_pdf = self.doc.as_ref().is_some_and(|d| d.is_pdf());
         let dim = match a {
@@ -2918,7 +3242,8 @@ impl App {
             Act::Redo => self.edits.redo.is_empty(),
             Act::Save => !is_pdf || self.edits.annots.is_empty(),
             Act::OpenBrowser => self.tabs.is_empty(),
-            Act::ColorMenu | Act::Tool(Tool::Mark(_)) | Act::Tool(Tool::Ink) | Act::Tool(Tool::Shape(_)) | Act::Tool(Tool::Note) => !is_pdf,
+            Act::ColorMenu | Act::TextSize | Act::Tool(Tool::Mark(_)) | Act::Tool(Tool::Ink) | Act::Tool(Tool::Shape(_)) | Act::Tool(Tool::Note) | Act::Tool(Tool::Text) => !is_pdf,
+            Act::Notebook => self.tabs.is_empty(),
             Act::SearchPrev | Act::SearchNext => self.search.as_ref().is_none_or(|s| s.hits.is_empty()),
             _ => false,
         };
@@ -2934,12 +3259,20 @@ impl App {
         }
         if a == Act::ColorMenu {
             let cy = r.y + r.h / 2.0;
-            ui::circle(pm, r.x + 12.0 * rk, cy, 6.5 * rk, ui::BORDER);
-            ui::circle(pm, r.x + 12.0 * rk, cy, 5.5 * rk, self.color);
+            // a black swatch needs a pale ring to show on the dark toolbar
+            let black = self.tool == Tool::Text && self.text_color == annot::BLACK;
+            ui::circle(pm, r.x + 12.0 * rk, cy, 6.5 * rk, if black { ui::MUTED } else { ui::BORDER });
+            ui::circle(pm, r.x + 12.0 * rk, cy, 5.5 * rk, if self.tool == Tool::Text { self.text_color } else { self.color });
             self.ui.icon(pm, ui::I_DOWN, Rect::new(r.x + 18.0 * rk, r.y, r.w - 19.0 * rk, r.h), 10.0 * rk, ui::MUTED);
             return;
         }
         match a {
+            Act::TextSize => {
+                let t = format!("{} pt", self.text_size);
+                let tw = self.ui.width(&t, fs);
+                self.ui.text(pm, &t, r.x + (r.w - tw) / 2.0, r.y + r.h / 2.0, fs, c);
+            }
+            Act::Notebook => self.ui.icon(pm, ui::I_NOTEBOOK, r, icon_sz, c),
             Act::Overflow => self.ui.icon(pm, ui::I_MORE, r, icon_sz, c),
             Act::Undo => self.ui.icon(pm, ui::I_UNDO, r, icon_sz, c),
             Act::Redo => self.ui.icon(pm, ui::I_REDO, r, icon_sz, c),
@@ -3038,6 +3371,9 @@ impl App {
         let x = 36.0 * k + lw;
         if self.focus == Some(Field::Note) {
             self.ui.text(&mut pm, "Editing note (Enter to keep, Esc to cancel)", x, h / 2.0, fs, ui::YELLOW);
+        } else if self.typing.is_some() {
+            let hint = format!("Typing {} pt (Enter to keep, Shift+Enter new line, Ctrl+[ ] size, Esc cancel)", self.text_size);
+            self.ui.text(&mut pm, &hint, x, h / 2.0, fs, ui::YELLOW);
         } else if let Some(link) = &self.hover_link {
             let max_w = (w as f32 - x - self.ui.width(&self.ram, fs) - 24.0 * k).max(60.0 * k);
             let txt = self.ui.fit(link, fs, max_w);
@@ -3170,6 +3506,12 @@ impl App {
         let ram = platform::private_bytes().map(|b| format!("RAM {:.1} MB", b as f64 / 1048576.0)).unwrap_or_default();
         if ram != self.ram {
             self.ram = ram;
+            self.redraw();
+        }
+        // typing in the note reaches the disk within a second
+        let r = self.pane.flush();
+        if r.as_ref().is_err_and(|e| *e != self.status) {
+            self.report(r);
             self.redraw();
         }
         if !self.idle_done && self.last_input.elapsed() >= IDLE {
@@ -3308,6 +3650,13 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                     self.stash.remove(&p);
                 }
+                self.pane.finish();
+                if let Err(e) = self.pane.flush() {
+                    if !std::mem::replace(&mut self.close_warned, true) {
+                        self.status = format!("{e}. Close again to quit without it");
+                        return self.redraw();
+                    }
+                }
                 session::save(&self.tabs, self.active);
                 el.exit();
             }
@@ -3326,6 +3675,25 @@ impl ApplicationHandler<AppEvent> for App {
                     self.ribbon_scale = (s0 + (position.y - y0) / (44.0 * self.k())).clamp(0.75, 1.45);
                     self.clamp_scroll();
                     self.redraw();
+                    return;
+                }
+                if self.pane.dragging() {
+                    let (px, py, pw, ph) = self.pane_rect();
+                    let k = self.k() as f32;
+                    self.pane.drag(&self.ui, position.x as f32 - px, position.y as f32 - py, pw, ph, k);
+                    return self.redraw();
+                }
+                if self.text_move.is_some() {
+                    return self.redraw();
+                }
+                // nothing under the note pane reacts to the mouse
+                if self.drag.is_none() && self.tdrag.is_none() && self.sel.as_ref().is_none_or(|s| !s.dragging) && self.in_pane() && self.hit().is_none() {
+                    if self.hover.take().is_some() | self.hover_link.take().is_some() {
+                        if let Some(w) = &self.window {
+                            w.set_cursor(CursorIcon::Default);
+                        }
+                        self.redraw();
+                    }
                     return;
                 }
                 if let Some(d) = self.drag {
@@ -3386,6 +3754,10 @@ impl ApplicationHandler<AppEvent> for App {
                 self.drag = if state == ElementState::Pressed { Some(self.cursor) } else { None };
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
+                if self.in_pane() {
+                    return;
+                }
+                self.commit_text();
                 self.overflow_menu = false;
                 self.nav_more = false;
                 self.open_ctx_menu(self.cursor.x, self.cursor.y);
@@ -3402,6 +3774,8 @@ impl ApplicationHandler<AppEvent> for App {
                         self.redraw();
                         return;
                     }
+                    let r = self.pane.release();
+                    self.report(r);
                     return self.tool_up();
                 }
                 if self.tool_h() > 0.0 && (self.cursor.y - self.top_h()).abs() <= 5.0 * self.k() && !self.color_menu && !self.overflow_menu && self.ctx_menu.is_none() {
@@ -3436,6 +3810,23 @@ impl ApplicationHandler<AppEvent> for App {
                 }
                 let (ox, oy) = self.view_origin();
                 let (x, y) = (self.cursor.x, self.cursor.y);
+                // a click anywhere else keeps the text typed so far
+                self.commit_text();
+                if self.in_pane() {
+                    if self.focus == Some(Field::Note) {
+                        self.commit_field();
+                    }
+                    self.focus = None;
+                    self.open_note = None;
+                    let (px, py, pw, ph) = self.pane_rect();
+                    let k = self.k() as f32;
+                    let r = self.pane.press(&self.ui, x as f32 - px, y as f32 - py, pw, ph, k);
+                    self.report(r);
+                    self.clamp_scroll();
+                    return self.redraw();
+                }
+                self.pane.finish();
+                self.pane.focused = false;
                 if self.focus == Some(Field::Note) {
                     self.commit_field();
                 }
@@ -3455,7 +3846,12 @@ impl ApplicationHandler<AppEvent> for App {
                     MouseScrollDelta::LineDelta(x, y) => (x as f64 * LINE, y as f64 * LINE, true),
                     MouseScrollDelta::PixelDelta(p) => (p.x, p.y, false),
                 };
-                if self.sidebar && self.cursor.x < self.side_w() {
+                if self.in_pane() {
+                    let (_, _, pw, ph) = self.pane_rect();
+                    let k = self.k() as f32;
+                    self.pane.wheel(&self.ui, dy as f32, pw, ph, k);
+                    self.redraw();
+                } else if self.sidebar && self.cursor.x < self.side_w() {
                     self.side_scroll = (self.side_scroll - dy).max(0.0);
                     self.redraw();
                 } else if self.mods.control_key() {
