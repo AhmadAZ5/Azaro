@@ -1,8 +1,9 @@
 // How HQ looks: the sunrise, a desk per AI, the meeting room, your inbox
-use crate::app::{App, Overlay, proper};
+use crate::app::{App, Overlay};
 use crate::limits::resets_in;
 use crate::logo;
-use crate::team::{Kind, Member};
+use crate::options;
+use crate::team::{Kind, Member, display};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -210,12 +211,16 @@ pub fn splash(frame: &mut Frame, rise: f32, time: f32) {
 
 fn state_of(member: &Member, app: &App, tick: usize) -> (String, Rgb) {
     const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-    if app.ask.as_ref().is_some_and(|a| a.who == member.kind) {
+    if app.ask.as_ref().is_some_and(|a| a.who == member.name) {
         ("● needs you".into(), YELLOW)
     } else if let Some(since) = member.working_since {
         (format!("{} working {}s", SPIN[tick % SPIN.len()], since.elapsed().as_secs()), AQUA)
     } else if !member.kind.wired() {
         ("○ not wired yet".into(), GREY)
+    } else if member.banned {
+        ("✖ banned".into(), RED)
+    } else if member.muted {
+        ("○ muted".into(), GREY)
     } else if member.alive {
         ("● ready".into(), GREEN)
     } else {
@@ -243,20 +248,36 @@ fn limit_line(member: &Member, index: usize, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
+fn crown(member: &Member) -> &'static str {
+    if member.promoted { "♛ " } else { "" }
+}
+
+/// Yellow needs you, green is done and not read yet
+fn ring_of(member: &Member, app: &App) -> Option<Rgb> {
+    let (needs, _) = member.ring.filter(|_| app.options.rings)?;
+    Some(if needs { YELLOW } else { GREEN })
+}
+
+/// A desk narrower than this can't show its limits
+const DESK: u16 = 24;
+
 fn desks(frame: &mut Frame, area: Rect, app: &App, tick: usize) {
-    let columns: [Rect; 3] = Layout::horizontal([Constraint::Fill(1); 3]).areas(area);
-    for (member, column) in app.team.iter().zip(columns) {
+    let columns = Layout::horizontal(vec![Constraint::Fill(1); app.members()]).split(area);
+    for (member, &column) in app.team.iter().filter(|m| !m.is_doctor()).zip(columns.iter()) {
         let colour = if member.alive { colour_of(member.kind) } else { GREY };
-        let mut block = panel(&member.kind.name().to_uppercase(), colour);
-        if member.kind.skips_approvals() {
-            block = block.title_bottom(Line::from(tag("NO APPROVALS", RED)));
+        let mut block = panel(&format!("{}{}", crown(member), member.name.to_uppercase()), colour);
+        if let Some(ring) = ring_of(member, app) {
+            block = block.border_type(BorderType::Thick).border_style(fg(ring));
+        }
+        if member.kind.trusted() {
+            block = block.title_bottom(Line::from(tag("ASKS IF RISKY", RED)));
         }
         let inner = block.inner(column);
         let (state, state_colour) = state_of(member, app, tick);
         let file = member.last_file.rsplit(['\\', '/']).next().unwrap_or("-");
         let lines = vec![
             Line::styled(state, fg(state_colour)),
-            Line::styled(format!("{} · {}", member.kind.role(), member.model_label()), fg(WHITE)),
+            Line::styled(format!("{} · {}", member.role(), member.model_label()), fg(WHITE)),
             Line::styled(format!("turns {} · {file}", member.turns), fg(GREY)),
             limit_line(member, 0, inner.width as usize),
             limit_line(member, 1, inner.width as usize),
@@ -265,17 +286,20 @@ fn desks(frame: &mut Frame, area: Rect, app: &App, tick: usize) {
     }
 }
 
-/// For narrow windows: one line per AI with its first limit
+/// For narrow windows or a big team: one line per AI with its first limit
 fn desk_rows(frame: &mut Frame, area: Rect, app: &App, tick: usize) {
+    // shortcut: a team taller than this area is cut off, F2 still lists everyone; scroll it if teams get that big
     let lines: Vec<Line> = app
         .team
         .iter()
+        .filter(|m| !m.is_doctor())
         .map(|member| {
             let (state, state_colour) = state_of(member, app, tick);
-            let mut spans = vec![tag(format!("{:<6}", member.kind.name().to_uppercase()), colour_of(member.kind)), Span::styled(format!(" {state:<17}"), fg(state_colour))];
+            let name = format!("{}{}", crown(member), member.name.to_uppercase());
+            let mut spans = vec![tag(format!("{name:<8}"), ring_of(member, app).unwrap_or(colour_of(member.kind))), Span::styled(format!(" {state:<17}"), fg(state_colour))];
             spans.extend(limit_line(member, 0, 0).spans);
-            if member.kind.skips_approvals() {
-                spans.push(Span::styled(" NO APPROVALS", fg(RED)));
+            if member.kind.trusted() {
+                spans.push(Span::styled(" ASKS IF RISKY", fg(RED)));
             }
             Line::from(spans)
         })
@@ -283,23 +307,48 @@ fn desk_rows(frame: &mut Frame, area: Rect, app: &App, tick: usize) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+fn title_of(app: &App, chat: usize) -> (String, Rgb) {
+    if let Some(group) = app.group_at(chat) {
+        return (format!("#{}", app.groups[group].name.to_uppercase()), YELLOW);
+    }
+    match chat.checked_sub(1).map(|i| &app.team[i]) {
+        Some(m) => (format!("{}{}", crown(m), m.name.to_uppercase()), colour_of(m.kind)),
+        None => ("GLOBAL".into(), AQUA),
+    }
+}
+
 fn tabs(frame: &mut Frame, area: Rect, app: &App) {
-    let mut spans = vec![Span::raw(" ")];
+    let mut all: Vec<(Span, usize)> = Vec::new();
     for (chat, room) in app.rooms.iter().enumerate() {
-        let member = chat.checked_sub(1).map(|i| &app.team[i]);
-        let name = member.map_or("GLOBAL".into(), |m| m.kind.name().to_uppercase());
-        let colour = member.map_or(AQUA, |m| colour_of(m.kind));
+        let (name, colour) = title_of(app, chat);
         let mark = if room.needs_you { " !" } else if room.unread { " •" } else { "" };
-        spans.push(if chat == app.chat { tag(format!("{name}{mark}"), colour) } else { Span::styled(format!(" {name}{mark} "), fg(if mark.is_empty() { GREY } else { colour })) });
+        let span = if chat == app.chat { tag(format!("{name}{mark}"), colour) } else { Span::styled(format!(" {name}{mark} "), fg(if mark.is_empty() { GREY } else { colour })) };
+        let width = span.width() + 2;
+        all.push((span, width));
+    }
+    // with many tabs, drop the first ones until the open one fits
+    let mut from = 0;
+    while from < app.chat && all[from..=app.chat].iter().map(|(_, w)| w).sum::<usize>() + 1 > area.width as usize {
+        from += 1;
+    }
+    let mut spans = vec![Span::raw(if from > 0 { "‹" } else { " " })];
+    for (span, _) in all.into_iter().skip(from) {
+        spans.push(span);
         spans.push(Span::raw("  "));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn room(frame: &mut Frame, area: Rect, app: &mut App) {
-    let block = match app.chat.checked_sub(1) {
-        None => panel("GLOBAL CHAT", AQUA),
-        Some(i) => panel(&format!("PRIVATE WITH {}", proper(app.team[i].kind).to_uppercase()), colour_of(app.team[i].kind)),
+    let block = match app.group_at(app.chat) {
+        Some(g) => {
+            let group = &app.groups[g];
+            panel(&format!("GROUP {} · {} runs it · {}", group.name.to_uppercase(), display(&group.lead), group.members.join(", ")), YELLOW)
+        }
+        None => match app.chat.checked_sub(1) {
+            None => panel("GLOBAL CHAT", AQUA),
+            Some(i) => panel(&format!("PRIVATE WITH {}", display(&app.team[i].name).to_uppercase()), colour_of(app.team[i].kind)),
+        },
     };
     let inner = block.inner(area);
     let mut rows: Vec<Line> = Vec::new();
@@ -330,13 +379,14 @@ fn inbox_rows(app: &App, width: usize) -> Vec<String> {
 
 fn inbox(frame: &mut Frame, area: Rect, app: &mut App) {
     let rows = inbox_rows(app, area.width.saturating_sub(2) as usize);
+    let Some(kind) = app.ask.as_ref().and_then(|a| app.team.iter().find(|m| m.name == a.who)).map(|m| m.kind) else { return };
     let Some(ask) = app.ask.as_mut() else { return };
     let block = panel("YOUR INBOX", YELLOW);
     let height = block.inner(area).height.saturating_sub(2) as usize;
     ask.scroll = ask.scroll.min(rows.len().saturating_sub(height));
     ask.seen_end |= height > 0 && ask.scroll + height >= rows.len();
     let mut lines = vec![Line::from(vec![
-        Span::styled(ask.who.name().to_uppercase(), fg(colour_of(ask.who)).bold()),
+        Span::styled(ask.who.to_uppercase(), fg(colour_of(kind)).bold()),
         Span::styled(format!(" wants {}", ask.name), fg(WHITE).bold()),
     ])];
     lines.extend(rows.iter().skip(ask.scroll).take(height).map(|r| Line::styled(r.clone(), fg(WHITE))));
@@ -354,30 +404,62 @@ fn centred(area: Rect, width: u16, height: u16) -> Rect {
     Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height)
 }
 
-fn overlay(frame: &mut Frame, app: &App) {
+/// The list /setup and /undo want a yes for
+fn confirm(frame: &mut Frame, title: &str, rows: &[String], scroll: &mut usize, seen_end: &mut bool) {
+    let screen = frame.area();
+    let width = 90.min(screen.width);
+    let wrapped: Vec<String> = rows.iter().flat_map(|r| wrap(r, width.saturating_sub(2) as usize)).collect();
+    let area = centred(screen, width, (wrapped.len() as u16 + 3).min(screen.height));
+    let height = area.height.saturating_sub(3) as usize;
+    *scroll = (*scroll).min(wrapped.len().saturating_sub(height));
+    *seen_end |= height > 0 && *scroll + height >= wrapped.len();
+    let mut lines: Vec<Line> = wrapped.iter().skip(*scroll).take(height).map(|r| Line::styled(r.clone(), fg(WHITE))).collect();
+    let yes = if *seen_end { tag("y do it", GREEN) } else { tag("↓ read to the end", GREY) };
+    lines.push(Line::from(vec![yes, Span::raw("  "), tag("n cancel", RED)]));
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines).block(panel(title, YELLOW)), area);
+}
+
+fn overlay(frame: &mut Frame, app: &mut App) {
+    if let Overlay::Confirm { title, lines, scroll, seen_end, .. } = &mut app.overlay {
+        return confirm(frame, title, lines, scroll, seen_end);
+    }
     let (title, rows, selected, help): (String, Vec<(String, Rgb)>, usize, &str) = match &app.overlay {
-        Overlay::None => return,
+        Overlay::None | Overlay::Confirm { .. } => return,
         Overlay::Team { row } => (
             "TEAM".into(),
             app.team
                 .iter()
+                .filter(|m| !m.is_doctor())
                 .map(|m| {
-                    let state = if !m.kind.wired() { "not wired yet" } else if m.alive { "alive" } else { "asleep" };
-                    (format!("{:<8} {state:<14} {}", m.kind.name().to_uppercase(), m.model_label()), if m.alive { colour_of(m.kind) } else { GREY })
+                    let state = if !m.kind.wired() {
+                        "not wired yet"
+                    } else if m.banned {
+                        "banned"
+                    } else if m.muted {
+                        "muted"
+                    } else if m.alive {
+                        "alive"
+                    } else {
+                        "asleep"
+                    };
+                    let name = format!("{}{}", crown(m), m.name.to_uppercase());
+                    (format!("{name:<12} {state:<14} {}", m.model_label()), if m.alive { colour_of(m.kind) } else { GREY })
                 })
                 .collect(),
-            *row,
-            "↑↓ pick   space kill or wake   m model   enter start",
+            (*row).min(app.members() - 1),
+            "space wake  m model  p ♛  u mute  b ban  a add  x remove  enter ok",
         ),
+        Overlay::Settings { row } => ("SETTINGS".into(), (0..options::ROWS).map(|i| (app.options.label(i), WHITE)).collect(), *row, "↑↓ pick   space change   esc close"),
         Overlay::Models { who, row, list } => {
-            let kind = app.team[*who].kind;
+            let name = app.team[*who].name.to_uppercase();
             let rows = match list {
                 None => vec![("asking for the current models...".to_string(), GREY)],
                 Some(list) => std::iter::once(("program default".to_string(), WHITE))
                     .chain(list.iter().map(|(id, label)| (format!("{label}  ({id})"), WHITE)))
                     .collect(),
             };
-            (format!("{} MODELS", kind.name().to_uppercase()), rows, *row, "↑↓ pick   enter choose   esc back")
+            (format!("{name} MODELS"), rows, *row, "↑↓ pick   enter choose   esc back")
         }
     };
     let area = centred(frame.area(), 70, rows.len() as u16 + 4);
@@ -405,8 +487,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
     let wide = area.width >= 84 && area.height >= 24;
     let wanted = inbox_rows(app, area.width.saturating_sub(2) as usize).len() as u16 + 4;
     let inbox_height = if app.ask.is_some() { wanted.min((area.height / 2).max(7)) } else { 0 };
+    // the small logo stays beside the header and desks, narrow windows keep the room for the desks
+    let logo_width = if app.logo && wide && area.width >= 102 { logo::size(logo::SMALL).0 + 2 } else { 0 };
+    let team = app.members() as u16;
+    let roomy = wide && (area.width - logo_width) / team.max(1) >= DESK;
+    // a header line, then one row per teammate when full desks don't fit
+    let head_height = if roomy { 8 } else { (team + 1).clamp(4, 10).min((area.height / 2).max(4)) };
     let [head, tab_row, middle, bottom, input, hint] = Layout::vertical([
-        Constraint::Length(if wide { 8 } else { 4 }),
+        Constraint::Length(head_height),
         Constraint::Length(1),
         Constraint::Min(3),
         Constraint::Length(inbox_height),
@@ -414,8 +502,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
         Constraint::Length(1),
     ])
     .areas(area);
-    // the small logo stays beside the header and desks, narrow windows keep the room for the desks
-    let mark_width = if app.logo && wide && area.width >= 102 { logo::size(logo::SMALL).0 + 2 } else { 0 };
+    let mark_width = if roomy { logo_width } else { 0 };
     let [mark, beside] = Layout::horizontal([Constraint::Length(mark_width), Constraint::Min(0)]).areas(head);
     if mark_width > 0 {
         logo::draw(logo::SMALL, mark, frame.buffer_mut());
@@ -431,7 +518,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
     }
     title.push(Span::styled(folder, fg(GREY)));
     frame.render_widget(Paragraph::new(Line::from(title)), header);
-    if wide { desks(frame, top, app, tick) } else { desk_rows(frame, top, app, tick) }
+    if roomy { desks(frame, top, app, tick) } else { desk_rows(frame, top, app, tick) }
     tabs(frame, tab_row, app);
     room(frame, middle, app);
     inbox(frame, bottom, app);
@@ -445,7 +532,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
     if matches!(app.overlay, Overlay::None) {
         frame.set_cursor_position(Position::new(inner.x + (length - hidden) as u16, inner.y));
     }
-    frame.render_widget(Paragraph::new(" tab chat   ↑↓ scroll   enter send   @claude @gemini   F2 team   /limits   /new   /stop").style(fg(GREY)), hint);
+    frame.render_widget(Paragraph::new(if app.working() { " Esc or /kill stops them   tab chat   ↑↓ scroll" } else { " tab chat   @name   go   F2 team   /help lists everything   /stop" }).style(fg(GREY)), hint);
     // an AI waiting for an answer comes before any menu
     if app.ask.is_none() {
         overlay(frame, app);
@@ -489,7 +576,7 @@ mod tests {
             app.note(&format!("line {i}"));
         }
         let bottom = screen(120, 30, &mut app);
-        assert!(bottom.contains("line 59") && !bottom.contains("more below") && bottom.contains("NO APPROVALS"));
+        assert!(bottom.contains("line 59") && !bottom.contains("more below") && bottom.contains("ASKS IF RISKY"));
         for _ in 0..3 {
             app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         }
@@ -505,6 +592,26 @@ mod tests {
             terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect::<String>().contains("PRESS ENTER")
         };
         assert!(!shows(0.5, 0.0) && shows(1.0, 4.0) && !shows(1.0, 4.6));
+    }
+
+    #[test]
+    fn a_bigger_team_gets_rows_a_crown_and_settings() {
+        let (mut app, _rx) = App::for_test(&scratch());
+        for line in ["/add z opus", "/add sara haiku", "/add omar sonnet", "/promote z"] {
+            app.input = line.into();
+            app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        }
+        let shown = screen(110, 30, &mut app);
+        assert!(shown.contains("♛ Z") && shown.contains("SARA") && shown.contains("OMAR"));
+        println!("{shown}");
+        for _ in 0..6 {
+            app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        }
+        assert!(screen(40, 20, &mut app).contains("OMAR"));
+        app.overlay = Overlay::Settings { row: 3 };
+        assert!(screen(110, 30, &mut app).contains("run everything without asking"));
+        app.overlay = Overlay::Team { row: 0 };
+        assert!(screen(110, 30, &mut app).contains("x remove"));
     }
 
     #[test]
@@ -524,7 +631,7 @@ mod tests {
         app.overlay = Overlay::Team { row: 0 };
         app.team[0].limits = vec![Limit { label: "5h".into(), left: 40, resets: 0 }, Limit { label: "week".into(), left: 78, resets: 0 }];
         app.pretend_turn(0, 0);
-        app.event(Kind::Claude, Event::Say("plan ready, I take theme.dart".into()));
+        app.event("claude", Event::Say("plan ready, I take theme.dart".into()));
         for (w, h) in [(120, 34), (100, 28), (60, 20), (20, 8)] {
             screen(w, h, &mut app);
         }
@@ -535,7 +642,7 @@ mod tests {
 
         let (reply, _answer) = channel();
         let long = (1..=60).map(|i| format!("echo {i}")).collect::<Vec<_>>().join("\n");
-        app.event(Kind::Claude, Event::Ask { name: "Bash".into(), input: json!({"command": long}), reply });
+        app.event("claude", Event::Ask { name: "Bash".into(), input: json!({"command": long}), reply });
         let asking = screen(110, 30, &mut app);
         assert!(asking.contains("NEED ENG.AWNI") && asking.contains("read to the end") && !app.ask.as_ref().unwrap().seen_end);
         app.ask.as_mut().unwrap().scroll = 999;

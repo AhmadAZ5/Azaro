@@ -1,6 +1,6 @@
 // The Claude Code adapter: one process per turn, closed afterwards so an idle AI costs no RAM
 use crate::limits;
-use crate::link::{Event, Job, Link};
+use crate::link::{self, Event, Job, Link};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Error, Result, Write};
 use std::process::{Command, Stdio};
@@ -77,7 +77,8 @@ pub fn turn(job: Job, link: &Link) -> Result<()> {
     if let Some(session) = &job.session {
         command.args(["--resume", session]);
     }
-    let mut child = command.spawn()?;
+    let mut child = link::own_group(&mut command).stderr(link::error_output()).spawn()?;
+    job.stop.started(child.id());
     let mut to_claude = child.stdin.take().ok_or_else(|| Error::other("no input pipe"))?;
     let output = child.stdout.take().ok_or_else(|| Error::other("no output pipe"))?;
     writeln!(to_claude, "{}", json!({"type": "user", "message": {"role": "user", "content": job.prompt}}))?;
@@ -129,6 +130,7 @@ pub fn turn(job: Job, link: &Link) -> Result<()> {
     }
     drop(to_claude);
     let status = child.wait()?;
+    job.stop.done();
     if !finished {
         return Err(Error::other(format!("it stopped early ({status}), is it signed in?")));
     }

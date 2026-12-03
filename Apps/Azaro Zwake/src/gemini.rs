@@ -1,6 +1,5 @@
 // The Gemini adapter: agy speaks the Agent Client Protocol (JSON-RPC lines), one process per turn
-use crate::link::{Event, Job, Link};
-use crate::team::Kind;
+use crate::link::{self, Event, Job, Link};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Error, Lines, Result, Write};
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
@@ -114,10 +113,8 @@ impl Turn<'_> {
             }
         }
         self.link.send(Event::Session { id: session.clone(), model: used });
-        // "default" mode asks before edits and commands, so a turn never runs in whatever mode was left on
-        if !Kind::Gemini.skips_approvals() {
-            self.call("session/set_mode", json!({"sessionId": session, "modeId": "default"}))?;
-        }
+        // "default" mode asks before edits and commands, so every one passes through Zwake's guard
+        self.call("session/set_mode", json!({"sessionId": session, "modeId": "default"}))?;
         self.showing = true;
         let done = self.call("session/prompt", json!({"sessionId": session, "prompt": [{"type": "text", "text": job.prompt}]}))?;
         if done["stopReason"] != "end_turn" {
@@ -128,17 +125,18 @@ impl Turn<'_> {
 }
 
 pub fn turn(job: Job, link: &Link) -> Result<()> {
+    // no --dangerously-skip-permissions: then agy would never ask, and risky commands could not be stopped
     let mut command = Command::new(program());
-    command.arg("acp");
-    if Kind::Gemini.skips_approvals() {
-        command.arg("--dangerously-skip-permissions");
-    }
-    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    command.arg("acp").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(link::error_output());
+    let mut child = link::own_group(&mut command).spawn()?;
+    let stop = job.stop.clone();
+    stop.started(child.id());
     let input = child.stdin.take().ok_or_else(|| Error::other("no input pipe"))?;
     let output = BufReader::new(child.stdout.take().ok_or_else(|| Error::other("no output pipe"))?).lines();
     let result = Turn { input, output, next_id: 0, showing: false, link }.run(job);
     let _ = child.kill();
     let _ = child.wait();
+    stop.done();
     result
 }
 

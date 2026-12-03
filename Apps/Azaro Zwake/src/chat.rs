@@ -51,8 +51,8 @@ pub fn handover(unseen: &[Entry], me: &str, latest: &str) -> String {
     )
 }
 
-/// day/month/year, the way the chat rules want it
-pub fn today() -> String {
+/// (year, month, day, hour, minute, second) here, where Eng.Awni is
+fn local() -> [u16; 6] {
     #[cfg(windows)]
     {
         #[repr(C)]
@@ -62,7 +62,10 @@ pub fn today() -> String {
             month: u16,
             weekday: u16,
             day: u16,
-            rest: [u16; 4],
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milli: u16,
         }
         unsafe extern "system" {
             fn GetLocalTime(time: *mut Local);
@@ -70,13 +73,27 @@ pub fn today() -> String {
         let mut now = Local::default();
         // SAFETY: Local has the layout of SYSTEMTIME, eight u16 values
         unsafe { GetLocalTime(&mut now) };
-        format!("{}/{}/{}", now.day, now.month, now.year)
+        [now.year, now.month, now.day, now.hour, now.minute, now.second]
     }
     #[cfg(not(windows))]
     {
-        let out = std::process::Command::new("date").arg("+%-d/%-m/%Y").output();
-        out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+        let out = std::process::Command::new("date").arg("+%Y %m %d %H %M %S").output();
+        let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let mut parts = text.split_whitespace().map(|p| p.parse().unwrap_or(0));
+        std::array::from_fn(|_| parts.next().unwrap_or(0))
     }
+}
+
+/// day/month/year, the way the chat rules want it
+pub fn today() -> String {
+    let [year, month, day, ..] = local();
+    format!("{day}/{month}/{year}")
+}
+
+/// Sorts by age, and is safe in a folder name
+pub fn stamp() -> String {
+    let [year, month, day, hour, minute, second] = local();
+    format!("{year}-{month:02}-{day:02}_{hour:02}-{minute:02}-{second:02}")
 }
 
 #[cfg(test)]

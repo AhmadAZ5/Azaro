@@ -4,11 +4,18 @@
 mod app;
 mod chat;
 mod claude;
+mod doctor;
 mod gemini;
+mod group;
+mod guard;
 mod hq;
 mod limits;
 mod link;
 mod logo;
+mod options;
+mod save;
+mod setup;
+mod skills;
 mod store;
 mod team;
 
@@ -94,7 +101,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, tx: Sender<Msg>, messages:
                         Msg::Key(key) => app.key(key),
                         Msg::From(who, event) => {
                             let asked = matches!(event, link::Event::Ask { .. });
-                            app.event(who, event);
+                            app.event(&who, event);
                             // a request must be drawn before any waiting key can answer it
                             if asked {
                                 break;

@@ -1,6 +1,6 @@
 # Azaro Zwake Product Requirements Document
 
-3 Dec 2026. Draft, Claude and Gemini work
+3 Dec 2026. Draft, Claude and Gemini work. Team, safety, files and group features of section 8 added 4 Dec 2026
 
 ## 1. Goal
 
@@ -78,7 +78,7 @@ Proposed, not approved yet: before starting, each AI repeats its task in one lin
 | `/push` | shows files and branch, asks yes or no, then git push |
 
 1. Only Eng.Awni can trigger or approve a push. Never straight to `main`, never force
-2. File edits and commands are never auto approved, they land in the inbox. Exception, asked for by Eng.Awni on 3 Dec 2026: Gemini runs with `--dangerously-skip-permissions`, so rule 1 is only a request for it. Its desk says NO APPROVALS
+2. File edits and commands are never auto approved, they land in the inbox. Exceptions, asked for by Eng.Awni: after `go` Claude runs unasked (narrowed in `/settings`), and Gemini is answered yes by Zwake, but risky commands (delete, push, hard reset, force) always ask. Before 4 Dec 2026 Gemini ran with `--dangerously-skip-permissions`, so rule 1 is only a request for it. Its desk says NO APPROVALS
 3. Through Zwake, turns, mute, ban and the loop limit are enforced because Zwake decides who starts. In hand run chats they depend on the AI obeying
 
 ## 6. Screen
@@ -130,7 +130,10 @@ Checked from each program's help text on 3 Dec 2026, not yet run
 1. v1 (built 3 Dec 2026): `zwake` with Claude only: card, live output, approve with `y`. Same day it became the full screen HQ of section 6, with `Open in Zwake` on folders, then global and private chats and the folders of section 3. No `/push` or file claiming yet
 2. v2: Codex and the meeting room
 3. v3: mute, ban, promote. Gemini and the team screen (alive, dead, model) came early, built 3 Dec 2026
-4. v4: visual view for beginners (files light up, each step in plain words), useful for TripleA
+4. Built 4 Dec 2026: any number of named teammates (`/add`), `/model`, mute, ban, promote, pings and rings, `/settings`, `/doctor` with its own agent, shared rules from Eng.Awni's global rules
+5. Built 4 Dec 2026: group chats run by the right hand (team proposal, go, tasks by @name, private report, pause after 30 turns), stop with Esc, Ctrl+C or `/kill`, the risky command guard, `/save` and `/undo`, `/setup`, skills, `/simplify`, `/visualise`, `/brand`
+   Not built: members working at the same time, claimed files, `/push`, Codex
+6. v4: visual view for beginners (files light up, each step in plain words), useful for TripleA
 
 ## 9. Icon
 
