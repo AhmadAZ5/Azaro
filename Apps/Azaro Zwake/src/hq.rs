@@ -1,0 +1,545 @@
+// How HQ looks: the sunrise, a desk per AI, the meeting room, your inbox
+use crate::app::{App, Overlay, proper};
+use crate::limits::resets_in;
+use crate::logo;
+use crate::team::{Kind, Member};
+use ratatui::Frame;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use serde_json::Value;
+
+type Rgb = (u8, u8, u8);
+const YELLOW: Rgb = (255, 246, 1);
+const AQUA: Rgb = (0, 241, 231);
+const RED: Rgb = (255, 77, 94);
+const GREEN: Rgb = (61, 255, 122);
+const GREY: Rgb = (118, 118, 118);
+const WHITE: Rgb = (235, 235, 235);
+const DEEP: Rgb = (0, 112, 108);
+
+fn rgb(c: Rgb) -> Color {
+    Color::Rgb(c.0, c.1, c.2)
+}
+
+fn fg(c: Rgb) -> Style {
+    Style::new().fg(rgb(c))
+}
+
+fn tag(text: impl Into<String>, colour: Rgb) -> Span<'static> {
+    Span::styled(format!(" {} ", text.into()), Style::new().fg(Color::Black).bg(rgb(colour)).bold())
+}
+
+fn colour_of(kind: Kind) -> Rgb {
+    match kind {
+        Kind::Claude => (255, 138, 92),
+        Kind::Gemini => (110, 160, 255),
+        Kind::Codex => GREEN,
+    }
+}
+
+/// Text from an AI can hold escape codes or direction marks that would fake what is being approved
+pub fn clean(text: &str) -> String {
+    text.chars()
+        .map(|c| if c == '\t' { ' ' } else { c })
+        .filter(|&c| c == '\n' || !(c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')))
+        .collect()
+}
+
+/// The chat is not a markdown page. The rules ask for plain words, this catches what slips through
+pub fn plain(text: &str) -> String {
+    let lines: Vec<String> = text
+        .split('\n')
+        .map(|line| {
+            let mut line = line.replace("**", "").replace('`', "");
+            let heading = line.trim_start().trim_start_matches('#');
+            if line.trim_start().starts_with('#') && heading.starts_with(' ') {
+                line = heading.trim_start().into();
+            }
+            // [name](file:///long/path) reads as just the name
+            while let Some(middle) = line.find("](file:") {
+                let (Some(open), Some(close)) = (line[..middle].rfind('['), line[middle..].find(')')) else { break };
+                line = format!("{}{}{}", &line[..open], &line[open + 1..middle], &line[middle + close + 1..]);
+            }
+            line
+        })
+        .collect();
+    lines.join("\n")
+}
+
+pub fn short(text: &str) -> String {
+    let one_line = clean(text).replace('\n', " ");
+    if one_line.chars().count() > 100 { format!("{}...", one_line.chars().take(100).collect::<String>()) } else { one_line }
+}
+
+/// What you are about to approve: every field, the command always whole
+pub fn details(input: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for (key, value) in input.as_object().into_iter().flatten() {
+        let text = clean(&value.as_str().map(String::from).unwrap_or_else(|| value.to_string()));
+        let lines: Vec<&str> = text.trim_end_matches('\n').split('\n').collect();
+        // agy calls it CommandLine
+        let shown = if key.to_lowercase().contains("command") { lines.len() } else { lines.len().min(40) };
+        out.push(format!("{}:", clean(key)));
+        out.extend(lines[..shown].iter().map(|l| format!("  {l}")));
+        if shown < lines.len() {
+            out.push(format!("  ({} more lines not shown)", lines.len() - shown));
+        }
+    }
+    out
+}
+
+/// Cuts into rows of `width`, so we know exactly how many rows there are to scroll
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    text.split('\n')
+        .flat_map(|line| {
+            let chars: Vec<char> = line.chars().collect();
+            if chars.is_empty() {
+                return vec![String::new()];
+            }
+            let mut rows = Vec::new();
+            let mut from = 0;
+            while from < chars.len() {
+                let mut to = (from + width).min(chars.len());
+                // break at the last space when there is one, a long path is just cut
+                if to < chars.len() {
+                    if let Some(space) = chars[from..to].iter().rposition(|c| *c == ' ').filter(|at| *at > width / 2) {
+                        to = from + space + 1;
+                    }
+                }
+                rows.push(chars[from..to].iter().collect());
+                from = to;
+            }
+            rows
+        })
+        .collect()
+}
+
+fn panel(title: &str, colour: Rgb) -> Block<'static> {
+    Block::bordered().border_type(BorderType::Rounded).border_style(fg(colour)).title(Line::from(tag(title, colour)))
+}
+
+fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let t = t.clamp(0.0, 1.0);
+    let part = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
+    (part(a.0, b.0), part(a.1, b.1), part(a.2, b.2))
+}
+
+const SKY_ROWS: u16 = 10;
+const FONT: [[&str; 4]; 5] = [
+    ["████", "  █ ", " █  ", "████"],
+    ["█   █", "█ █ █", "█ █ █", " █ █ "],
+    [" ██ ", "█  █", "████", "█  █"],
+    ["█  █", "█ █ ", "██  ", "█  █"],
+    ["████", "███ ", "█   ", "████"],
+];
+
+/// Each character cell holds two pixels (a half block), so a 10 row sky is 20 pixels tall. rise goes 0 to 1, time is in seconds
+pub fn sunrise(area: Rect, buffer: &mut Buffer, rise: f32, time: f32) {
+    let width = area.width as f32;
+    let horizon = 13.0f32;
+    let stops: [Rgb; 5] = [(14, 8, 40), (70, 18, 80), (170, 40, 90), (255, 90, 70), (255, 160, 40)];
+    let pixel = |x: u16, y: u16| -> Rgb {
+        let (fx, fy) = (x as f32, y as f32);
+        if fy >= horizon {
+            let depth = fy - horizon;
+            let ripple = (fx / 3.2 + depth * 1.9 - time * 2.0).sin();
+            if (fx - width / 2.0).abs() < 11.0 - depth + 2.0 * ripple && depth as u32 % 2 == 0 {
+                return mix(YELLOW, (255, 140, 40), depth / 7.0);
+            }
+            return if ripple > 0.75 { AQUA } else if ripple > -0.2 { DEEP } else { (0, 62, 66) };
+        }
+        let at = fy / horizon * (stops.len() - 1) as f32;
+        let i = (at as usize).min(stops.len() - 2);
+        let sky = mix((8, 6, 24), mix(stops[i], stops[i + 1], at - i as f32), 0.25 + 0.75 * rise);
+        let (cx, cy, radius) = (width / 2.0, horizon + 8.0 - 9.0 * rise, 9.0f32);
+        let distance = ((fx - cx) * 0.62).hypot(fy - cy);
+        if distance < radius {
+            let edge = if fy < horizon - 3.0 { YELLOW } else { (255, 150, 30) };
+            return mix((255, 255, 190), edge, distance / radius + 0.2);
+        }
+        if rise > 0.6 && distance < radius + 5.0 && (((fy - cy).atan2(fx - cx) + std::f32::consts::PI) * 9.0) as u32 % 2 == 0 {
+            return mix(sky, YELLOW, (radius + 5.0 - distance) / 9.0);
+        }
+        if y < 6 && (x as u32 * 7 + y as u32 * 31) % 97 == 0 {
+            return mix(WHITE, sky, rise);
+        }
+        sky
+    };
+    for row in 0..SKY_ROWS.min(area.height) {
+        for column in 0..area.width {
+            buffer[(area.x + column, area.y + row)].set_char('▀').set_fg(rgb(pixel(column, row * 2))).set_bg(rgb(pixel(column, row * 2 + 1)));
+        }
+    }
+}
+
+pub fn splash(frame: &mut Frame, rise: f32, time: f32) {
+    let area = frame.area();
+    // the big logo when the window is tall enough for it, else the small one, else none
+    let mark = [(34, logo::BIG), (26, logo::SMALL)].into_iter().find(|(tall, _)| area.height >= *tall).map(|(_, grid)| grid);
+    let [_, sky, logo_area, title, hello, _, press, _] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(SKY_ROWS),
+        Constraint::Length(mark.map_or(0, |grid| logo::size(grid).1 + 1)),
+        Constraint::Length(5),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+    ])
+    .areas(area);
+    sunrise(sky, frame.buffer_mut(), rise, time);
+    if let Some(grid) = mark {
+        // one empty row between the sea and the logo
+        let below = Rect { y: logo_area.y + 1, height: logo_area.height.saturating_sub(1), ..logo_area };
+        logo::draw(grid, below, frame.buffer_mut());
+    }
+    let colours = [YELLOW, (140, 244, 120), AQUA, (110, 160, 255), (190, 130, 255)];
+    let mut rows = vec![Line::from("")];
+    rows.extend((0..4).map(|r| Line::from(FONT.iter().zip(colours).map(|(letter, c)| Span::styled(format!("{}  ", letter[r]), fg(c))).collect::<Vec<_>>())));
+    frame.render_widget(Paragraph::new(rows).centered(), title);
+    frame.render_widget(Paragraph::new("good morning, Eng.Awni").style(fg(GREY)).centered(), hello);
+    // half a second on, half off, once the sun is up
+    if rise >= 1.0 && (time * 2.0) as u32 % 2 == 0 {
+        frame.render_widget(Paragraph::new("▶ PRESS ENTER ◀").style(fg(YELLOW).bold()).centered(), press);
+    }
+}
+
+fn state_of(member: &Member, app: &App, tick: usize) -> (String, Rgb) {
+    const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    if app.ask.as_ref().is_some_and(|a| a.who == member.kind) {
+        ("● needs you".into(), YELLOW)
+    } else if let Some(since) = member.working_since {
+        (format!("{} working {}s", SPIN[tick % SPIN.len()], since.elapsed().as_secs()), AQUA)
+    } else if !member.kind.wired() {
+        ("○ not wired yet".into(), GREY)
+    } else if member.alive {
+        ("● ready".into(), GREEN)
+    } else {
+        ("○ asleep".into(), GREY)
+    }
+}
+
+fn limit_line(member: &Member, index: usize, width: usize) -> Line<'static> {
+    let Some(limit) = member.limits.get(index) else {
+        let text = if index == 0 && member.limits.is_empty() { "limits ..." } else { "" };
+        return Line::styled(text.to_string(), fg(GREY));
+    };
+    let cells = 8;
+    let full = (limit.left as usize * cells).div_ceil(100);
+    let colour = if limit.left <= 15 { RED } else if limit.left <= 40 { YELLOW } else { GREEN };
+    let mut spans = vec![
+        Span::styled(format!("{:<5}", limit.label), fg(GREY)),
+        Span::styled("▰".repeat(full), fg(colour)),
+        Span::styled("▱".repeat(cells - full), fg(GREY)),
+        Span::styled(format!(" {:>3}%", limit.left), fg(colour)),
+    ];
+    if width >= 24 {
+        spans.push(Span::styled(format!(" ↻{}", resets_in(limit.resets)), fg(GREY)));
+    }
+    Line::from(spans)
+}
+
+fn desks(frame: &mut Frame, area: Rect, app: &App, tick: usize) {
+    let columns: [Rect; 3] = Layout::horizontal([Constraint::Fill(1); 3]).areas(area);
+    for (member, column) in app.team.iter().zip(columns) {
+        let colour = if member.alive { colour_of(member.kind) } else { GREY };
+        let mut block = panel(&member.kind.name().to_uppercase(), colour);
+        if member.kind.skips_approvals() {
+            block = block.title_bottom(Line::from(tag("NO APPROVALS", RED)));
+        }
+        let inner = block.inner(column);
+        let (state, state_colour) = state_of(member, app, tick);
+        let file = member.last_file.rsplit(['\\', '/']).next().unwrap_or("-");
+        let lines = vec![
+            Line::styled(state, fg(state_colour)),
+            Line::styled(format!("{} · {}", member.kind.role(), member.model_label()), fg(WHITE)),
+            Line::styled(format!("turns {} · {file}", member.turns), fg(GREY)),
+            limit_line(member, 0, inner.width as usize),
+            limit_line(member, 1, inner.width as usize),
+        ];
+        frame.render_widget(Paragraph::new(lines).block(block), column);
+    }
+}
+
+/// For narrow windows: one line per AI with its first limit
+fn desk_rows(frame: &mut Frame, area: Rect, app: &App, tick: usize) {
+    let lines: Vec<Line> = app
+        .team
+        .iter()
+        .map(|member| {
+            let (state, state_colour) = state_of(member, app, tick);
+            let mut spans = vec![tag(format!("{:<6}", member.kind.name().to_uppercase()), colour_of(member.kind)), Span::styled(format!(" {state:<17}"), fg(state_colour))];
+            spans.extend(limit_line(member, 0, 0).spans);
+            if member.kind.skips_approvals() {
+                spans.push(Span::styled(" NO APPROVALS", fg(RED)));
+            }
+            Line::from(spans)
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn tabs(frame: &mut Frame, area: Rect, app: &App) {
+    let mut spans = vec![Span::raw(" ")];
+    for (chat, room) in app.rooms.iter().enumerate() {
+        let member = chat.checked_sub(1).map(|i| &app.team[i]);
+        let name = member.map_or("GLOBAL".into(), |m| m.kind.name().to_uppercase());
+        let colour = member.map_or(AQUA, |m| colour_of(m.kind));
+        let mark = if room.needs_you { " !" } else if room.unread { " •" } else { "" };
+        spans.push(if chat == app.chat { tag(format!("{name}{mark}"), colour) } else { Span::styled(format!(" {name}{mark} "), fg(if mark.is_empty() { GREY } else { colour })) });
+        spans.push(Span::raw("  "));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn room(frame: &mut Frame, area: Rect, app: &mut App) {
+    let block = match app.chat.checked_sub(1) {
+        None => panel("GLOBAL CHAT", AQUA),
+        Some(i) => panel(&format!("PRIVATE WITH {}", proper(app.team[i].kind).to_uppercase()), colour_of(app.team[i].kind)),
+    };
+    let inner = block.inner(area);
+    let mut rows: Vec<Line> = Vec::new();
+    for line in &app.rooms[app.chat].lines {
+        let colour = line.who.map_or(if line.label.starts_with("Eng.") { YELLOW } else { GREY }, colour_of);
+        let label = format!("{} ", line.label);
+        let indent = label.chars().count().min(inner.width as usize / 2);
+        let quiet = line.label.contains('⚙') || line.label == "·";
+        let text_style = fg(if quiet { GREY } else { WHITE });
+        // done here and not on arrival, a ** can be split between two pieces of a reply
+        let text = if line.who.is_some() && !quiet { plain(&line.text) } else { line.text.clone() };
+        for (i, row) in wrap(&text, (inner.width as usize).saturating_sub(indent)).into_iter().enumerate() {
+            let lead = if i == 0 { label.clone() } else { " ".repeat(indent) };
+            rows.push(Line::from(vec![Span::styled(lead, fg(colour).bold()), Span::styled(row, text_style)]));
+        }
+    }
+    let height = inner.height as usize;
+    app.back = app.back.min(rows.len().saturating_sub(height));
+    let end = rows.len() - app.back;
+    let shown: Vec<Line> = rows.drain(end.saturating_sub(height)..end).collect();
+    let block = if app.back > 0 { block.title_bottom(Line::from(tag("↓ more below", YELLOW)).right_aligned()) } else { block };
+    frame.render_widget(Paragraph::new(shown).block(block), area);
+}
+
+fn inbox_rows(app: &App, width: usize) -> Vec<String> {
+    app.ask.as_ref().map_or(Vec::new(), |ask| ask.details.iter().flat_map(|d| wrap(d, width)).collect())
+}
+
+fn inbox(frame: &mut Frame, area: Rect, app: &mut App) {
+    let rows = inbox_rows(app, area.width.saturating_sub(2) as usize);
+    let Some(ask) = app.ask.as_mut() else { return };
+    let block = panel("YOUR INBOX", YELLOW);
+    let height = block.inner(area).height.saturating_sub(2) as usize;
+    ask.scroll = ask.scroll.min(rows.len().saturating_sub(height));
+    ask.seen_end |= height > 0 && ask.scroll + height >= rows.len();
+    let mut lines = vec![Line::from(vec![
+        Span::styled(ask.who.name().to_uppercase(), fg(colour_of(ask.who)).bold()),
+        Span::styled(format!(" wants {}", ask.name), fg(WHITE).bold()),
+    ])];
+    lines.extend(rows.iter().skip(ask.scroll).take(height).map(|r| Line::styled(r.clone(), fg(WHITE))));
+    let mut keys = vec![if ask.seen_end { tag("y allow", GREEN) } else { tag("↓ read to the end", GREY) }, Span::raw("  "), tag("n refuse", RED)];
+    if !app.input.is_empty() {
+        keys.push(Span::styled("  Esc clears your line first", fg(YELLOW)));
+    }
+    lines.push(Line::from(keys));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn centred(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height)
+}
+
+fn overlay(frame: &mut Frame, app: &App) {
+    let (title, rows, selected, help): (String, Vec<(String, Rgb)>, usize, &str) = match &app.overlay {
+        Overlay::None => return,
+        Overlay::Team { row } => (
+            "TEAM".into(),
+            app.team
+                .iter()
+                .map(|m| {
+                    let state = if !m.kind.wired() { "not wired yet" } else if m.alive { "alive" } else { "asleep" };
+                    (format!("{:<8} {state:<14} {}", m.kind.name().to_uppercase(), m.model_label()), if m.alive { colour_of(m.kind) } else { GREY })
+                })
+                .collect(),
+            *row,
+            "↑↓ pick   space kill or wake   m model   enter start",
+        ),
+        Overlay::Models { who, row, list } => {
+            let kind = app.team[*who].kind;
+            let rows = match list {
+                None => vec![("asking for the current models...".to_string(), GREY)],
+                Some(list) => std::iter::once(("program default".to_string(), WHITE))
+                    .chain(list.iter().map(|(id, label)| (format!("{label}  ({id})"), WHITE)))
+                    .collect(),
+            };
+            (format!("{} MODELS", kind.name().to_uppercase()), rows, *row, "↑↓ pick   enter choose   esc back")
+        }
+    };
+    let area = centred(frame.area(), 70, rows.len() as u16 + 4);
+    let height = area.height.saturating_sub(4) as usize;
+    let from = (selected + 1).saturating_sub(height);
+    let mut lines: Vec<Line> = rows
+        .iter()
+        .enumerate()
+        .skip(from)
+        .take(height)
+        .map(|(i, (text, colour))| {
+            let marker = if i == selected { "▶ " } else { "  " };
+            let style = if i == selected { fg(*colour).bold().reversed() } else { fg(*colour) };
+            Line::from(vec![Span::styled(marker, fg(YELLOW)), Span::styled(text.clone(), style)])
+        })
+        .collect();
+    lines.push(Line::from(""));
+    lines.push(Line::styled(help.to_string(), fg(GREY)));
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines).block(panel(&title, YELLOW)), area);
+}
+
+pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
+    let area = frame.area();
+    let wide = area.width >= 84 && area.height >= 24;
+    let wanted = inbox_rows(app, area.width.saturating_sub(2) as usize).len() as u16 + 4;
+    let inbox_height = if app.ask.is_some() { wanted.min((area.height / 2).max(7)) } else { 0 };
+    let [head, tab_row, middle, bottom, input, hint] = Layout::vertical([
+        Constraint::Length(if wide { 8 } else { 4 }),
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(inbox_height),
+        Constraint::Length(3),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    // the small logo stays beside the header and desks, narrow windows keep the room for the desks
+    let mark_width = if app.logo && wide && area.width >= 102 { logo::size(logo::SMALL).0 + 2 } else { 0 };
+    let [mark, beside] = Layout::horizontal([Constraint::Length(mark_width), Constraint::Min(0)]).areas(head);
+    if mark_width > 0 {
+        logo::draw(logo::SMALL, mark, frame.buffer_mut());
+    }
+    let [header, top] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(beside);
+
+    let folder = app.folder.display().to_string();
+    let mut title = vec![tag("AZARO ZWAKE", YELLOW), Span::styled(" HQ ", fg(AQUA).bold())];
+    // before the folder, so a long path never pushes it off the screen
+    if app.ask.is_some() || app.rooms.iter().any(|r| r.needs_you) {
+        title.push(tag("NEED ENG.AWNI", RED));
+        title.push(Span::raw(" "));
+    }
+    title.push(Span::styled(folder, fg(GREY)));
+    frame.render_widget(Paragraph::new(Line::from(title)), header);
+    if wide { desks(frame, top, app, tick) } else { desk_rows(frame, top, app, tick) }
+    tabs(frame, tab_row, app);
+    room(frame, middle, app);
+    inbox(frame, bottom, app);
+
+    let block = panel("Eng.Awni", YELLOW);
+    let inner = block.inner(input);
+    let length = app.input.chars().count();
+    let hidden = (length + 1).saturating_sub(inner.width as usize);
+    let visible: String = app.input.chars().skip(hidden).collect();
+    frame.render_widget(Paragraph::new(visible).block(block), input);
+    if matches!(app.overlay, Overlay::None) {
+        frame.set_cursor_position(Position::new(inner.x + (length - hidden) as u16, inner.y));
+    }
+    frame.render_widget(Paragraph::new(" tab chat   ↑↓ scroll   enter send   @claude @gemini   F2 team   /limits   /new   /stop").style(fg(GREY)), hint);
+    // an AI waiting for an answer comes before any menu
+    if app.ask.is_none() {
+        overlay(frame, app);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::limits::Limit;
+    use crate::link::Event;
+    use crate::store::tests::scratch;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use serde_json::json;
+    use std::sync::mpsc::channel;
+
+    fn screen(width: u16, height: u16, app: &mut App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| draw(f, app, 0)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..height).map(|y| (0..width).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>() + "\n").collect()
+    }
+
+    #[test]
+    fn logo_stays_in_wide_windows_only() {
+        let (mut app, _rx) = App::for_test(&scratch());
+        app.logo = true;
+        assert!(screen(120, 30, &mut app).contains('▀'));
+        assert!(!screen(100, 30, &mut app).contains('▀'));
+        app.logo = false;
+        assert!(!screen(120, 30, &mut app).contains('▀'));
+    }
+
+    #[test]
+    fn chat_reads_as_plain_text_scrolls_and_warns_about_gemini() {
+        assert_eq!(plain("## Plan\n**Read** `src/a.rs` [b.rs](file:///D:/b.rs) #1 [web](https://x.y)"), "Plan\nRead src/a.rs b.rs #1 [web](https://x.y)");
+        let (mut app, _rx) = App::for_test(&scratch());
+        for i in 0..60 {
+            app.note(&format!("line {i}"));
+        }
+        let bottom = screen(120, 30, &mut app);
+        assert!(bottom.contains("line 59") && !bottom.contains("more below") && bottom.contains("NO APPROVALS"));
+        for _ in 0..3 {
+            app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        }
+        let up = screen(120, 30, &mut app);
+        assert!(!up.contains("line 59") && up.contains("line 56") && up.contains("more below"));
+    }
+
+    #[test]
+    fn press_enter_blinks_only_after_the_sun_is_up() {
+        let shows = |rise, time| {
+            let mut terminal = Terminal::new(TestBackend::new(90, 30)).unwrap();
+            terminal.draw(|f| splash(f, rise, time)).unwrap();
+            terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect::<String>().contains("PRESS ENTER")
+        };
+        assert!(!shows(0.5, 0.0) && shows(1.0, 4.0) && !shows(1.0, 4.6));
+    }
+
+    #[test]
+    fn approval_shows_whole_command_and_no_escape_codes() {
+        assert_eq!(clean("a\x1b[2Jb\rc\u{202e}d"), "a[2Jbcd");
+        let long = (1..=60).map(|i| format!("echo {i}")).collect::<Vec<_>>().join("\n");
+        assert!(details(&json!({"command": long})).iter().any(|l| l.ends_with("echo 60")));
+        assert!(details(&json!({"CommandLine": long})).iter().any(|l| l.ends_with("echo 60")));
+        let content = details(&json!({"content": long})).join("\n");
+        assert!(content.contains("(20 more lines not shown)") && !content.contains("echo 60"));
+        assert_eq!(wrap("abcdef", 4), vec!["abcd", "ef"]);
+    }
+
+    #[test]
+    fn hq_draws_at_every_size_and_long_requests_need_scrolling() {
+        let (mut app, _rx) = App::for_test(&scratch());
+        app.overlay = Overlay::Team { row: 0 };
+        app.team[0].limits = vec![Limit { label: "5h".into(), left: 40, resets: 0 }, Limit { label: "week".into(), left: 78, resets: 0 }];
+        app.pretend_turn(0, 0);
+        app.event(Kind::Claude, Event::Say("plan ready, I take theme.dart".into()));
+        for (w, h) in [(120, 34), (100, 28), (60, 20), (20, 8)] {
+            screen(w, h, &mut app);
+        }
+        app.overlay = Overlay::None;
+        let wide = screen(110, 30, &mut app);
+        assert!(wide.contains("CLAUDE") && wide.contains("40%") && wide.contains("GLOBAL CHAT") && wide.contains(" GEMINI ") && wide.contains("plan ready"));
+        println!("{wide}");
+
+        let (reply, _answer) = channel();
+        let long = (1..=60).map(|i| format!("echo {i}")).collect::<Vec<_>>().join("\n");
+        app.event(Kind::Claude, Event::Ask { name: "Bash".into(), input: json!({"command": long}), reply });
+        let asking = screen(110, 30, &mut app);
+        assert!(asking.contains("NEED ENG.AWNI") && asking.contains("read to the end") && !app.ask.as_ref().unwrap().seen_end);
+        app.ask.as_mut().unwrap().scroll = 999;
+        assert!(screen(110, 30, &mut app).contains("y allow"));
+        println!("{asking}");
+    }
+}

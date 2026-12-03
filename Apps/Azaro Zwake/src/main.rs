@@ -1,0 +1,160 @@
+// Azaro Zwake: your AI team in the terminal you are in, nothing risky without a yes
+// zwake                     opens HQ here
+// zwake --folder <path>     the right click entry uses this
+mod app;
+mod chat;
+mod claude;
+mod gemini;
+mod hq;
+mod limits;
+mod link;
+mod logo;
+mod store;
+mod team;
+
+use app::App;
+use link::Msg;
+use ratatui::DefaultTerminal;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use std::io::{BufRead, IsTerminal, Result};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn trusted(folder: &std::path::Path, data: &std::path::Path) -> bool {
+    // headless AIs skip their own "do you trust this folder" question, so we ask it
+    let own = [".claude/settings.json", ".claude/settings.local.json", ".gemini/settings.json"].iter().any(|f| folder.join(f).exists());
+    let question = match (own, store::is_unknown(folder, data)) {
+        (false, false) => return true,
+        (true, _) => "This folder has its own AI settings, they can run commands or pre approve tools. Trust them? (y/n)",
+        (false, true) => "This folder has a .zwake that Zwake did not make here, its rules and skills steer the AIs. Trust it? (y/n)",
+    };
+    println!("{question}");
+    let mut answer = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut answer);
+    matches!(answer.trim(), "y" | "yes")
+}
+
+const RISE: Duration = Duration::from_secs(4);
+
+/// The title screen, waits for enter like a game. false means Ctrl+C
+fn intro(terminal: &mut DefaultTerminal) -> Result<bool> {
+    let started = Instant::now();
+    let mut skipped = false;
+    loop {
+        let time = started.elapsed().as_secs_f32();
+        let rise = if skipped { 1.0 } else { (time / RISE.as_secs_f32()).min(1.0) };
+        terminal.draw(|f| hq::splash(f, rise, time))?;
+        if !event::poll(Duration::from_millis(100))? {
+            continue;
+        }
+        match event::read()? {
+            Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return Ok(false),
+                KeyCode::Enter if rise >= 1.0 => return Ok(true),
+                // enter during the rise only finishes it, so the screen is never skipped by accident
+                KeyCode::Enter => skipped = true,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+fn run(terminal: &mut DefaultTerminal, app: &mut App, tx: Sender<Msg>, messages: &Receiver<Msg>) -> Result<()> {
+    if std::env::var_os("NO_COLOR").is_none() && !intro(terminal)? {
+        return Ok(());
+    }
+    thread::spawn(move || {
+        while let Ok(event) = event::read() {
+            let message = match event {
+                // Windows reports releases too, counting them would type everything twice
+                Event::Key(key) if key.kind == KeyEventKind::Press => Msg::Key(key),
+                Event::Resize(..) => Msg::Redraw,
+                _ => continue,
+            };
+            if tx.send(message).is_err() {
+                break;
+            }
+        }
+    });
+    team::Kind::ALL.into_iter().for_each(|k| app.refresh_limits(k));
+
+    let mut tick = 0;
+    terminal.clear()?;
+    while !app.quit {
+        terminal.draw(|f| hq::draw(f, app, tick))?;
+        // fast only while a spinner is turning, an idle HQ wakes up once a minute
+        let wait = Duration::from_millis(if app.working() { 120 } else { 60_000 });
+        match messages.recv_timeout(wait) {
+            Ok(message) => {
+                let mut next = Some(message);
+                while let Some(message) = next {
+                    match message {
+                        Msg::Key(key) => app.key(key),
+                        Msg::From(who, event) => {
+                            let asked = matches!(event, link::Event::Ask { .. });
+                            app.event(who, event);
+                            // a request must be drawn before any waiting key can answer it
+                            if asked {
+                                break;
+                            }
+                        }
+                        Msg::Redraw => {}
+                    }
+                    next = messages.try_recv().ok();
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => tick += 1,
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [] => {}
+        // kept so older shortcuts still open
+        [here] if here == "--here" => {}
+        [flag, path] if flag == "--folder" => {
+            if let Err(e) = std::env::set_current_dir(path) {
+                eprintln!("cannot open {path}: {e}");
+                std::process::exit(1);
+            }
+        }
+        _ => {
+            eprintln!("use: zwake [--folder <path>]");
+            std::process::exit(2);
+        }
+    }
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        eprintln!("zwake needs a terminal to draw in");
+        std::process::exit(1);
+    }
+    let Ok(folder) = std::env::current_dir() else {
+        eprintln!("this folder can't be read");
+        std::process::exit(1);
+    };
+    let opened = store::data_folder().and_then(|data| if trusted(&folder, &data) { store::Store::open(&folder, &data).map(Some) } else { Ok(None) });
+    let store = match opened {
+        Ok(Some(store)) => store,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("cannot set up .zwake here: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let (tx, messages) = channel();
+    let mut app = App::new(folder, store, tx.clone());
+    let mut terminal = ratatui::init();
+    let result = run(&mut terminal, &mut app, tx, &messages);
+    ratatui::restore();
+    app.leave();
+    if let Err(e) = result {
+        eprintln!("zwake stopped: {e}");
+        std::process::exit(1);
+    }
+}
