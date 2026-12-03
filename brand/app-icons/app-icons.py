@@ -1,4 +1,4 @@
-# Run: python brand/app-icons/app-icons.py   draws terminal icon directions and a first icon idea for every Azaro app, writes brand/compare-app-icons.png
+# Run: python brand/app-icons/app-icons.py   draws terminal icon directions and a first icon idea for every Azaro app, writes brand/app-icons/compare-*.png
 import importlib.util
 from pathlib import Path
 from PIL import Image, ImageDraw
@@ -107,14 +107,6 @@ def tblack(outline=False, edge=False, italic=False, bar_shade=False):
 
 
 # One idea per app
-def code():  # italic </>
-    g = Grid(N)
-    g.line(11, 6, 3, 15, "C", w=4); g.line(3, 15, 11, 24, "c", w=4)
-    g.line(20, 6, 28, 15, "C", w=4); g.line(28, 15, 20, 24, "c", w=4)
-    g.line(19, 3, 13, 28, "Y", w=3)
-    corner(g, at=44, span=10, keep="Y")
-    return g
-
 
 def repo():  # git branch: aqua trunk with two commits, a yellow branch going off
     g = Grid(N)
@@ -182,12 +174,63 @@ def azaroify():  # equalizer bars, the last one flies off upward
     return g
 
 
+# Code directions
+def c1():  # italic </>, aqua brackets shaded on their lower half, yellow slash
+    g = Grid(N)
+    for x0, x1 in ((12, 4), (19, 27)):
+        g.line(x0, 6, x1, 15, "C", w=4); g.line(x1, 16, x0, 25, "c", w=4)
+    g.line(20, 2, 12, 29, "Y", w=3); g.line(22, 2, 14, 29, "y")
+    corner(g, at=45, span=10, keep="Yy")
+    return g
+
+
+def c2():  # Terminal 5's window with a yellow </> where the prompt was, so the two read as siblings
+    g = Grid(N)
+    rounded(g, 1, 3, 30, 29, "K")
+    g.rect(2, 3, 29, 8, "C"); g.rect(1, 4, 30, 8, "C")
+    g.line(11, 12, 6, 17, "Y", w=2); g.line(6, 17, 11, 22, "Y", w=2)
+    g.line(18, 11, 14, 24, "Y", w=2)
+    g.line(20, 12, 25, 17, "Y", w=2); g.line(25, 17, 20, 22, "Y", w=2)
+    g.dissolve(lambda x, y: x + y >= 49, lambda x, y: (x + y - 49) / 12, 1, keep="Y", push=(2, 2), red_mix=0.55)
+    return g
+
+
+def c3():  # italic { } in aqua with a yellow cursor between them
+    s = Grid(N)
+    for m in (lambda x: x, lambda x: N - 1 - x):  # left brace, then mirrored for the right one
+        for x0, y0, x1, y1 in ((8, 3, 13, 5), (7, 5, 9, 26), (4, 14, 6, 16), (8, 26, 13, 28)):
+            for y in range(y0, y1 + 1):
+                for x in range(min(m(x0), m(x1)), max(m(x0), m(x1)) + 1):
+                    s.px(x, y, "C" if y <= 15 else "c")
+    s.rect(15, 9, 16, 22, "Y")
+    # lean the whole drawing row by row around the middle, leaning each stroke on its own left the curves jagged
+    g = Grid(N)
+    for y in range(N):
+        for x in range(N):
+            if s.p[y][x] != ".":
+                g.px(x + round(K12 * (16 - y)), y, s.p[y][x])
+    corner(g, at=46, span=10, keep="Y")
+    return g
+
+
+def c4():  # editor page: aqua line number gutter, code lines in yellow and aqua, the last line still being typed
+    g = Grid(N)
+    rounded(g, 1, 2, 30, 29, "K")
+    g.rect(1, 4, 5, 27, "C"); g.rect(2, 2, 5, 29, "C"); g.rect(5, 2, 5, 29, "c")
+    for y, x0, x1, c in ((6, 8, 19, "Y"), (10, 11, 25, "C"), (14, 11, 21, "C"), (18, 14, 27, "Y"), (22, 11, 17, "C")):
+        g.rect(x0, y, x1, y + 1, c)
+    g.rect(8, 25, 9, 27, "Y")
+    g.dissolve(lambda x, y: x + y >= 46, lambda x, y: (x + y - 46) / 12, 2, keep="", push=(2, 2), red_mix=0.55)
+    return g
+
+
+CODE = [("Code", [("1 italic </>", c1), ("2 Terminal's sibling", c2), ("3 braces and a cursor", c3), ("4 editor page", c4)])]
 PDF = pi.img((Path(HERE.parent / "logo" / "pdf32.txt")).read_text(), SHAPE)
 ROWS = [("Terminal", [("1 window", t1), ("2 the prompt is the shape", t2), ("3 old screen", t3), ("4 A with a cursor bar", t4)]),
         ("Terminal, black inside", [("5 plain", tblack), ("6 aqua outline", lambda: tblack(outline=True)),
                                     ("7 aqua shaded edge", lambda: tblack(edge=True, bar_shade=True)),
                                     ("8 shaded, italic prompt", lambda: tblack(edge=True, bar_shade=True, italic=True))]),
-        ("Every app", [("PDF (done)", None), ("Code", code), ("Repo", repo), ("Tree", tree),
+        ("Every app", [("PDF (done)", None), ("Code (done)", c4), ("Repo", repo), ("Tree", tree),
                        ("Media", media), ("Video Editor", video), ("Distro", distro), ("Azaroify", azaroify)])]
 def make_sheet(ROWS, out, k=5):
   pad, lab = 20, 18
@@ -218,12 +261,13 @@ def make_sheet(ROWS, out, k=5):
           small.alpha_composite(pic, ((tile - N) // 2, 4))  # real size
           sheet.paste(small.convert("RGB"), (x, top + lab + 2 * (tile + 4)))
       top += lab + 2 * (tile + 4) + 40 + pad + 6
-  sheet.save(HERE.parent / out)
-  print("wrote", HERE.parent / out)
+  sheet.save(HERE / out)
+  print("wrote", HERE / out)
 
 
 make_sheet(ROWS, "compare-app-icons.png")
 make_sheet(ROWS[:2], "compare-terminal-icons.png", k=8)
+make_sheet(CODE, "compare-code-icons.png", k=8)
 
 
 # The picked terminal (5 plain) drawn natively at every size Windows asks for, same sizes as the PDF icon
@@ -243,22 +287,50 @@ def term_at(n):
     return g
 
 
+# The picked Code icon (4 editor page) drawn natively at the same sizes, straight into brand/logo where make-logo.py reads it
+def code_at(n):
+    rnd, s = pi.rnd, n / 32
+    g = Grid(n)
+    e = max(1, rnd(2 * s))
+    x0, x1, y0, y1 = rnd(s), n - 1 - rnd(s), rnd(2 * s), n - 1 - rnd(2 * s)
+    rounded(g, x0, y0, x1, y1, "K", r=e)
+    gw = max(3, rnd(5 * s))
+    for y in range(n):  # the gutter takes over the body's left columns, so it keeps the rounded corners
+        for x in range(x0, x0 + gw):
+            if g.p[y][x] == "K":
+                g.px(x, y, "c" if x == x0 + gw - 1 else "C")
+    h = max(1, rnd(2 * s))
+    for y, a, b, c in ((6, 8, 19, "Y"), (10, 11, 25, "C"), (14, 11, 21, "C"), (18, 14, 27, "Y"), (22, 11, 17, "C")):
+        g.rect(rnd(a * s), rnd(y * s), rnd(b * s), rnd(y * s) + h - 1, c)
+    bottom = min(rnd(27 * s), y1 - e)
+    g.rect(rnd(8 * s), min(rnd(25 * s), bottom - 1), rnd(8 * s) + h - 1, bottom, "Y")
+    at, span = rnd(46 * s), max(1, rnd(12 * s))
+    g.dissolve(lambda x, y: x + y >= at, lambda x, y: (x + y - at) / span, n, push=(e, e), red_mix=0.55)
+    return g
+
+
+def sizes_strip(folder, prefix, out):
+    strip = Image.new("RGB", (20 + sum(n * 4 + 20 for n in sizes), 2 * (48 * 4 + 20) + 80), (0x50, 0x50, 0x50))
+    x = 20
+    for n in sizes:
+        pic = img((folder / f"{prefix}{n}.txt").read_text(), SHAPE)
+        for r, bg in enumerate(((0x20, 0x20, 0x20), (0xF3, 0xF3, 0xF3))):
+            box = Image.new("RGBA", (n * 4, n * 4), bg + (255,))
+            box.alpha_composite(pic.resize((n * 4, n * 4), Image.NEAREST))
+            strip.paste(box.convert("RGB"), (x, 20 + r * (48 * 4 + 20)))
+        small = Image.new("RGBA", (n + 8, n + 8), (0x20, 0x20, 0x20, 255))
+        small.alpha_composite(pic, (4, 4))
+        strip.paste(small.convert("RGB"), (x, 2 * (48 * 4 + 20) + 10))
+        x += n * 4 + 20
+    strip.save(HERE / out)
+    print("wrote", HERE / out)
+
+
 sizes = (16, 20, 24, 30, 32, 36, 40, 48)
 for n in sizes:
-    t = term_at(n).text()
-    assert all(len(r) == n for r in t.split()) and len(t.split()) == n
-    (HERE / f"term{n}.txt").write_text(t)
-strip = Image.new("RGB", (20 + sum(n * 4 + 20 for n in sizes), 2 * (48 * 4 + 20) + 80), (0x50, 0x50, 0x50))
-x = 20
-for n in sizes:
-    pic = img((HERE / f"term{n}.txt").read_text(), SHAPE)
-    for r, bg in enumerate(((0x20, 0x20, 0x20), (0xF3, 0xF3, 0xF3))):
-        box = Image.new("RGBA", (n * 4, n * 4), bg + (255,))
-        box.alpha_composite(pic.resize((n * 4, n * 4), Image.NEAREST))
-        strip.paste(box.convert("RGB"), (x, 20 + r * (48 * 4 + 20)))
-    small = Image.new("RGBA", (n + 8, n + 8), (0x20, 0x20, 0x20, 255))
-    small.alpha_composite(pic, (4, 4))
-    strip.paste(small.convert("RGB"), (x, 2 * (48 * 4 + 20) + 10))
-    x += n * 4 + 20
-strip.save(HERE.parent / "compare-terminal-icon-sizes.png")
-print("wrote", HERE.parent / "compare-terminal-icon-sizes.png")
+    for draw, folder, prefix in ((term_at, HERE, "term"), (code_at, HERE.parent / "logo", "code")):
+        t = draw(n).text()
+        assert all(len(r) == n for r in t.split()) and len(t.split()) == n
+        (folder / f"{prefix}{n}.txt").write_text(t)
+sizes_strip(HERE, "term", "compare-terminal-icon-sizes.png")
+sizes_strip(HERE.parent / "logo", "code", "compare-code-icon-sizes.png")

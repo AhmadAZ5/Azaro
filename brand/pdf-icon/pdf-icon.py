@@ -1,4 +1,4 @@
-# Run: python brand/pdf-icon/pdf-icon.py   draws the 4 Azaro PDF icon directions at 16 and 32 px, writes their grids and brand/compare-pdf-icon.png
+# Run: python brand/pdf-icon/pdf-icon.py   draws the 4 Azaro PDF icon directions at 16 and 32 px, writes their grids and brand/pdf-icon/compare-pdf-icon.png
 import math
 import random
 from pathlib import Path
@@ -165,8 +165,8 @@ for r, (name, fn) in enumerate(DIRS):
     for i, t in enumerate(tiles):
         x = label_w + pad + i * (tile + pad)
         sheet.paste(t, (x, top) if t.width == tile else (x + (tile - t.width) // 2, top + (tile - t.height) // 2))
-sheet.save(HERE.parent / "compare-pdf-icon.png")
-print("wrote", HERE.parent / "compare-pdf-icon.png")
+sheet.save(HERE / "compare-pdf-icon.png")
+print("wrote", HERE / "compare-pdf-icon.png")
 
 
 # Round 2: shaped icons, no black box. "." is transparent here, K is black, c and y are the shade colours being tried
@@ -316,8 +316,8 @@ for r, (name, fn) in enumerate(SHAPES):
         box.alpha_composite(pics[16], (12 + 56, 140))
         box.alpha_composite(pics[32], (24 + 128 + 48, 140))
         sheet.paste(box.convert("RGB"), (x, top))
-sheet.save(HERE.parent / "compare-pdf-icon-shape.png")
-print("wrote", HERE.parent / "compare-pdf-icon-shape.png")
+sheet.save(HERE / "compare-pdf-icon-shape.png")
+print("wrote", HERE / "compare-pdf-icon-shape.png")
 
 
 # Round 3: the picked solid page (row 1 of round 2), drawn natively at every size Windows asks for so nothing is padded
@@ -378,5 +378,5 @@ for i, n in enumerate(SIZES):
     true = Image.new("RGBA", (60, 60), (0x20, 0x20, 0x20, 255))
     true.alpha_composite(pic, ((60 - n) // 2, (60 - n) // 2))
     sheet.paste(true.convert("RGB"), (x + (row_h - 60) // 2, pad + 20 + 2 * (row_h + pad)))
-sheet.save(HERE.parent / "compare-pdf-icon-sizes.png")
-print("wrote", HERE.parent / "compare-pdf-icon-sizes.png")
+sheet.save(HERE / "compare-pdf-icon-sizes.png")
+print("wrote", HERE / "compare-pdf-icon-sizes.png")

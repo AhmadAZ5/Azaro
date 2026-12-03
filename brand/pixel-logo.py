@@ -5,6 +5,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 HERE = Path(__file__).parent
+DRAFTS = HERE / "logo-drafts"
 YELLOW, AQUA, BLACK, WHITE = (0xFF, 0xF6, 0x01), (0x00, 0xF1, 0xE7), (0, 0, 0), (255, 255, 255)
 RED = (0xFF, 0x4D, 0x5E)  # app palette red, see palette.md
 VX, VY, VW, VH = 130, 60, 1230, 500  # viewBox of logo-k3-kufi.svg
@@ -173,7 +174,7 @@ def save_big(g, name):
     k = math.ceil(1230 / g.width)
     big = g.resize((g.width * k, g.height * k), Image.NEAREST)
     assert colours(big) <= {YELLOW, AQUA, BLACK, RED}, f"{name}: off-palette pixels"
-    big.save(HERE / name)
+    big.save(DRAFTS / name)
 
 
 def sheet(rows, name):
@@ -203,7 +204,7 @@ def sheet(rows, name):
         wp.paste(mb, ((WW - mb.width) // 2, (wp.height - mb.height) // 2))
         ImageDraw.Draw(wp).rectangle((0, 0, WW - 1, wp.height - 1), outline=BLACK)
         out.paste(wp, (PAD * 2 + BW, top + 36 + (ph - wp.height) // 2))
-    out.save(HERE / name)
+    out.save(DRAFTS / name)
 
 
 
@@ -281,7 +282,7 @@ def main():
     print("wrote logo-px-*.png, logo-px96-cyber-*.png, compare-pixel.png and compare-cyber.png")
 
 
-    rows = [("0- cyber 6, dissolve", Image.open(HERE / "logo-px96-cyber-6.png").resize((96, 39), Image.NEAREST))]
+    rows = [("0- cyber 6, dissolve", Image.open(DRAFTS / "logo-px96-cyber-6.png").resize((96, 39), Image.NEAREST))]
     for i, (label, kw) in enumerate(DISSOLVES.items(), 1):
         g = pixel_grid(96, bar=False)
         dissolve(g, **kw)
@@ -291,7 +292,7 @@ def main():
     sheet([rows[2], rows[4], rows[3], rows[5]], "compare-curvy.png")
     print("wrote logo-px96-dissolve-*.png and compare-dissolve.png")
 
-    rows = [("5- red dissolve, curvy line, heavier", Image.open(HERE / "logo-px96-dissolve-5.png").resize((96, 39), Image.NEAREST))]
+    rows = [("5- red dissolve, curvy line, heavier", Image.open(DRAFTS / "logo-px96-dissolve-5.png").resize((96, 39), Image.NEAREST))]
     for i, (label, shape) in enumerate(ITALICS.items(), 1):
         g = pixel_grid(96, bar=False, shape=shape)
         dissolve(g, **DISSOLVES["curvy line, heavier"])
@@ -303,7 +304,7 @@ def main():
     g = pixel_grid(96, bar=False, shape=ITALICS["italic"])
     dissolve(g, **DISSOLVES["line"])
     save_big(g, "logo-px96-italic-4.png")
-    sheet([("dissolve 2- red dissolve, line", Image.open(HERE / "logo-px96-dissolve-2.png").resize((96, 39), Image.NEAREST)),
+    sheet([("dissolve 2- red dissolve, line", Image.open(DRAFTS / "logo-px96-dissolve-2.png").resize((96, 39), Image.NEAREST)),
            ("italic 1- italic, curvy line, heavier dissolve", rows[1][1]),
            ("italic 4- italic, red dissolve, line", g)], "compare-final.png")
     print("wrote logo-px96-italic-*.png and compare-italic.png")
@@ -327,7 +328,7 @@ def main():
         out.paste(img.resize((S * k, S * k), Image.NEAREST), (PAD + c * (CELL + PAD), top + 36))
         out.paste(img, (PAD + 4 * (CELL + PAD) + c * 60, top + 36))  # true size
         assert colours(img) <= {YELLOW, AQUA, BLACK}
-    out.save(HERE / "compare-az.png")
+    out.save(DRAFTS / "compare-az.png")
     print("wrote compare-az.png")
 
 

@@ -9,11 +9,11 @@ Black is the main background for both colours. On white, use the black logo
 
 Don't use either colour for text or thin lines on white. Yellow against aqua is about 1.25:1, so don't rely on those two alone to tell things apart
 
-Logo status: the logo is pixel art made from k3 kufi: italic AZ, kufi aro, red dissolve with a thin line (italic 4 in `compare-final.png`). Every size and file type is in `brand/logo`. No dot above the Z
+Logo status: the logo is pixel art made from k3 kufi: italic AZ, kufi aro, red dissolve with a thin line (italic 4 in `logo-drafts/compare-final.png`). Every size and file type is in `brand/logo`. No dot above the Z
 
 Red `#FF4D5E` is used in the logo only for the dissolve pixels
 
-Shaped app icons also use two shades for edges and shadows: dark aqua `#00A8A2` and dark yellow `#D9A400`. Icons only, never text
+Shaped app icons also use two shades for edges and shadows: dark aqua `#00A8A2` and dark yellow `#D9A400`. Icons only, never text. The Files icon bevel adds light yellow `#FFFB8F` and darker yellow `#A87B00`
 
 ## App and terminal palette
 

@@ -2,7 +2,7 @@
 import importlib.util
 import json
 from pathlib import Path
-from PIL import Image
+from PIL import Image, ImageFilter
 
 HERE = Path(__file__).parent
 spec = importlib.util.spec_from_file_location("pixel_logo", HERE.parent / "pixel-logo.py")
@@ -11,6 +11,7 @@ spec.loader.exec_module(pl)
 BLACK, YELLOW, AQUA, RED, WHITE = pl.BLACK, pl.YELLOW, pl.AQUA, pl.RED, pl.WHITE
 BLUE = (0x4D, 0x9D, 0xFF)  # app palette blue, takes the red's place in the black on white logo
 AQUA_SHADE, YELLOW_SHADE = (0x00, 0xA8, 0xA2), (0xD9, 0xA4, 0x00)  # edges and shadows of the shaped app icons
+YELLOW_LIGHT, YELLOW_DARK = (0xFF, 0xFB, 0x8F), (0xA8, 0x7B, 0x00)  # bevel of the Files icon
 CLEAR = (0, 0, 0, 0)
 
 # The three masters, all straight from the logo you picked (compare-final.png, italic 4)
@@ -22,9 +23,9 @@ AZ_DISSOLVE = pl.az_only(WORD)                   # AZ with the red dissolve, for
 
 
 def grid(name, bg=BLACK):
-    """Hand placed pixel map: . background, K black, Y yellow, C aqua, R red, y and c their shades"""
+    """Hand placed pixel map: . background, K black, Y yellow, C aqua, R red, y and c their shades, L light and d dark yellow"""
     rows = (HERE / name).read_text().split()
-    pal = {".": bg, "K": BLACK, "Y": YELLOW, "C": AQUA, "R": RED, "y": YELLOW_SHADE, "c": AQUA_SHADE}
+    pal = {".": bg, "K": BLACK, "Y": YELLOW, "C": AQUA, "R": RED, "y": YELLOW_SHADE, "c": AQUA_SHADE, "L": YELLOW_LIGHT, "d": YELLOW_DARK}
     if bg == CLEAR:
         pal = {k: c if len(c) == 4 else c + (255,) for k, c in pal.items()}
     out = Image.new("RGBA" if bg == CLEAR else "RGB", (len(rows[0]), len(rows)))
@@ -35,10 +36,10 @@ def grid(name, bg=BLACK):
 
 
 FAV16 = grid("fav16.txt")  # hand placed 16 px AZ, auto drawing is mush at this size
-# Azaro PDF, shaped with no box around it so it has a silhouette like other apps (row 1 in brand/compare-pdf-icon-shape.png).
+# Azaro PDF, shaped with no box around it so it has a silhouette like other apps (row 1 in brand/pdf-icon/compare-pdf-icon-shape.png).
 # Brand spots (folder, favicon, social) stay on black
-APPS = {app: {int(p.stem[len(app):]): grid(p.name, CLEAR) for p in HERE.glob(f"{app}[0-9]*.txt")}  # <app><size>.txt
-        for app in ("pdf", "term")}  # pdf drawn by brand/pdf-icon/pdf-icon.py, term by brand/app-icons/app-icons.py
+APPS = {app: {int(p.stem[len(app):]): grid(p.relative_to(HERE), CLEAR) for p in (HERE / where).glob(f"{app}[0-9]*.txt")}  # <app><size>.txt
+        for app, where in (("pdf", "."), ("term", "."), ("code", "."), ("files", "apps/files"))}  # pdf drawn by brand/pdf-icon/pdf-icon.py, term and code by brand/app-icons/app-icons.py, files by files-icons.py
 
 
 def scale(img, k):
@@ -60,6 +61,34 @@ def icon(S, src=AZ):
     if S < 64:
         return pl.az_native(S)  # below 64 the AZ is redrawn at that size: shrinking pixel art blurs it
     return fit(src, S, S)
+
+
+def ringed(img):
+    """1 px black outline around the shape, so yellow still reads on a white Explorer. The canvas grows 1 px each side"""
+    out = Image.new("RGBA", (img.width + 2, img.height + 2), CLEAR)
+    shape = Image.new("RGBA", out.size, CLEAR)
+    shape.alpha_composite(img, (1, 1))
+    out.paste(BLACK + (255,), mask=shape.getchannel("A").filter(ImageFilter.MaxFilter(3)))
+    out.alpha_composite(shape)
+    return out
+
+
+def folder_icon(S):
+    """AZ with no box, as wide as the square: 16 hand placed, 24 to 48 redrawn, 64 and up a 64 px AZ scaled"""
+    if S == 16:
+        return grid("fav16.txt", CLEAR)  # already full width, a ring would eat the letters
+    w = (S if S < 64 else 64) - 2
+    W = round(w * pl.VW / 720)
+    while (az := pl.az_only(pl.pixel_grid(W, bar=False, shape=pl.ITALICS["italic"]))).width > w:
+        W -= 1
+    a = az.convert("RGBA")
+    a.putdata([CLEAR if c[:3] == BLACK else c for c in a.get_flattened_data()])
+    a = ringed(a)
+    if S >= 64:  # the 96 master fits 256 only at 2x (192 wide), a 64 wide AZ fills it at 4x
+        a = scale(a, S // 64)
+    out = Image.new("RGBA", (S, S), CLEAR)
+    out.alpha_composite(a, ((S - a.width) // 2, (S - a.height) // 2))
+    return out
 
 
 def app_icon(app, S):
@@ -97,7 +126,7 @@ def save(img, rel):
     if rel.startswith("bw/"):
         allowed = {WHITE, BLACK, BLUE}
     elif img.mode == "RGB" or shaped:
-        allowed = {BLACK, YELLOW, AQUA, RED} | ({AQUA_SHADE, YELLOW_SHADE} if shaped else set())
+        allowed = {BLACK, YELLOW, AQUA, RED} | ({AQUA_SHADE, YELLOW_SHADE, YELLOW_LIGHT, YELLOW_DARK} if shaped else set())
     else:
         allowed = {(0, 0, 0, 0), (0, 0, 0, 255), (255, 255, 255, 0), (255, 255, 255, 255)}
     if shaped:
@@ -108,12 +137,12 @@ def save(img, rel):
         save(bw(img), "bw/" + rel)
 
 
-def save_ico(rel, sizes, black_on_white=False, draw=icon):
+def save_ico(rel, sizes, black_on_white=False, draw=icon, twin=bw):
     if not black_on_white:
-        save_ico("bw/" + rel, sizes, True, draw)
+        save_ico("bw/" + rel, sizes, True, draw, twin)
     p = HERE / rel
     p.parent.mkdir(parents=True, exist_ok=True)
-    imgs = [bw(draw(S)) if black_on_white else draw(S) for S in sizes]
+    imgs = [twin(draw(S)) if black_on_white else draw(S) for S in sizes]
     imgs[-1].save(p, sizes=[(S, S) for S in sizes], append_images=imgs[:-1])
     with Image.open(p) as ico:  # every size must be our own pixels, not one big image resampled by Pillow
         assert sorted(ico.info["sizes"]) == [(S, S) for S in sizes], f"{rel}: sizes {ico.info['sizes']}"
@@ -168,13 +197,13 @@ for S in (16, 22, 24, 32, 48, 64, 128, 256, 512):
     save(icon(S), f"app/hicolor/{S}x{S}/apps/azaro.png")
 
 # App icons, each in apps/<folder>/azaro-<folder>.ico
-for app, folder in (("pdf", "pdf"), ("term", "terminal")):
+for app, folder in (("pdf", "pdf"), ("term", "terminal"), ("code", "code"), ("files", "files")):
     save_ico(f"apps/{folder}/azaro-{folder}.ico", [16, 20, 24, 30, 32, 36, 40, 48, 64, 128, 256], draw=lambda S: app_icon(app, S))
     for S in (16, 22, 24, 32, 48, 64, 128, 256, 512):
         save(app_icon(app, S), f"apps/{folder}/hicolor/{S}x{S}/apps/azaro-{folder}.png")
 
 # Windows folder icon
-save_ico("folder/folder.ico", [16, 24, 32, 48, 64, 128, 256])
+save_ico("folder/folder.ico", [16, 24, 32, 48, 64, 128, 256], draw=folder_icon, twin=lambda img: ink(img, BLACK))
 for folder in ("folder", "bw/folder"):
     (HERE / folder / "desktop.ini").write_text("[.ShellClassInfo]\r\nIconResource=folder.ico,0\r\n")
 
