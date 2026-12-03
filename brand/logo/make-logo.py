@@ -11,7 +11,8 @@ spec.loader.exec_module(pl)
 BLACK, YELLOW, AQUA, RED, WHITE = pl.BLACK, pl.YELLOW, pl.AQUA, pl.RED, pl.WHITE
 BLUE = (0x4D, 0x9D, 0xFF)  # app palette blue, takes the red's place in the black on white logo
 AQUA_SHADE, YELLOW_SHADE = (0x00, 0xA8, 0xA2), (0xD9, 0xA4, 0x00)  # edges and shadows of the shaped app icons
-YELLOW_LIGHT, YELLOW_DARK = (0xFF, 0xFB, 0x8F), (0xA8, 0x7B, 0x00)  # bevel of the Files icon
+YELLOW_LIGHT, YELLOW_DARK = (0xFF, 0xFB, 0x8F), (0xA8, 0x7B, 0x00)  # bevel of the Files and Reader icons
+AQUA_LIGHT, AQUA_DARK = (0xA0, 0xFF, 0xF9), (0x00, 0x70, 0x6C)  # depth of the Reader icon
 CLEAR = (0, 0, 0, 0)
 
 # The three masters, all straight from the logo you picked (compare-final.png, italic 4)
@@ -23,9 +24,9 @@ AZ_DISSOLVE = pl.az_only(WORD)                   # AZ with the red dissolve, for
 
 
 def grid(name, bg=BLACK):
-    """Hand placed pixel map: . background, K black, Y yellow, C aqua, R red, y and c their shades, L light and d dark yellow"""
+    """Hand placed pixel map: . background, K black, Y yellow, C aqua, R red, y and c their shades, L light and d dark yellow, A light and e dark aqua"""
     rows = (HERE / name).read_text().split()
-    pal = {".": bg, "K": BLACK, "Y": YELLOW, "C": AQUA, "R": RED, "y": YELLOW_SHADE, "c": AQUA_SHADE, "L": YELLOW_LIGHT, "d": YELLOW_DARK}
+    pal = {".": bg, "K": BLACK, "Y": YELLOW, "C": AQUA, "R": RED, "y": YELLOW_SHADE, "c": AQUA_SHADE, "L": YELLOW_LIGHT, "d": YELLOW_DARK, "A": AQUA_LIGHT, "e": AQUA_DARK}
     if bg == CLEAR:
         pal = {k: c if len(c) == 4 else c + (255,) for k, c in pal.items()}
     out = Image.new("RGBA" if bg == CLEAR else "RGB", (len(rows[0]), len(rows)))
@@ -126,7 +127,7 @@ def save(img, rel):
     if rel.startswith("bw/"):
         allowed = {WHITE, BLACK, BLUE}
     elif img.mode == "RGB" or shaped:
-        allowed = {BLACK, YELLOW, AQUA, RED} | ({AQUA_SHADE, YELLOW_SHADE, YELLOW_LIGHT, YELLOW_DARK} if shaped else set())
+        allowed = {BLACK, YELLOW, AQUA, RED} | ({AQUA_SHADE, YELLOW_SHADE, YELLOW_LIGHT, YELLOW_DARK, AQUA_LIGHT, AQUA_DARK} if shaped else set())
     else:
         allowed = {(0, 0, 0, 0), (0, 0, 0, 255), (255, 255, 255, 0), (255, 255, 255, 255)}
     if shaped:
@@ -201,6 +202,19 @@ for app, folder in (("pdf", "pdf"), ("term", "terminal"), ("code", "code"), ("fi
     save_ico(f"apps/{folder}/azaro-{folder}.ico", [16, 20, 24, 30, 32, 36, 40, 48, 64, 128, 256], draw=lambda S: app_icon(app, S))
     for S in (16, 22, 24, 32, 48, 64, 128, 256, 512):
         save(app_icon(app, S), f"apps/{folder}/hicolor/{S}x{S}/apps/azaro-{folder}.png")
+
+# Black on white has no shades, so the Reader twin is made from its flat grids, not from the shaded ones
+FLAT_PDF = {int(p.stem[4:]): grid(p, CLEAR) for p in (HERE.parent / "pdf-icon").glob("page[0-9]*.txt")}
+
+
+def flat_pdf(S):
+    n = S if S in FLAT_PDF else max((n for n in FLAT_PDF if S % n == 0), default=None) or max(n for n in FLAT_PDF if n <= S)
+    return fit(FLAT_PDF[n], S, S, fill=1)
+
+
+save_ico("bw/apps/pdf/azaro-pdf.ico", [16, 20, 24, 30, 32, 36, 40, 48, 64, 128, 256], True, draw=flat_pdf)
+for S in (16, 22, 24, 32, 48, 64, 128, 256, 512):
+    save(bw(flat_pdf(S)), f"bw/apps/pdf/hicolor/{S}x{S}/apps/azaro-pdf.png")
 
 # Windows folder icon
 save_ico("folder/folder.ico", [16, 24, 32, 48, 64, 128, 256], draw=folder_icon, twin=lambda img: ink(img, BLACK))

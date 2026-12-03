@@ -28,4 +28,4 @@ Rules
 
 3- 16 px is hand placed in `fav16.txt`, 22 to 48 px are redrawn at their size, 64 px and up are the 96 px logo scaled. The folder icon has no box and a black outline, its 64 px and up are a 64 px AZ scaled so it fills the width
 
-4- app icons are shaped, no box behind them: grids on a clear background, one per size Windows asks for (`pdf16.txt` to `pdf48.txt` drawn by `brand/pdf-icon/pdf-icon.py`, `term16.txt` to `term48.txt` and `code16.txt` to `code48.txt` drawn by `brand/app-icons/app-icons.py`, `apps/files/files16.txt` to `files48.txt` by `brand/app-icons/files-icons.py`), bigger sizes are scaled by whole numbers
+4- app icons are shaped, no box behind them: grids on a clear background, one per size Windows asks for (`pdf16.txt` to `pdf48.txt` drawn flat by `brand/pdf-icon/pdf-icon.py` then shaded by `brand/pdf-icon/pdf-depth.py`, `term16.txt` to `term48.txt` and `code16.txt` to `code48.txt` drawn by `brand/app-icons/app-icons.py`, `apps/files/files16.txt` to `files48.txt` by `brand/app-icons/files-icons.py`), bigger sizes are scaled by whole numbers
