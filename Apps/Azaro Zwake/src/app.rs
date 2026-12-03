@@ -19,7 +19,9 @@ use std::time::{Duration, Instant, SystemTime};
 const GLOBAL: &str = "global";
 
 const HELP: &str = "TEAM
-/add name [model]   new teammate
+Zwake opens empty
+/add name [model]   new teammate, or one you had here back with their memory
+/resume   everyone from before, their groups and the old chat
 /remove name   take one off
 /model [name] [model]   change a model
 /mute /ban /promote name   again undoes, ♛ is your right hand
@@ -106,6 +108,11 @@ pub struct App {
     pub folder: PathBuf,
     pub team: Vec<Member>,
     pub groups: Vec<Group>,
+    /// had here before and not removed. They stay in settings.json so their memory survives an empty start
+    parked: Vec<Member>,
+    parked_groups: Vec<Group>,
+    /// how long the global chat was when HQ opened
+    opened_at: usize,
     pub rooms: Vec<Room>,
     /// the tab on screen
     pub chat: usize,
@@ -183,24 +190,22 @@ fn open_page(path: &Path) {
 
 impl App {
     pub fn new(folder: PathBuf, store: Store, tx: Sender<Msg>) -> Self {
-        let team = store.team();
-        let mut groups = store.groups();
-        groups.retain_mut(|g| {
-            g.members.retain(|m| team::find(&team, m).is_some());
-            team::find(&team, &g.lead).is_some()
-        });
-        let names = std::iter::once(GLOBAL.to_string()).chain(team.iter().map(|m| m.name.clone())).chain(groups.iter().map(|g| format!("groups/{}", g.name)));
-        let rooms = names.map(|name| Self::load_room(&store, &team, &name)).collect();
+        let parked = store.team();
+        let parked_groups = store.groups();
+        let opened_at = store.history(GLOBAL).len();
         let options = store.options();
         let mut app = Self {
             folder,
-            team,
-            groups,
-            rooms,
+            team: Vec::new(),
+            groups: Vec::new(),
+            parked,
+            parked_groups,
+            opened_at,
+            rooms: vec![Room::default()],
             chat: 0,
             input: String::new(),
             ask: None,
-            overlay: Overlay::Team { row: 0 },
+            overlay: Overlay::None,
             options,
             back: 0,
             quit: false,
@@ -216,7 +221,9 @@ impl App {
             #[cfg(test)]
             offline: false,
         };
-        app.note("good morning, Eng.Awni. Everyone alive answers here, tab for a private chat, F2 team, /help");
+        let before: Vec<&str> = app.parked.iter().map(|m| m.name.as_str()).collect();
+        let hint = if before.is_empty() { String::new() } else { format!(", or /resume for {}", before.join(", ")) };
+        app.note(&format!("good morning, Eng.Awni. Nobody is here yet: /add name model{hint}. /help lists everything"));
         app
     }
 
@@ -542,8 +549,7 @@ impl App {
                 self.groups.len() - 1
             }
         };
-        let result = self.store.save_groups(&self.groups);
-        self.written(result);
+        self.save_groups();
         let chat = 1 + self.team.len() + g;
         self.show_chat(chat);
         let entry = Entry { name: YOU.into(), text: format!("go. The approved plan:\n{plan}") };
@@ -631,6 +637,45 @@ impl App {
         at
     }
 
+    /// Puts a parked teammate back on the screen with the memory they had
+    fn bring_back(&mut self, mut member: Member) {
+        if self.team.iter().any(|m| m.promoted) {
+            member.promoted = false;
+        }
+        let kind = member.kind;
+        member.limits = self.team.iter().find(|m| m.kind == kind).map_or(Vec::new(), |m| m.limits.clone());
+        self.insert_member(member);
+    }
+
+    fn resume(&mut self) {
+        if self.turn.is_some() {
+            return self.note("someone is still working, Esc stops them");
+        }
+        if self.parked.is_empty() && self.parked_groups.is_empty() {
+            return self.note("nobody to bring back, /add name model");
+        }
+        let mut names = Vec::new();
+        for member in std::mem::take(&mut self.parked) {
+            names.push(member.name.clone());
+            let kind = member.kind;
+            self.bring_back(member);
+            self.refresh_limits(kind);
+        }
+        for mut group in std::mem::take(&mut self.parked_groups) {
+            group.members.retain(|m| team::find(&self.team, m).is_some());
+            // a group made again since opening wins over the old one
+            if team::find(&self.team, &group.lead).is_some() && !self.groups.iter().any(|g| g.name == group.name) {
+                self.rooms.push(Self::load_room(&self.store, &self.team, &format!("groups/{}", group.name)));
+                self.groups.push(group);
+            }
+        }
+        self.rooms[0] = Self::load_room(&self.store, &self.team, GLOBAL);
+        self.opened_at = 0;
+        self.save();
+        self.show_chat(0);
+        self.note(&format!("back: {}", names.join(", ")));
+    }
+
     fn add(&mut self, name: &str, model: Option<&str>) {
         let name = name.to_lowercase();
         if !team::valid_name(&name) {
@@ -639,8 +684,26 @@ impl App {
         if team::find(&self.team, &name).is_some() {
             return self.note(&format!("{name} is already on the team"));
         }
-        let model = model.map(String::from).or_else(|| Some(self.options.new_model.clone())).filter(|m| !m.is_empty());
-        let kind = model.as_deref().map_or(Kind::Claude, Kind::of_model);
+        if let Some(at) = team::find(&self.parked, &name) {
+            if model.is_some_and(|m| Kind::of_model(m) != self.parked[at].kind) {
+                return self.note(&format!("{name} runs on another program, /add them without a model or pick a new name"));
+            }
+            let mut member = self.parked.remove(at);
+            member.alive = !member.banned;
+            if let Some(id) = model {
+                member.model = Some(id.to_string());
+            }
+            let kind = member.kind;
+            self.bring_back(member);
+            self.save();
+            self.refresh_limits(kind);
+            return self.note(&format!("{} is back with their memory", display(&name)));
+        }
+        // "claude" and "gemini" say which program by themselves
+        let program = Kind::ALL.into_iter().find(|k| k.name() == name);
+        let fallback = Some(self.options.new_model.clone()).filter(|m| program.is_none() && !m.is_empty());
+        let model = model.map(String::from).or(fallback);
+        let kind = model.as_deref().map(Kind::of_model).or(program).unwrap_or(Kind::Claude);
         if !kind.wired() {
             return self.note("codex is not wired yet");
         }
@@ -648,35 +711,43 @@ impl App {
         member.alive = true;
         member.model = model;
         member.limits = self.team.iter().find(|m| m.kind == kind).map_or(Vec::new(), |m| m.limits.clone());
+        // someone new reads the global chat from when you opened Zwake, not older days
+        member.talks.entry(GLOBAL.into()).or_default().seen = self.opened_at;
         let label = member.model_label().to_string();
         self.insert_member(member);
         self.save();
+        self.refresh_limits(kind);
         self.note(&format!("{} joined on {label}. @{name} to give them a job", display(&name)));
     }
 
     fn close_group(&mut self, g: usize) {
         let chat = 1 + self.team.len() + g;
-        self.groups.remove(g);
+        let closed = self.groups.remove(g);
+        self.parked_groups.retain(|old| old.name != closed.name);
         self.rooms.remove(chat);
         if self.chat >= chat {
             self.show_chat(0);
         }
-        let result = self.store.save_groups(&self.groups);
+        self.save_groups();
+    }
+
+    fn save_groups(&mut self) {
+        let mut all = self.groups.clone();
+        all.extend(self.parked_groups.iter().filter(|old| !self.groups.iter().any(|g| g.name == old.name)).cloned());
+        let result = self.store.save_groups(&all);
         self.written(result);
     }
 
     fn remove(&mut self, index: usize) {
-        if self.team[index].built_in() {
-            return self.note("claude, gemini and codex stay, kill them in F2 instead");
-        }
         self.leave_member(index);
         let name = self.team[index].name.clone();
         while let Some(g) = self.groups.iter().position(|g| g.lead == name) {
             self.close_group(g);
         }
         self.groups.iter_mut().for_each(|g| g.members.retain(|m| *m != name));
-        let result = self.store.save_groups(&self.groups);
-        self.written(result);
+        self.parked_groups.retain(|g| g.lead != name);
+        self.parked_groups.iter_mut().for_each(|g| g.members.retain(|m| *m != name));
+        self.save_groups();
         let result = self.store.forget(&name);
         self.written(result);
         self.team.remove(index);
@@ -712,7 +783,7 @@ impl App {
                 self.team[index].alive = !now && self.team[index].kind.wired();
             }
             _ => {
-                self.team.iter_mut().for_each(|m| m.promoted = false);
+                self.team.iter_mut().chain(&mut self.parked).for_each(|m| m.promoted = false);
                 self.team[index].promoted = now;
             }
         }
@@ -852,8 +923,8 @@ impl App {
             return self.note("someone is still working, Esc stops them");
         }
         let able = |m: &Member| m.alive && !m.muted && !m.is_doctor() && m.kind.wired();
-        let Some(index) = self.team.iter().position(|m| able(m) && m.promoted).or_else(|| self.team.iter().position(|m| able(m) && m.name == "claude")) else {
-            return self.note("nobody to do it, promote someone or wake Claude in F2");
+        let Some(index) = self.team.iter().position(|m| able(m) && m.promoted).or_else(|| self.team.iter().position(|m| able(m) && m.kind == Kind::Claude)) else {
+            return self.note("nobody to do it, /add a Claude or /promote someone");
         };
         let chat = index + 1;
         self.show_chat(chat);
@@ -976,6 +1047,7 @@ impl App {
         match word {
             "/quit" | "/stop" => self.quit = true,
             "/kill" => self.kill(args.first().copied()),
+            "/resume" => self.resume(),
             "/team" => self.overlay = Overlay::Team { row: 0 },
             "/settings" => self.overlay = Overlay::Settings { row: 0 },
             "/new" => self.fresh(),
@@ -1101,12 +1173,13 @@ impl App {
     }
 
     fn save(&mut self) {
-        let result = self.store.save_team(&self.team);
+        let result = self.store.save_team(self.team.iter().chain(&self.parked));
         self.written(result);
     }
 
     fn overlay_key(&mut self, code: KeyCode) {
-        let last = self.members() - 1;
+        let empty = self.members() == 0;
+        let last = self.members().saturating_sub(1);
         match &mut self.overlay {
             Overlay::None => {}
             Overlay::Confirm { scroll, seen_end, .. } => match code {
@@ -1125,6 +1198,8 @@ impl App {
                 }
                 _ => {}
             },
+            // an empty team box only closes or adds
+            Overlay::Team { .. } if empty && !matches!(code, KeyCode::Char('a') | KeyCode::Enter | KeyCode::Esc | KeyCode::F(2)) => {}
             Overlay::Team { row } => {
                 let at = (*row).min(last);
                 match code {
@@ -1385,6 +1460,10 @@ impl App {
         app.options.ping = false;
         app.options.sound = false;
         app.offline = true;
+        if app.parked.is_empty() {
+            app.parked = team::starters();
+        }
+        app.resume();
         (app, rx)
     }
 
@@ -1572,8 +1651,49 @@ mod tests {
         type_line(&mut app, "/model z haiku");
         type_line(&mut app, "/remove sara");
         type_line(&mut app, "/remove claude");
-        assert!(app.members() == 4 && app.rooms.len() == 5);
+        assert!(app.members() == 2 && app.rooms.len() == 3, "claude can be removed too, codex is not saved");
         assert_eq!(app.team[team::find(&app.team, "z").unwrap()].model.as_deref(), Some("haiku"));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn opens_empty_and_brings_people_back_only_when_asked() {
+        let folder = scratch();
+        let open = || {
+            let (tx, _rx) = channel();
+            let mut app = App::new(folder.clone(), Store::open(&folder, &folder.join("test-data")).unwrap(), tx);
+            app.offline = true;
+            app.options.ping = false;
+            app.options.sound = false;
+            app
+        };
+        let mut app = open();
+        assert!(app.team.is_empty() && app.rooms.len() == 1 && matches!(app.overlay, Overlay::None));
+        type_line(&mut app, "hi");
+        assert!(working(&app).is_none() && app.rooms[0].lines.last().unwrap().text.contains("/resume"));
+        app.key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+        press(&mut app, ' ');
+        press(&mut app, 'x');
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        type_line(&mut app, "/add claude");
+        type_line(&mut app, "/add gemini");
+        type_line(&mut app, "/add sara haiku");
+        type_line(&mut app, "/promote sara");
+        assert!(app.team[team::find(&app.team, "gemini").unwrap()].kind == Kind::Gemini);
+        type_line(&mut app, "@sara remember this");
+        app.event("sara", Event::Session { id: "s1".into(), model: "haiku".into() });
+        reply(&mut app, "sara", "ok");
+        app.leave();
+
+        let mut app = open();
+        assert!(app.team.is_empty() && app.rooms[0].lines.len() == 1, "a clean screen again");
+        type_line(&mut app, "/add sara");
+        let sara = &app.team[0];
+        assert!(sara.alive && sara.promoted && sara.model.as_deref() == Some("haiku") && sara.talks["global"].session.as_deref() == Some("s1"));
+        type_line(&mut app, "/add newbie");
+        assert!(app.team[1].talks["global"].seen > 0, "older days are not handed to someone new");
+        type_line(&mut app, "/resume");
+        assert!(app.members() == 4 && app.rooms[0].lines.iter().any(|l| l.text == "remember this"));
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -1633,6 +1753,7 @@ mod tests {
         let start = || {
             let (mut app, rx) = App::for_test(&folder);
             app.offline = false;
+            // codex is not saved, so a second start has only the two that ran
             app.team[0].model = Some("haiku".into());
             app.team[1].alive = true;
             app.team[1].model = Some("gemini-4-hydrogen-low".into());

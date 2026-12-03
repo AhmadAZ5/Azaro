@@ -261,6 +261,11 @@ fn ring_of(member: &Member, app: &App) -> Option<Rgb> {
 /// A desk narrower than this can't show its limits
 const DESK: u16 = 24;
 
+fn nobody(frame: &mut Frame, area: Rect) {
+    let lines = vec![Line::from(""), Line::styled(" nobody is here yet", fg(GREY)), Line::styled(" /add name model   or   /resume", fg(YELLOW))];
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
 fn desks(frame: &mut Frame, area: Rect, app: &App, tick: usize) {
     let columns = Layout::horizontal(vec![Constraint::Fill(1); app.members()]).split(area);
     for (member, &column) in app.team.iter().filter(|m| !m.is_doctor()).zip(columns.iter()) {
@@ -447,7 +452,7 @@ fn overlay(frame: &mut Frame, app: &mut App) {
                     (format!("{name:<12} {state:<14} {}", m.model_label()), if m.alive { colour_of(m.kind) } else { GREY })
                 })
                 .collect(),
-            (*row).min(app.members() - 1),
+            (*row).min(app.members().saturating_sub(1)),
             "space wake  m model  p ♛  u mute  b ban  a add  x remove  enter ok",
         ),
         Overlay::Settings { row } => ("SETTINGS".into(), (0..options::ROWS).map(|i| (app.options.label(i), WHITE)).collect(), *row, "↑↓ pick   space change   esc close"),
@@ -518,7 +523,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
     }
     title.push(Span::styled(folder, fg(GREY)));
     frame.render_widget(Paragraph::new(Line::from(title)), header);
-    if roomy { desks(frame, top, app, tick) } else { desk_rows(frame, top, app, tick) }
+    if team == 0 { nobody(frame, top) } else if roomy { desks(frame, top, app, tick) } else { desk_rows(frame, top, app, tick) }
     tabs(frame, tab_row, app);
     room(frame, middle, app);
     inbox(frame, bottom, app);
@@ -612,6 +617,20 @@ mod tests {
         assert!(screen(110, 30, &mut app).contains("run everything without asking"));
         app.overlay = Overlay::Team { row: 0 };
         assert!(screen(110, 30, &mut app).contains("x remove"));
+    }
+
+    #[test]
+    fn an_empty_hq_says_how_to_start() {
+        let (mut app, _rx) = App::for_test(&scratch());
+        while app.members() > 0 {
+            app.input = format!("/remove {}", app.team[0].name);
+            app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        }
+        assert!(screen(110, 30, &mut app).contains("nobody is here yet"));
+        app.overlay = Overlay::Team { row: 0 };
+        for (w, h) in [(110, 30), (40, 12)] {
+            screen(w, h, &mut app);
+        }
     }
 
     #[test]

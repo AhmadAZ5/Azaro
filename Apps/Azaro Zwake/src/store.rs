@@ -74,9 +74,7 @@ impl Store {
         // chats and memories stay out of git
         create_if_missing(&store.zwake.join(".gitignore"), "*\n")?;
         create_if_missing(&store.zwake.join("rules.md"), "")?;
-        // a new project starts with the team you used last
-        let last = std::fs::read_to_string(data.join("settings.json")).unwrap_or_else(|_| team::to_json(&team::from_json(&Value::Null)).to_string());
-        create_if_missing(&store.zwake.join("settings.json"), &last)?;
+        create_if_missing(&store.zwake.join("settings.json"), "{}")?;
         for name in ["global"].into_iter().chain(Kind::ALL.map(Kind::name)) {
             store.ensure(name)?;
         }
@@ -105,10 +103,8 @@ impl Store {
         team
     }
 
-    pub fn save_team(&self, team: &[Member]) -> Result<()> {
-        let text = team::to_json(team).to_string();
-        std::fs::write(self.zwake.join("settings.json"), &text)?;
-        std::fs::write(self.data.join("settings.json"), &text)
+    pub fn save_team<'a>(&self, team: impl IntoIterator<Item = &'a Member>) -> Result<()> {
+        std::fs::write(self.zwake.join("settings.json"), team::to_json(team).to_string())
     }
 
     pub fn groups(&self) -> Vec<Group> {

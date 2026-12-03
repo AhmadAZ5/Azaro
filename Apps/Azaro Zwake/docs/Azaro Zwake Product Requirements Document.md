@@ -132,6 +132,7 @@ Checked from each program's help text on 3 Dec 2026, not yet run
 3. v3: mute, ban, promote. Gemini and the team screen (alive, dead, model) came early, built 3 Dec 2026
 4. Built 4 Dec 2026: any number of named teammates (`/add`), `/model`, mute, ban, promote, pings and rings, `/settings`, `/doctor` with its own agent, shared rules from Eng.Awni's global rules
 5. Built 4 Dec 2026: group chats run by the right hand (team proposal, go, tasks by @name, private report, pause after 30 turns), stop with Esc, Ctrl+C or `/kill`, the risky command guard, `/save` and `/undo`, `/setup`, skills, `/simplify`, `/visualise`, `/brand`
+6. Built 4 Dec 2026: HQ opens empty, `/add` or `/resume` brings teammates in, `claude`, `gemini` and `codex` are ordinary names
    Not built: members working at the same time, claimed files, `/push`, Codex
 6. v4: visual view for beginners (files light up, each step in plain words), useful for TripleA
 

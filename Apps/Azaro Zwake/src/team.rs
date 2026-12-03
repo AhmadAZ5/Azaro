@@ -126,7 +126,7 @@ impl Member {
         Self {
             name: name.into(),
             kind,
-            alive: name == "claude",
+            alive: false,
             muted: false,
             banned: false,
             promoted: false,
@@ -144,11 +144,6 @@ impl Member {
 
     pub fn is_doctor(&self) -> bool {
         self.name == DOCTOR
-    }
-
-    /// One of the three Zwake starts with, they can be killed but not removed
-    pub fn built_in(&self) -> bool {
-        self.name == self.kind.name()
     }
 
     pub fn role(&self) -> &'static str {
@@ -173,32 +168,43 @@ impl Member {
     }
 }
 
+/// Everyone this folder has had and not removed. None of them is here until /add or /resume
 pub fn from_json(saved: &Value) -> Vec<Member> {
-    let built_in = Kind::ALL.into_iter().map(|k| Member::new(k.name(), k));
-    let added = saved.as_object().into_iter().flatten().filter_map(|(name, entry)| {
-        let kind = Kind::ALL.into_iter().find(|k| entry["kind"] == k.name())?;
-        let taken = Kind::ALL.into_iter().any(|k| k.name() == name);
-        (valid_name(name) && !taken).then(|| Member::new(name, kind))
-    });
     let mut crowned = false;
-    built_in
-        .chain(added)
-        .map(|mut member| {
-            let entry = &saved[&member.name];
+    saved
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, entry)| {
+            // older files did not say which program claude, gemini and codex run on
+            let kind = Kind::ALL.into_iter().find(|k| entry["kind"] == k.name() || (entry["kind"].is_null() && name == k.name()))?;
+            // a program Zwake cannot run was never really on the team
+            if !valid_name(name) || !kind.wired() {
+                return None;
+            }
+            let mut member = Member::new(name, kind);
             member.banned = entry["banned"].as_bool().unwrap_or(false);
             member.muted = entry["muted"].as_bool().unwrap_or(false);
             member.promoted = !crowned && entry["promoted"].as_bool().unwrap_or(false);
             crowned |= member.promoted;
-            member.alive = member.kind.wired() && !member.banned && entry["alive"].as_bool().unwrap_or(member.alive);
+            member.alive = !member.banned && entry["alive"].as_bool().unwrap_or(false);
             member.model = entry["model"].as_str().map(String::from);
-            member
+            Some(member)
         })
         .collect()
 }
 
-pub fn to_json(team: &[Member]) -> Value {
+pub fn to_json<'a>(team: impl IntoIterator<Item = &'a Member>) -> Value {
     let entry = |m: &Member| json!({"kind": m.kind.name(), "alive": m.alive, "model": m.model, "muted": m.muted, "banned": m.banned, "promoted": m.promoted});
-    Value::Object(team.iter().filter(|m| !m.is_doctor()).map(|m| (m.name.clone(), entry(m))).collect())
+    Value::Object(team.into_iter().filter(|m| !m.is_doctor()).map(|m| (m.name.clone(), entry(m))).collect())
+}
+
+/// claude, gemini and codex, for tests that need a team already there
+#[cfg(test)]
+pub fn starters() -> Vec<Member> {
+    let mut team: Vec<Member> = Kind::ALL.into_iter().map(|k| Member::new(k.name(), k)).collect();
+    team[0].alive = true;
+    team
 }
 
 pub fn find(team: &[Member], name: &str) -> Option<usize> {
@@ -233,7 +239,7 @@ pub fn route<'a>(team: &[Member], chat: usize, line: &'a str) -> Result<(Vec<usi
     // the right hand speaks first
     all.sort_by_key(|&i| !team[i].promoted);
     if all.is_empty() {
-        return Err("nobody can answer, F2 to see why".into());
+        return Err(if team.iter().all(Member::is_doctor) { "nobody is here yet, /add name or /resume" } else { "nobody can answer, F2 to see why" }.into());
     }
     Ok((all, line))
 }
@@ -243,28 +249,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn added_members_survive_a_round_trip_and_bad_names_do_not() {
-        let mut team = from_json(&Value::Null);
-        assert!(team[0].alive && !team[1].alive);
-        team[1].alive = true;
-        team[1].model = Some("m".into());
+    fn saved_members_survive_a_round_trip_and_bad_names_do_not() {
+        assert!(from_json(&Value::Null).is_empty(), "a new folder has nobody");
         let mut z = Member::new("z", Kind::Claude);
         z.alive = true;
         z.promoted = true;
-        team.push(z);
-        team.push(Member::new(DOCTOR, Kind::Claude));
+        z.model = Some("m".into());
+        let team = [z, Member::new(DOCTOR, Kind::Claude)];
         let mut saved = to_json(&team);
-        saved["codex"]["alive"] = json!(true);
         saved["..\\up"] = json!({"kind": "claude"});
+        saved["claude"] = json!({"alive": true});
+        saved["codex"] = json!({"alive": true});
         let back = from_json(&saved);
-        assert_eq!(back.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["claude", "gemini", "codex", "z"]);
-        assert!(back[1].alive && back[1].model.as_deref() == Some("m") && !back[2].alive && back[3].promoted && back[3].alive);
+        assert_eq!(back.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["claude", "z"]);
+        assert!(back[1].promoted && back[1].alive && back[1].model.as_deref() == Some("m"));
         assert!(valid_name("sara-2") && !valid_name("com1") && !valid_name("global") && !valid_name("a b") && !valid_name(""));
     }
 
     #[test]
     fn global_reaches_everyone_who_can_talk_and_the_right_hand_first() {
-        let mut team = from_json(&Value::Null);
+        assert!(route(&[], 0, "hi").unwrap_err().contains("/resume"));
+        let mut team = starters();
         assert_eq!(route(&team, 0, "hi"), Ok((vec![0], "hi")));
         assert!(route(&team, 0, "@gemini hi").is_err() && route(&team, 0, "@bob hi").is_err() && route(&team, 2, "hi").is_err());
         team[1].alive = true;

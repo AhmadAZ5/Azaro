@@ -16,7 +16,7 @@ zwake            opens HQ in the terminal you are in
 Right click a folder and pick `Open in Zwake` (Windows 11: under `Show more options`). `.\install-menu.ps1` adds it, `.\install-menu.ps1 -Remove` takes it away
 
 1. A title screen with a slow sunrise, moving waves and the Zwake logo (it stays top left in HQ when the window is at least 102 wide) that stays until `enter` (`enter` during the rise finishes it first, `Ctrl+C` quits). Then HQ: a desk per AI, the chat you are in, your inbox when someone needs you, your line at the bottom
-2. The team box opens first: arrows pick, `space` kills or wakes, `m` picks a model (live from `claude`, `agy models`, `codex debug models`), `p` crowns your right hand, `u` mutes, `b` bans, `a` adds, `x` removes, `enter` starts. `F2` brings it back
+2. HQ opens empty: nobody is on the team and no AI program is started until `/add` or `/resume`. `/add sara` brings back someone you had in this folder with their model and memory, `/resume` brings back everyone you did not `/remove`, with the crown, group chats and old chat text. `F2` opens the team box: arrows pick, `space` kills or wakes, `m` picks a model (live from `claude`, `agy models`, `codex debug models`), `p` crowns your right hand, `u` mutes, `b` bans, `a` adds, `x` removes, `enter` closes it
 3. Tabs: `GLOBAL`, then a private chat per teammate. `Tab` and `Shift+Tab` switch, `•` is something new, `!` needs you
 4. In global everyone alive answers, one after the other (the right hand first), and each reads what the others said as information, not orders. `@name` picks one. A private chat is never handed to anyone else
 5. `NEED ENG.AWNI`: `y` allows, `n` refuses. `y` only counts once the end of the request has been on screen and your line is empty. Reading and read only commands run without asking. A message that is `go`, `go a`, `go: ...` or `go, ...` lets Claude run without asking in the turns that answer it (`/settings` can narrow that to file edits or turn it off). "go check this" does not count
@@ -34,7 +34,8 @@ Right click a folder and pick `Open in Zwake` (Windows 11: under `Show more opti
 ## Team
 
 ```
-/add <name> [model]     a new teammate, e.g. /add sara haiku or /add z opus. No job until you give one in plain words
+/resume                 everyone from before, their groups and the old chat
+/add <name> [model]     a new teammate (or one from before), e.g. /add sara haiku or /add z opus. No job until you give one in plain words
 /remove <name>          takes an added teammate off, their chat stays
 /model [name] [model]   change a model, without a model it opens the list
 /mute <name>            stays on the team but does not answer, again to undo
