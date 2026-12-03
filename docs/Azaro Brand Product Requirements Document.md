@@ -57,7 +57,7 @@ Nine apps are planned and each has a folder and README in the repo. Only Azaro P
 | Azaro Code | Light code editor | Idea |
 | Azaro Terminal | Light terminal emulator | Idea |
 | Azaro Repo | Light Git manager | Idea |
-| Azaro Tree | File explorer and tree viewer | Idea |
+| Azaro Files | Light GUI file explorer | Planning |
 | Azaro Media | Audio and video player | Idea |
 | Azaro Video Editor | Light video editor | Idea |
 | Azaro Distro | Lean Linux distribution for low RAM and battery | Idea |

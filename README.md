@@ -13,7 +13,7 @@ Website: azaro.org (coming soon)
 | [Azaro PDF](Apps/Azaro%20PDF) | Very light PDF and HTML reader and editor | Early development |
 | [Azaro Code](Apps/Azaro%20Code) | Light code editor | Idea |
 | [Azaro Terminal](Apps/Azaro%20Terminal) | Light terminal emulator | Idea |
-| [Azaro Tree](Apps/Azaro%20Tree) | Light file explorer | Idea |
+| [Azaro Files](Apps/Azaro%20Files) | Light file explorer | Planning |
 | [Azaro Repo](Apps/Azaro%20Repo) | Light Git repository manager | Idea |
 | [Azaro Media](Apps/Azaro%20Media) | Light audio and video player | Idea |
 | [Azaro Video Editor](Apps/Azaro%20Video%20Editor) | Light video editor | Idea |

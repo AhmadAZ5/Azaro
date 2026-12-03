@@ -10,7 +10,7 @@ All Azaro apps. Each app has its own folder and README.
 | [Azaro PDF](Azaro%20PDF) | A very light PDF and HTML reader and editor (also called Azaro Reader). | Early development |
 | [Azaro Repo](Azaro%20Repo) | A light Git repository manager and browser. | Idea |
 | [Azaro Terminal](Azaro%20Terminal) | A light terminal emulator. | Idea |
-| [Azaro Tree](Azaro%20Tree) | A light file explorer and folder tree viewer. | Idea |
+| [Azaro Files](Azaro%20Files) | A light GUI file explorer, built from scratch. | Planning |
 | [Azaro Video Editor](Azaro%20Video%20Editor) | A light video editor, built from scratch. | Idea |
 | [Azaroify](Azaroify) | A very light Spotify client. | Idea |
 
