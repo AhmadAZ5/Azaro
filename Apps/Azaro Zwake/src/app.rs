@@ -5,7 +5,7 @@ use crate::link::{self, Event, Job, Link, Msg, Stopper};
 use crate::options::{self, AfterGo, Options};
 use crate::store::Store;
 use crate::team::{self, DOCTOR, Kind, Member, display};
-use crate::{claude, doctor, gemini, guard, hq, limits, save, setup, skills};
+use crate::{claude, clipboard, doctor, gemini, guard, hq, limits, save, setup, skills};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -43,6 +43,7 @@ SKILLS
 /skilladd [name or folder] [here]   alone lists them
 /skilldel name [here]
 OTHER
+/copy [all]   the last reply, or the whole chat, to your clipboard
 /settings   /doctor [problem]   /limits   /new   /help   /stop closes Zwake
 CHATS
 tab changes chat. In global everyone alive answers, @name picks one";
@@ -691,7 +692,7 @@ impl App {
             let mut member = self.parked.remove(at);
             member.alive = !member.banned;
             if let Some(id) = model {
-                member.model = Some(id.to_string());
+                member.model = team::real_model(id).map(String::from);
             }
             let kind = member.kind;
             self.bring_back(member);
@@ -700,9 +701,10 @@ impl App {
             return self.note(&format!("{} is back with their memory", display(&name)));
         }
         // "claude" and "gemini" say which program by themselves
-        let program = Kind::ALL.into_iter().find(|k| k.name() == name);
+        // given as the model, it picks the program and leaves the model on default
+        let program = Kind::ALL.into_iter().find(|k| Some(k.name()) == model).or_else(|| Kind::ALL.into_iter().find(|k| k.name() == name));
         let fallback = Some(self.options.new_model.clone()).filter(|m| program.is_none() && !m.is_empty());
-        let model = model.map(String::from).or(fallback);
+        let model = model.map_or(fallback, |m| team::real_model(m).map(String::from));
         let kind = model.as_deref().map(Kind::of_model).or(program).unwrap_or(Kind::Claude);
         if !kind.wired() {
             return self.note("codex is not wired yet");
@@ -835,7 +837,7 @@ impl App {
             "/remove" => self.remove(index),
             "/model" => match args.get(1) {
                 Some(&id) if Kind::of_model(id) != self.team[index].kind => self.note("that model belongs to another program, /add a new teammate for it"),
-                Some(&id) => self.set_model(index, (id != "default").then(|| id.to_string())),
+                Some(&id) => self.set_model(index, team::real_model(id).map(String::from)),
                 None => self.pick_model(index),
             },
             _ => self.toggle(word, index),
@@ -1048,6 +1050,13 @@ impl App {
             "/quit" | "/stop" => self.quit = true,
             "/kill" => self.kill(args.first().copied()),
             "/resume" => self.resume(),
+            "/copy" => match self.copied(rest == "all") {
+                Some(text) => match clipboard::set(&text) {
+                    Ok(()) => self.note("copied, paste it anywhere"),
+                    Err(e) => self.note(&format!("could not copy: {e}")),
+                },
+                None => self.note("nothing to copy here yet"),
+            },
             "/team" => self.overlay = Overlay::Team { row: 0 },
             "/settings" => self.overlay = Overlay::Settings { row: 0 },
             "/new" => self.fresh(),
@@ -1095,6 +1104,24 @@ impl App {
                 self.input = line.clone();
                 self.note("unknown command, /help lists them");
             }
+        }
+    }
+
+    /// What /copy takes: the last reply on this tab, or everything said on it, without names and frames
+    fn copied(&self, all: bool) -> Option<String> {
+        let lines = &self.rooms[self.chat].lines;
+        let said = |l: &&Line| !l.label.contains('⚙') && l.label != "·";
+        if all {
+            let text: Vec<String> = lines.iter().filter(said).map(|l| format!("{}: {}", l.label, l.text)).collect();
+            return (!text.is_empty()).then(|| text.join("\n"));
+        }
+        lines.iter().rev().filter(said).find(|l| l.who.is_some()).map(|l| hq::plain(&l.text))
+    }
+
+    /// A pasted piece that must not act as keys: new lines and tabs
+    pub fn paste(&mut self, text: &str) {
+        if matches!(self.overlay, Overlay::None) {
+            self.input.extend(hq::clean(&text.replace('\r', "\n")).chars());
         }
     }
 
@@ -1654,6 +1681,25 @@ mod tests {
         assert!(app.members() == 2 && app.rooms.len() == 3, "claude can be removed too, codex is not saved");
         assert_eq!(app.team[team::find(&app.team, "z").unwrap()].model.as_deref(), Some("haiku"));
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn pasted_lines_stay_one_message_and_copy_takes_the_reply() {
+        let (mut app, _rx) = app();
+        type_line(&mut app, "/add z claude");
+        assert!(app.team[team::find(&app.team, "z").unwrap()].model.is_none());
+        type_line(&mut app, "/model z claude");
+        assert!(app.team[team::find(&app.team, "z").unwrap()].model.is_none());
+        press(&mut app, 'a');
+        app.paste("\r");
+        press(&mut app, 'b');
+        assert!(app.input == "a\nb" && working(&app).is_none());
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.rooms[0].lines.iter().any(|l| l.text == "a\nb"));
+        assert!(app.copied(false).is_none());
+        reply(&mut app, "claude", "first\nsecond");
+        assert_eq!(app.copied(false).as_deref(), Some("first\nsecond"));
+        assert!(app.copied(true).unwrap().contains("Eng.Awni: a"));
     }
 
     #[test]

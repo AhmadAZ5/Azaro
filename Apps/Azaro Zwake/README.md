@@ -22,6 +22,7 @@ Right click a folder and pick `Open in Zwake` (Windows 11: under `Show more opti
 5. `NEED ENG.AWNI`: `y` allows, `n` refuses. `y` only counts once the end of the request has been on screen and your line is empty. Reading and read only commands run without asking. A message that is `go`, `go a`, `go: ...` or `go, ...` lets Claude run without asking in the turns that answer it (`/settings` can narrow that to file edits or turn it off). "go check this" does not count
 6. Each desk shows what is left of its limits and when they reset: 5 hours and week for Claude and Gemini, Codex's free plan only has a 30 day one. Checked on start, after every turn and with `/limits`, no message is sent to a model
 7. **Gemini does not bother you**: Zwake says yes for you to what it asks, except what is risky. Its desk says `ASKS IF RISKY`. It is not limited to this folder, and allow rules in your own `agy` settings never reach Zwake. Claude's user settings are not loaded
+A paste of several lines stays one message (shown with `⏎`), `Enter` sends it
 8. `/new` gives the chat you are in a fresh memory, `/stop` or `/quit` closes, mouse wheel or arrows scroll, `PgUp` and `PgDn` jump. Replies are shown as plain text
 9. `NO_COLOR` turns off colours and the title screen
 
@@ -35,7 +36,7 @@ Right click a folder and pick `Open in Zwake` (Windows 11: under `Show more opti
 
 ```
 /resume                 everyone from before, their groups and the old chat
-/add <name> [model]     a new teammate (or one from before), e.g. /add sara haiku or /add z opus. No job until you give one in plain words
+/add <name> [model]     a new teammate (or one from before), e.g. /add sara haiku or /add z opus. No job until you give one in plain words, claude or gemini as the model means its default
 /remove <name>          takes an added teammate off, their chat stays
 /model [name] [model]   change a model, without a model it opens the list
 /mute <name>            stays on the team but does not answer, again to undo
@@ -84,6 +85,7 @@ Right click a folder and pick `Open in Zwake` (Windows 11: under `Show more opti
 ```
 /settings               ping, sound, rings, what go allows, default models, group turn limit
 /doctor [problem]       quick checks, then an agent that knows Zwake looks at it
+/copy [all]             the last reply, or the whole chat, to your clipboard
 /limits   /help
 ```
 

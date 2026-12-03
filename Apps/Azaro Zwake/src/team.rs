@@ -72,6 +72,11 @@ fn codex_models() -> std::io::Result<Vec<(String, String)>> {
         .collect())
 }
 
+/// "claude", "gemini" or "default" name no model, the program rejects them: they mean its own default
+pub fn real_model(model: &str) -> Option<&str> {
+    (model != "default" && !Kind::ALL.iter().any(|k| k.name() == model)).then_some(model)
+}
+
 /// How a name reads in a chat, "claude" is "Claude"
 pub fn display(name: &str) -> String {
     let mut letters = name.chars();
@@ -188,7 +193,7 @@ pub fn from_json(saved: &Value) -> Vec<Member> {
             member.promoted = !crowned && entry["promoted"].as_bool().unwrap_or(false);
             crowned |= member.promoted;
             member.alive = !member.banned && entry["alive"].as_bool().unwrap_or(false);
-            member.model = entry["model"].as_str().map(String::from);
+            member.model = entry["model"].as_str().and_then(real_model).map(String::from);
             Some(member)
         })
         .collect()
@@ -264,6 +269,14 @@ mod tests {
         assert_eq!(back.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["claude", "z"]);
         assert!(back[1].promoted && back[1].alive && back[1].model.as_deref() == Some("m"));
         assert!(valid_name("sara-2") && !valid_name("com1") && !valid_name("global") && !valid_name("a b") && !valid_name(""));
+    }
+
+    #[test]
+    fn a_program_name_is_not_a_model() {
+        assert!(real_model("claude").is_none() && real_model("gemini").is_none() && real_model("default").is_none());
+        assert_eq!(real_model("opus"), Some("opus"));
+        let back = from_json(&json!({"z": {"kind": "claude", "model": "claude"}}));
+        assert!(back[0].model.is_none(), "an already broken setting heals");
     }
 
     #[test]

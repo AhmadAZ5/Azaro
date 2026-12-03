@@ -4,6 +4,7 @@
 mod app;
 mod chat;
 mod claude;
+mod clipboard;
 mod doctor;
 mod gemini;
 mod group;
@@ -68,23 +69,48 @@ fn intro(terminal: &mut DefaultTerminal) -> Result<bool> {
     }
 }
 
+/// Windows delivers a paste as plain key presses, so a pasted Enter or Tab is told apart by its speed:
+/// no hand presses the next key within 15 ms, or this one within 5 ms of the last
+fn read_keys(tx: Sender<Msg>) {
+    let mut last = Instant::now();
+    let mut waiting = None;
+    loop {
+        let Some(event) = waiting.take().map_or_else(|| event::read().ok(), Some) else { return };
+        let message = match event {
+            // Windows reports releases too, counting them would type everything twice
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                let quick = last.elapsed() < Duration::from_millis(5);
+                let mut message = Msg::Key(key);
+                if matches!(key.code, KeyCode::Enter | KeyCode::Tab) {
+                    while waiting.is_none() && event::poll(Duration::from_millis(15)).unwrap_or(false) {
+                        let Ok(next) = event::read() else { return };
+                        if !matches!(&next, Event::Key(k) if k.kind != KeyEventKind::Press) {
+                            waiting = Some(next);
+                        }
+                    }
+                    if quick || matches!(waiting, Some(Event::Key(_))) {
+                        message = Msg::Paste(if key.code == KeyCode::Tab { "    ".into() } else { "\n".into() });
+                    }
+                }
+                last = Instant::now();
+                message
+            }
+            // Linux terminals hand over the whole paste at once
+            Event::Paste(text) => Msg::Paste(text),
+            Event::Resize(..) => Msg::Redraw,
+            _ => continue,
+        };
+        if tx.send(message).is_err() {
+            return;
+        }
+    }
+}
+
 fn run(terminal: &mut DefaultTerminal, app: &mut App, tx: Sender<Msg>, messages: &Receiver<Msg>) -> Result<()> {
     if std::env::var_os("NO_COLOR").is_none() && !intro(terminal)? {
         return Ok(());
     }
-    thread::spawn(move || {
-        while let Ok(event) = event::read() {
-            let message = match event {
-                // Windows reports releases too, counting them would type everything twice
-                Event::Key(key) if key.kind == KeyEventKind::Press => Msg::Key(key),
-                Event::Resize(..) => Msg::Redraw,
-                _ => continue,
-            };
-            if tx.send(message).is_err() {
-                break;
-            }
-        }
-    });
+    thread::spawn(move || read_keys(tx));
     team::Kind::ALL.into_iter().for_each(|k| app.refresh_limits(k));
 
     let mut tick = 0;
@@ -99,6 +125,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, tx: Sender<Msg>, messages:
                 while let Some(message) = next {
                     match message {
                         Msg::Key(key) => app.key(key),
+                        Msg::Paste(text) => app.paste(&text),
                         Msg::From(who, event) => {
                             let asked = matches!(event, link::Event::Ask { .. });
                             app.event(&who, event);
@@ -157,7 +184,12 @@ fn main() {
     let (tx, messages) = channel();
     let mut app = App::new(folder, store, tx.clone());
     let mut terminal = ratatui::init();
+    // not on Windows: there the markers would arrive as typed junk
+    #[cfg(unix)]
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), event::EnableBracketedPaste);
     let result = run(&mut terminal, &mut app, tx, &messages);
+    #[cfg(unix)]
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), event::DisableBracketedPaste);
     ratatui::restore();
     app.leave();
     if let Err(e) = result {

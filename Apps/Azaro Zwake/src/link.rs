@@ -28,6 +28,7 @@ pub enum Event {
 
 pub enum Msg {
     Key(KeyEvent),
+    Paste(String),
     Redraw,
     From(String, Event),
 }

@@ -9,7 +9,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use serde_json::Value;
 
 type Rgb = (u8, u8, u8);
@@ -355,6 +355,8 @@ fn room(frame: &mut Frame, area: Rect, app: &mut App) {
             Some(i) => panel(&format!("PRIVATE WITH {}", display(&app.team[i].name).to_uppercase()), colour_of(app.team[i].kind)),
         },
     };
+    // no side borders, so selecting chat text with the mouse copies no frame
+    let block = block.borders(Borders::TOP | Borders::BOTTOM);
     let inner = block.inner(area);
     let mut rows: Vec<Line> = Vec::new();
     for line in &app.rooms[app.chat].lines {
@@ -532,7 +534,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
     let inner = block.inner(input);
     let length = app.input.chars().count();
     let hidden = (length + 1).saturating_sub(inner.width as usize);
-    let visible: String = app.input.chars().skip(hidden).collect();
+    let visible: String = app.input.chars().skip(hidden).map(|c| if c == '\n' { '⏎' } else { c }).collect();
     frame.render_widget(Paragraph::new(visible).block(block), input);
     if matches!(app.overlay, Overlay::None) {
         frame.set_cursor_position(Position::new(inner.x + (length - hidden) as u16, inner.y));
