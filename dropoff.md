@@ -2,6 +2,43 @@
 
 Where work stopped each time I said stop. Newest on top, each entry only has what's new since the one below it. App notes live in my vault under Azaro
 
+## 3 Dec 2026, Azaro Files icon picked and committed
+
+### Done
+1- picked the Files icon: 1c, the yellow folder with a bevel and an aqua card, only the card has a line on it
+2- grids at 16 to 48 px, `.ico`, Linux PNGs and black on white set in `brand/logo/apps/files` and `bw/apps/files`, two new yellows (`#FFFB8F`, `#A87B00`) in `palette.md`
+3- icon wired into the exe, window and taskbar, 5 tests pass, new build in `Apps/Azaro Files/dist/Azaro Files.exe`
+4- committed on `azaro-pdf-v0.2`: `e2b2de0` (Files v0.1 and its icon) and `28b5e2b` (brand work: Code icon, folder icon, drafts sorted into folders), not pushed
+
+### State
+a- Files was opened once for me to try, no feedback yet, icon not checked by eye in Explorer or the taskbar
+b- still uncommitted: the PDF work, `Apps/Azaro Zwake/` (not from this session), `dropoff.md` and two tracked `__pycache__` files under `brand/`
+c- PDF, Terminal and Code grids are still loose in `brand/logo`, only Files keeps them in its `apps/` folder
+
+### Next
+1- try Azaro Files and fix what feels wrong
+2- folder button and clickable file paths in Azaro Terminal
+3- Files v0.2 (file ops, recursive search)
+4- push `azaro-pdf-v0.2`
+
+## 3 Dec 2026, Azaro Files v0.1 and icon options
+
+### Done
+1- renamed `Apps/Azaro Tree` to `Apps/Azaro Files` across `README.md`, `Apps/README.md`, and `docs/Azaro Brand Product Requirements Document.md`, wrote v1 PRD at `Apps/Azaro Files/docs/Azaro Files Product Requirements Document.md`, committed and pushed on `azaro-pdf-v0.2` (`7c1bc80`)
+2- built Azaro Files v0.1 in Rust (`Cargo.toml`, `build.rs`, `src/font.rs`, `src/fs.rs`, `src/platform.rs`, `src/draw.rs`, `src/main.rs`): pure GUI window (`winit` + `softbuffer` + `tiny-skia` + `ttf-parser`), drives/pins/lazy folder tree, breadcrumbs and editable path bar, live filter, natural sort, virtualized list view, single-instance named pipe (`\\.\pipe\AzaroFilesOpen`) with `--select <file>`, smart opening into `Azaro Reader.exe` / `Azaro Code.exe` / OS default, and `Open in Terminal`
+3- 5 unit tests pass, release built (`Apps/Azaro Files/dist/Azaro Files.exe`, 1,129,472 bytes, uses fallback `brand/logo/app/azaro.ico`), smoke tested (`--select` + IPC folder switch, 11.58 MB private RAM)
+4- generated 4 icon options in `brand/app-icons/compare-files-icons.png` (via `brand/app-icons/files-icons.py`, grids `files-1.txt` to `files-4.txt`) compared side-by-side against `PDF (done)`, `Terminal (done)`, and `Code (done)`
+
+### State
+a- on branch `azaro-pdf-v0.2`; uncommitted from this session: `Apps/Azaro Files/` (`README.md`, `.gitignore`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `src/`), `brand/app-icons/` (`files-icons.py`, `files-1..4.txt`, `compare-files-icons.png`), plus `dropoff.md`
+b- `Apps/Azaro Files/dist/Azaro Files.exe` is built (not in git)
+c- `brand/logo/apps/files/` is not created yet, waiting for icon pick (1, 2, 3, or 4) from `brand/app-icons/compare-files-icons.png`
+
+### Next
+1- pick icon 1, 2, 3, or 4 from `brand/app-icons/compare-files-icons.png`, generate `brand/logo/apps/files/azaro-files.ico` (+ `bw/` and `hicolor` PNGs), wire into `Apps/Azaro Files/build.rs`, and commit v0.1
+2- wire folder button + clickable file paths (`Reveal in Azaro Files` / `Open`) in `Apps/Azaro Terminal`
+3- Azaro Files v0.2 (file ops + recursive search), v0.3 (tabs + thumbnail grid), and `Azaro Photos` spike for PNGs
+
 ## 3 Dec 2026, Azaro Code parked
 
 ### Done
@@ -14,6 +51,77 @@ b- the exe and DLLs in `Apps/Azaro Code/dist` are not in git, `cargo build --rel
 
 ### Next
 1- when I come back to Code: talk through the plan first, then v0.1 (folder sidebar, tabs, undo, selection, the other 14 grammars, then LSP with rust-analyzer)
+
+## 3 Dec 2026, Azaro Reader HTML engine spikes (JS + CSS)
+
+### Done
+1- found why my lectures show only text: every ML lecture (`D:\Uni\Y3S1\Machine Learning\Material\Html`) has a `<script>` and 6 draw on `<canvas>`, our HTML engine has no JS
+2- JS spike in `D:\Dev\scratch\js-spike` (throwaway, not in the repo): Boa vs QuickJS vs V8 on all 9 lectures
+   a- QuickJS wins: lecture 08 loads in 144 ms, 4 ms per click, 11 to 13 MB RAM, about 1 MB exe
+   b- Boa is 4 to 5x slower and adds 10 MB, WebView2 would be 80 to 150 MB per tab
+3- CSS spike (`src/css.rs` in the same folder): own parser, cascade and `var()` plus taffy for flex/grid, a whole lecture lays out in under 8 ms, a JS change relayouts in 0.03 ms
+4- results in `Apps/Azaro PDF/docs/HTML Engine Spike.md` and `docs/research/HTML Engine Spike Raw.md`, linked from `docs/README.md`
+5- Azaro docs go in the app's `docs/` from now on, not the vault (moved the spike notes out of `Azaro/PDF` in the vault)
+
+### State
+a- new uncommitted files: `Apps/Azaro PDF/docs/HTML Engine Spike.md`, `docs/research/HTML Engine Spike Raw.md`, plus the `docs/README.md` link
+b- reader source untouched by this session, the earlier `src/html.rs` table/block fix plan and the WebView2 plan are parked
+c- open question for me: add an Azaro exception to global claude rule 6 (vault vs app docs)
+
+### Next
+1- phased build plan for our own HTML engine on QuickJS + taffy (DOM tree, CSS + layout, canvas, widgets, events), written in `docs/`, each phase with a lecture that must work
+2- then build phase 1
+
+## 3 Dec 2026, Azaro Reader single-instance, blue link text, 1-row ribbon, and page nav
+
+### Done
+1- Finished and verified all WIP items in `Apps/Azaro PDF/src/viewer.rs` (with `Cargo.toml`, `src/platform.rs`, `src/main.rs`, `src/html.rs`):
+   - single-instance Windows named-pipe IPC (`\\.\pipe\AzaroReaderOpen`, plus Unix socket) opens files/tabs in the existing window and focuses it instead of duplicating `session.txt`
+   - compact/collapse ribbon chevron on the tab bar (`Act::CompactRibbon`)
+   - floating right-click dark context menu (replaces right-click pan; Middle-click and Pan tool keep panning)
+   - clickable links render as blue text (`#2563EB`) without forced blue lines: `tint_text()` in `src/ui.rs` recolors dark PDF link glyphs while preserving light backgrounds/colors, and `src/html.rs` keeps clickable `<a>` text `#2563EB` without forced underlines
+2- Fixed ribbon resizing & overflow (`src/viewer.rs`, `I_MORE` in `src/ui.rs`):
+   - ribbon stays strictly 1 row tall with an overflow `»` dropdown (`Act::Overflow`) instead of wrapping vertically into many rows, auto-hides when window vertical space is too tight, and avoids crowding narrow tabs
+3- Added brief bottom-right floating navigation widget (`src/viewer.rs`):
+   - `^` / `v` buttons step page-by-page (`PrevPage` / `NextPage`), appearing for 2s on scroll or bottom-right corner hover
+   - extra-step `⋯` (`NavMore`) opens a secondary card with labeled **Top** and **Bottom** buttons (`Alt+Left` returns via `back_stack`)
+4- Verified with `cargo test` (**29 passed, 0 failed**), built `cargo build --release`, and deployed to `Apps/Azaro PDF/dist/Azaro Reader.exe` (`2,374,656` bytes)
+
+### State
+a- on branch `azaro-pdf-v0.2`; uncommitted in `Apps/Azaro PDF/`: `Cargo.toml`, `README.md`, `docs/Azaro PDF Product Requirements Document.md`, `docs/README.md`, `docs/HTML Engine Spike.md`, `docs/research/`, `linux/install.sh` (staged), `linux/azaro-reader.desktop`, `src/annot.rs`, `src/document.rs`, `src/html.rs`, `src/main.rs`, `src/platform.rs`, `src/render.rs`, `src/text.rs`, `src/ui.rs`, `src/viewer.rs`, `src/worker.rs`
+b- latest `dist/Azaro Reader.exe` (`2,374,656` bytes) is built and deployed, waiting for live manual test of the 1-row overflow ribbon and Page Up/Down + Top/Bottom widget
+c- `Apps/Azaro PDF` folder rename to `Apps/Azaro Reader` still deferred while shells/agents run inside it
+
+### Next
+1- test the deployed `Apps/Azaro Reader.exe` manually (single-row resize/overflow, blue link text, single-instance tab opening, brief Page Up/Down + extra Top/Bottom nav)
+2- plan Phase B before coding: side-by-side blank notes/drawing page, and bookmarks & bookreminders (plus folder rename `Apps/Azaro PDF` -> `Apps/Azaro Reader` when unlocked, and commit the `azaro-pdf-v0.2` work)
+
+## 3 Dec 2026, Azaro Reader HTML/links, ribbon, and single-instance WIP
+
+### Done
+1- `Apps/Azaro Students/README.md` created and pushed (`a3cd0e0` on `azaro-pdf-v0.2`), plus status survey of `Apps/`
+2- Phase A & polish verified earlier (27 tests pass, release exe built at `Apps/Azaro PDF/dist/Azaro Reader.exe`):
+   - smooth cursor-anchored zoom, UI glyph atlas cache (`src/ui.rs`), whitespace text selection fixes (`src/text.rs`)
+   - palette color dropdown & named colors (`src/annot.rs`), wrapped/resizable toolbar ribbon (`src/viewer.rs`)
+   - initial HTML reader (`src/html.rs`, `src/worker.rs`) and clickable links + PDF `/Text` sticky-note fallback (`src/document.rs`, `src/render.rs`)
+3- Started approved batch (`"compact and yes and go"`), written on disk but NOT compiled/tested yet:
+   - single-instance Windows named-pipe IPC (`Cargo.toml`, `src/platform.rs`, `src/main.rs`)
+   - bright blue links (`0x2563EB`) and static `<svg>` chart/diagram rendering + test in `src/html.rs`
+
+### State
+a- on branch `azaro-pdf-v0.2`; uncommitted in `Apps/Azaro PDF/`: `Cargo.toml`, `README.md`, `docs/Azaro PDF Product Requirements Document.md`, `linux/install.sh` (staged), `linux/azaro-reader.desktop`, `src/annot.rs`, `src/document.rs`, `src/html.rs`, `src/main.rs`, `src/platform.rs`, `src/render.rs`, `src/text.rs`, `src/ui.rs`, `src/viewer.rs`, `src/worker.rs`
+b- UNVERIFIED edits sitting in `Cargo.toml`, `src/platform.rs`, `src/main.rs`, and `src/html.rs` (stopped before wiring `src/viewer.rs` and compiling)
+c- note: static `<svg>` charts will render in `src/html.rs`, while interactive JS charts still use the "Open in browser" button (no JS engine)
+d- `Apps/Azaro PDF` folder rename to `Apps/Azaro Reader` still deferred until shells/agents are outside that path
+
+### Next
+1- finish the current approved edits in `Apps/Azaro PDF/src/viewer.rs`:
+   - wire single-instance `AppEvent::Open` listener into `EventLoop::<AppEvent>` and focus window
+   - draw blue underlines / light-blue hover tint on openable PDF `/Subtype /Link` areas
+   - replace right-click pan with a floating right-click context menu (keep middle-click drag and Pan tool)
+   - add a compact/collapse ribbon toggle button on the tab bar
+2- run `cargo test` and `cargo build --release`, then copy `D:\Dev\cargo-target\release\azaro-reader.exe` to `Apps/Azaro PDF/dist/Azaro Reader.exe` (when reader is closed)
+3- plan Phase B before coding: side-by-side blank note/draw page, and bookmarks & bookreminders (and `Apps/Azaro PDF` -> `Apps/Azaro Reader` rename when unlocked)
 
 ## 30 Nov 2026, Azaro Code markdown reader and preview
 
