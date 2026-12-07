@@ -1,6 +1,7 @@
 // Who is on the team, who is alive, which model each one uses, and what gets saved
 use crate::limits::Limit;
 use crate::{claude, gemini};
+use crate::group;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::process::Command;
@@ -98,10 +99,16 @@ pub fn valid_name(name: &str) -> bool {
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct Talk {
     pub session: Option<String>,
+    /// who was on the team when it was last told
+    pub roster: u64,
     /// version of the rules this conversation was last told
     pub briefed: u64,
     /// how many messages of the chat it has been given
     pub seen: usize,
+    /// what /compact kept, handed over until a turn has taken it in
+    pub summary: Option<String>,
+    /// told once that it is getting long
+    pub nudged: bool,
 }
 
 pub struct Member {
@@ -110,6 +117,8 @@ pub struct Member {
     pub alive: bool,
     pub muted: bool,
     pub banned: bool,
+    /// on the team the last time anyone was, /resume brings these
+    pub last: bool,
     /// Eng.Awni's right hand, only one at a time
     pub promoted: bool,
     /// None means the program's own default
@@ -134,6 +143,7 @@ impl Member {
             alive: false,
             muted: false,
             banned: false,
+            last: true,
             promoted: false,
             model: None,
             talks: BTreeMap::new(),
@@ -147,6 +157,22 @@ impl Member {
         }
     }
 
+    /// Runs on your Claude plan, not on a gateway model that only borrows Claude Code
+    pub fn paid(&self) -> bool {
+        self.kind == Kind::Claude && self.model.as_deref().and_then(claude::gateway).is_none()
+    }
+
+    /// A conversation can not move between Claude and a gateway, it starts over
+    pub fn set_model(&mut self, model: Option<String>) {
+        let via = |m: &Option<String>| m.as_deref().and_then(claude::gateway).map(|(by, _)| by.to_string());
+        if via(&self.model) != via(&model) {
+            self.talks.values_mut().for_each(|talk| (talk.session, talk.briefed) = (None, 0));
+            self.limits.clear();
+        }
+        self.model = model;
+        self.used_model.clear();
+    }
+
     pub fn is_doctor(&self) -> bool {
         self.name == DOCTOR
     }
@@ -156,14 +182,14 @@ impl Member {
     }
 
     pub fn memory(&self) -> Value {
-        Value::Object(self.talks.iter().map(|(chat, t)| (chat.clone(), json!({"session": t.session, "briefed": t.briefed, "seen": t.seen}))).collect())
+        Value::Object(self.talks.iter().map(|(chat, t)| (chat.clone(), json!({"session": t.session, "briefed": t.briefed, "seen": t.seen, "roster": t.roster, "summary": t.summary, "nudged": t.nudged}))).collect())
     }
 
     pub fn remember(&mut self, saved: &Value) {
         for (chat, entry) in saved.as_object().into_iter().flatten().filter(|(_, e)| e.is_object()) {
             // older files kept one count for global beside the chats
             let seen = entry["seen"].as_u64().or(saved["seen"].as_u64().filter(|_| chat == "global")).unwrap_or(0);
-            let talk = Talk { session: entry["session"].as_str().map(String::from), briefed: entry["briefed"].as_u64().unwrap_or(0), seen: seen as usize };
+            let talk = Talk { session: entry["session"].as_str().map(String::from), briefed: entry["briefed"].as_u64().unwrap_or(0), seen: seen as usize, roster: entry["roster"].as_u64().unwrap_or(0), summary: entry["summary"].as_str().map(String::from), nudged: entry["nudged"].as_bool().unwrap_or(false) };
             self.talks.insert(chat.clone(), talk);
         }
     }
@@ -190,6 +216,8 @@ pub fn from_json(saved: &Value) -> Vec<Member> {
             let mut member = Member::new(name, kind);
             member.banned = entry["banned"].as_bool().unwrap_or(false);
             member.muted = entry["muted"].as_bool().unwrap_or(false);
+            // files from before this was kept say nothing, those all come back
+            member.last = entry["last"].as_bool().unwrap_or(true);
             member.promoted = !crowned && entry["promoted"].as_bool().unwrap_or(false);
             crowned |= member.promoted;
             member.alive = !member.banned && entry["alive"].as_bool().unwrap_or(false);
@@ -200,7 +228,7 @@ pub fn from_json(saved: &Value) -> Vec<Member> {
 }
 
 pub fn to_json<'a>(team: impl IntoIterator<Item = &'a Member>) -> Value {
-    let entry = |m: &Member| json!({"kind": m.kind.name(), "alive": m.alive, "model": m.model, "muted": m.muted, "banned": m.banned, "promoted": m.promoted});
+    let entry = |m: &Member| json!({"kind": m.kind.name(), "alive": m.alive, "model": m.model, "muted": m.muted, "banned": m.banned, "promoted": m.promoted, "last": m.last});
     Value::Object(team.into_iter().filter(|m| !m.is_doctor()).map(|m| (m.name.clone(), entry(m))).collect())
 }
 
@@ -232,14 +260,32 @@ pub fn route<'a>(team: &[Member], chat: usize, line: &'a str) -> Result<(Vec<usi
         }
         return Ok((vec![ready(private)?], line));
     }
-    if let Some(rest) = line.strip_prefix('@') {
+    let non_doctor = || -> Vec<&str> { team.iter().filter(|m| !m.is_doctor()).map(|m| m.name.as_str()).collect() };
+    let line = if group::mentions_all(line) {
+        group::strip_leading_all(line)?
+    } else if let Some(rest) = line.strip_prefix('@') {
         let (name, text) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
         let index = find(team, name).filter(|&i| !team[i].is_doctor()).ok_or(format!("nobody is called {name}"))?;
         if text.trim().is_empty() {
             return Err(format!("write something after @{name}"));
         }
-        return Ok((vec![ready(index)?], text.trim()));
-    }
+        let tagged = group::mentioned_in(line, &non_doctor());
+        // Strip leading @name only when it is the sole teammate tagged; multi-tag keeps the full line so all see who was asked
+        if tagged.len() <= 1 {
+            return Ok((vec![ready(index)?], text.trim()));
+        }
+        let ready_tagged: Vec<usize> = tagged.iter().filter_map(|n| find(team, n)).filter(|&i| !team[i].is_doctor() && ready(i).is_ok()).collect();
+        return if ready_tagged.is_empty() { Err(ready(index).unwrap_err()) } else { Ok((ready_tagged, line)) };
+    } else {
+        let tagged = group::mentioned_in(line, &non_doctor());
+        if !tagged.is_empty() {
+            let indices: Vec<usize> = tagged.iter().filter_map(|n| find(team, n)).filter(|&i| !team[i].is_doctor()).collect();
+            let ready_tagged: Vec<usize> = indices.iter().copied().filter(|&i| ready(i).is_ok()).collect();
+            // Do not fall back to global listeners when every tagged teammate is muted, banned, or asleep
+            return if ready_tagged.is_empty() { Err(ready(indices[0]).unwrap_err()) } else { Ok((ready_tagged, line)) };
+        }
+        line
+    };
     let mut all: Vec<usize> = (0..team.len()).filter(|&i| !team[i].is_doctor() && ready(i).is_ok()).collect();
     // the right hand speaks first
     all.sort_by_key(|&i| !team[i].promoted);
@@ -297,5 +343,31 @@ mod tests {
         assert!(route(&team, 0, "@claude hi").is_err());
         team[1].banned = true;
         assert!(route(&team, 0, "hi").is_err());
+    }
+
+    #[test]
+    fn global_wakes_midline_tags_and_skips_emails_unknown_and_doctor() {
+        let mut team = vec![Member::new("z", Kind::Claude), Member::new("sara", Kind::Gemini), Member::new(DOCTOR, Kind::Claude)];
+        team[0].alive = true;
+        team[0].promoted = true;
+        team[1].alive = true;
+
+        // Mid-line tags wake only the tagged ones in order of appearance and keep the full line
+        assert_eq!(route(&team, 0, "hey @sara check this"), Ok((vec![1], "hey @sara check this")));
+        assert_eq!(route(&team, 0, "ask @sara then @z"), Ok((vec![1, 0], "ask @sara then @z")));
+        // Emails, unknown handles, @allx, and doctor are ignored as tags and route normally
+        assert_eq!(route(&team, 0, "mail a@sara.com"), Ok((vec![0, 1], "mail a@sara.com")));
+        assert_eq!(route(&team, 0, "hey @bob and @doctor and @allx"), Ok((vec![0, 1], "hey @bob and @doctor and @allx")));
+        assert_eq!(route(&team, 0, "hey @"), Ok((vec![0, 1], "hey @")));
+        // @all wins over single tags
+        assert_eq!(route(&team, 0, "hey @sara @all check this"), Ok((vec![0, 1], "hey @sara @all check this")));
+
+        // Muted or asleep mid-line tagged teammate: skips unready when another is tagged, errors when none are ready
+        team[1].muted = true;
+        assert_eq!(route(&team, 0, "ask @z and @sara"), Ok((vec![0], "ask @z and @sara")));
+        assert!(route(&team, 0, "hey @sara check this").unwrap_err().contains("muted"));
+        team[1].muted = false;
+        team[1].alive = false;
+        assert!(route(&team, 0, "hey @sara check this").unwrap_err().contains("asleep"));
     }
 }

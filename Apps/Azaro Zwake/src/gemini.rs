@@ -89,10 +89,10 @@ impl Turn<'_> {
 
     fn run(&mut self, job: Job) -> Result<()> {
         self.call("initialize", json!({"protocolVersion": 1, "clientCapabilities": {}}))?;
-        let cwd = std::env::current_dir()?;
+        let cwd = job.cwd.clone().unwrap_or(std::env::current_dir()?);
         let mut resumed = None;
         if let Some(session) = job.session {
-            match self.call("session/resume", json!({"sessionId": session, "cwd": cwd, "mcpServers": []})) {
+            match self.call("session/resume", session_params(Some(&session), &cwd, job.mcp)) {
                 Ok(result) => resumed = Some((session, result)),
                 Err(e) => self.link.send(Event::Note(format!("could not continue the old conversation, starting a new one: {e}"))),
             }
@@ -100,7 +100,7 @@ impl Turn<'_> {
         let (session, opened) = match resumed {
             Some(r) => r,
             None => {
-                let result = self.call("session/new", json!({"cwd": cwd, "mcpServers": []}))?;
+                let result = self.call("session/new", session_params(None, &cwd, job.mcp))?;
                 let id = result["sessionId"].as_str().ok_or_else(|| Error::other("no session id"))?.to_string();
                 (id, result)
             }
@@ -120,6 +120,9 @@ impl Turn<'_> {
         self.call("session/set_mode", json!({"sessionId": session, "modeId": "default"}))?;
         self.showing = true;
         let done = self.call("session/prompt", json!({"sessionId": session, "prompt": [{"type": "text", "text": job.prompt}]}))?;
+        if let Some(usage) = crate::metrics::acp_usage(&done) {
+            self.link.send(Event::Usage(usage));
+        }
         if done["stopReason"] != "end_turn" {
             self.link.send(Event::Note(format!("turn ended early: {}", done["stopReason"])));
         }
@@ -130,6 +133,9 @@ impl Turn<'_> {
 pub fn turn(job: Job, link: &Link) -> Result<()> {
     // no --dangerously-skip-permissions: then agy would never ask, and risky commands could not be stopped
     let mut command = Command::new(program());
+    if let Some(cwd) = &job.cwd {
+        command.current_dir(cwd);
+    }
     command.arg("acp").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(link::error_output());
     let mut child = link::own_group(&mut command).spawn()?;
     let stop = job.stop.clone();
@@ -143,6 +149,17 @@ pub fn turn(job: Job, link: &Link) -> Result<()> {
     result
 }
 
+fn session_params(session: Option<&str>, cwd: &std::path::Path, mcp: bool) -> Value {
+    let mut params = json!({"cwd": cwd});
+    if let Some(id) = session {
+        params["sessionId"] = json!(id);
+    }
+    if !mcp {
+        params["mcpServers"] = json!([]);
+    }
+    params
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,5 +171,15 @@ mod tests {
         assert_eq!(permission_choice(&options, false)["outcome"]["optionId"], "deny");
         let only_always = json!([{"optionId": "always", "kind": "allow_always"}]);
         assert_eq!(permission_choice(&only_always, true)["outcome"]["outcome"], "cancelled");
+    }
+
+    #[test]
+    fn session_params_include_empty_mcp_servers_only_when_disabled() {
+        let cwd = std::path::Path::new("/tmp");
+        let disabled = session_params(None, cwd, false);
+        assert_eq!(disabled["mcpServers"], json!([]));
+        let enabled = session_params(Some("s1"), cwd, true);
+        assert_eq!(enabled["sessionId"], "s1");
+        assert!(enabled.get("mcpServers").is_none());
     }
 }

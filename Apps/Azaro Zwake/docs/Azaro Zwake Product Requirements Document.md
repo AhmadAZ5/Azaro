@@ -28,6 +28,7 @@ Built 3 Dec 2026. Everything lives where the project and the app are, never forc
   settings.json  rules.md  skills/
   global/chat.md
   claude/  gemini/  codex/      chat.md (private), memory.json
+<app>/azaro-zwake-data/  options.json  limiter.json  seen.txt
 <app>/azaro-zwake-data/shared/  rules.md  vocab.md  skills/   every project
 ```
 
@@ -37,7 +38,7 @@ Built 3 Dec 2026. Everything lives where the project and the app are, never forc
 4. Chats are written as `- Name: message OVERR` with JOINED and LEFT lines. `dropoff.md` stays in the project root
 5. An unknown `.zwake` needs trust before anything in it is read
 6. Private is kept by not handing it over, it is not a file lock
-7. The connection files of section 4 are for hand run chats, Zwake does not touch them
+7. Since 4 Dec 2026 Zwake writes one `CONNECTION.md` for the whole team (see 5b), the two files of section 4 stay for hand run chats
 
 ## 4. Chat files
 
@@ -81,6 +82,31 @@ Proposed, not approved yet: before starting, each AI repeats its task in one lin
 2. File edits and commands are never auto approved, they land in the inbox. Exceptions, asked for by Eng.Awni: after `go` Claude runs unasked (narrowed in `/settings`), and Gemini is answered yes by Zwake, but risky commands (delete, push, hard reset, force) always ask. Before 4 Dec 2026 Gemini ran with `--dangerously-skip-permissions`, so rule 1 is only a request for it. Its desk says NO APPROVALS
 3. Through Zwake, turns, mute, ban and the loop limit are enforced because Zwake decides who starts. In hand run chats they depend on the AI obeying
 
+## 5a. Autopilot and metrics (4 Dec 2026)
+
+1- autopilot is the default, `/fullsecurity` goes back to plain go
+2- stages: plan, review and rubric, build, test run by Zwake, score, up to 3 repairs, report. He is only asked about the product
+3- risky commands ask in both modes
+4- `/metrics` draws tokens, time, peak RAM, his messages, approvals and build results
+5- open: the same 3 small jobs in plain Claude Code and in Zwake, side by side, before claiming Zwake saves anything
+
+## 5b. Talk, hiring and tokens (4 Dec 2026)
+
+1- one `CONNECTION.md` per project, Zwake passes the turns, 10 messages without him at most
+2- the right hand fronts global, `@name` anywhere in a line wakes only those tagged (ignoring emails, unknown handles, and doctor), and `@all` wins for everyone
+3- hiring names provider, model, job and reason
+4- the cheaper program builds and reports, Claude judges on low effort, repairs after two failures
+6- shared skills (`icm-architect`, `ponytail`, `prompt-master`, `i-have-adhd`, `unslop`, `copywriting`, `brag-slim`, `brag`, `mem-search`, `understand`) are tuned for Zwake and Azaro, seeded from `skills/` next to the app without overwriting user-edited skills or `rules.md`, and loaded only on demand; `mem-search` reads `STATUS.md` and `MEMORY.md` first before doing a three-step light search across archived logs, and `understand` maps layers and guided tours into `docs/` or standalone `docs/visuals/` HTML without external plugins
+7- `/main` and `zwake main` open Rema's personal office desk (`Apps/Azaro Rema` + private state in `azaro-zwake-data/main/`) with Rema's welcome splash, layered portrait and `/wardrobe` editor (`src/wardrobe.rs`, inspired by Maeve's Academy with thank-you credit; private local art stays outside git and is not MIT, falling back to the original MIT portrait), month calendar with read-only ICS feeds, 4-state task list with side notes, toggleable reminders, focus timer, daily quote, room launcher, Claude -> Gemini -> free OpenRouter fallback, and safe `DropPoint` file dropping across Zwake
+
+## 5c. Saving tokens (5 Dec 2026)
+
+1- `/limiter`: a daily Claude limit in points of the weekly allowance, starts at 15, counted from the first reading of the local day, shared by all projects
+2- at the limit no new Claude turn or judge call starts, Gemini works, autopilot waits for `go`
+3- `/compact` swaps a long conversation for a summary, suggested once past 100 thousand tokens a message
+4- `/settings` switch, off by default: opus and default Claude run on sonnet
+5- the test command's passing and progress lines are not sent back to the AIs
+
 ## 6. Screen
 
 ```
@@ -98,7 +124,7 @@ Proposed, not approved yet: before starting, each AI repeats its task in one lin
 1. Keyboard first. Since 4 Dec 2026 Azaro Terminal sends left clicks to apps that ask, Zwake uses them for `...`
 2. A program that is missing or signed out is greyed out (not built)
 3. Status colours match Azaro Terminal: working aqua, needs you yellow, ready green, asleep grey
-4. Built 3 Dec 2026: the sketch above as a live full screen (ratatui), with a sunrise on start and each AI's limits on its desk. `/ban /mute /promote /push` are not built
+4. Built 3 Dec 2026: the sketch above as a live full screen (ratatui), with a sunrise on start and each AI's limits on its desk. `/ban /mute /promote /push` are not built. On every launch the splash shows a short what's new highlight under the version when the width fits, and the opening chat welcome shows that one-line summary once per version (saved app-wide in `azaro-zwake-data/seen.txt`)
 
 Limits come from each program without sending a message to a model: Claude `get_usage` control request (percent used), Codex `app-server` `account/rateLimits/read` (percent used, window length depends on the plan), `agy usage` (percent remaining). Shown as percent remaining
 
@@ -136,6 +162,7 @@ Checked from each program's help text on 3 Dec 2026, not yet run
 7. Built 4 Dec 2026: `/quick`, `/allow`, `/plan`, `/compare`, wrapping typing box with a cursor, command suggestions, actions behind `...`
    Not built: members working at the same time, claimed files, `/push`, Codex
 6. v4: visual view for beginners (files light up, each step in plain words), useful for TripleA
+7. Built 7 Dec 2026: isolated git worktrees (`/worktree`, auto-created per group when git has commits), `/diff` review overlay with shared checkout guard, in-progress merge refusal, and one-step local commit / PR prep, plus `/remote` token-protected phone/browser bridge (off by default, `127.0.0.1` only for `/remote on`, plain HTTP on `/remote lan` so use only on a trusted network or Tailscale; per-question Allow/Deny ids, busy rejection, confirm + diff fingerprint guard on phone merge/discard). Adapted under MIT from T3 Code, see `docs/t3code-license.txt`; Phase 2 desktop workspace handoff recorded in Azaro Code's PRD
 
 ## 9. Icon
 

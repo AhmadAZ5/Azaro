@@ -8,6 +8,8 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
 pub enum Event {
+    /// what a slash command found or did, shown as a note
+    Told(String),
     Session { id: String, model: String },
     Say(String),
     /// A piece of a reply that is still arriving
@@ -21,19 +23,36 @@ pub enum Event {
     /// The saved model was refused
     DropModel,
     Limits(Vec<Limit>),
+    /// the limits could not be read
+    NoLimits(String),
+    /// tokens the last call carried, how long the conversation has become
+    Context(u64),
+    /// tokens of this turn
+    Usage(Value),
+    /// the check command ended, None: not allowed to run
+    Checked { passed: Option<bool>, output: String },
     Models(Result<Vec<(String, String)>, String>),
+    /// (id, hint) of every model, for the suggestions
+    Catalog(Vec<(String, String)>),
     /// The quick checks are in
     Doctor { report: String, problem: String },
     /// /setup finished
     Setup(Result<String, String>),
+    /// Calendar feed sync result for /main
+    CalSynced(Result<Vec<crate::rema::CalEvent>, String>),
+    /// Free OpenRouter models fetched for Rema's fallback
+    FreeModels(Vec<String>),
+    Remote(crate::web::RemoteAction),
     Done(Option<String>),
 }
 
 pub enum Msg {
     Key(KeyEvent),
     Paste(String),
-    /// left button, screen row
-    Click(u16),
+    /// left button pressed, screen (column, row)
+    Click(u16, u16),
+    /// held and moved, or let go, there
+    Drag(u16, u16),
     /// true is up
     Wheel(bool),
     Redraw,
@@ -44,6 +63,10 @@ pub struct Job {
     pub prompt: String,
     pub model: Option<String>,
     pub session: Option<String>,
+    /// how hard to think, None is the program's own
+    pub effort: Option<&'static str>,
+    pub mcp: bool,
+    pub cwd: Option<std::path::PathBuf>,
     pub stop: Stopper,
 }
 
@@ -85,32 +108,54 @@ pub fn error_output() -> Stdio {
     log_file().map_or_else(Stdio::null, Stdio::from)
 }
 
-/// How a running turn is stopped: (asked to stop, process id of the program)
+#[derive(Default)]
+struct Running {
+    stop: bool,
+    pid: u32,
+    peak_mb: u64,
+}
+
+/// How a running turn is stopped, and how much memory it took
 #[derive(Clone, Default)]
-pub struct Stopper(Arc<Mutex<(bool, u32)>>);
+pub struct Stopper(Arc<Mutex<Running>>);
 
 impl Stopper {
-    fn with(&self, change: impl FnOnce(&mut (bool, u32))) {
+    fn with<T>(&self, change: impl FnOnce(&mut Running) -> T) -> T {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        change(&mut state);
-        if state.0 && state.1 != 0 {
-            kill_tree(state.1);
-            state.1 = 0;
+        let result = change(&mut state);
+        if state.stop && state.pid != 0 {
+            kill_tree(state.pid);
+            state.pid = 0;
         }
+        result
     }
 
     /// Stop may have been pressed before the program was up
     pub fn started(&self, pid: u32) {
-        self.with(|s| s.1 = pid);
+        self.with(|s| s.pid = pid);
+        let watched = self.clone();
+        std::thread::spawn(move || {
+            // ends with the program: done and stop both clear the id
+            while watched.with(|s| s.pid) == pid {
+                let used = crate::ram::tree(pid).unwrap_or(0);
+                watched.with(|s| s.peak_mb = s.peak_mb.max(used));
+                std::thread::sleep(std::time::Duration::from_millis(700));
+            }
+        });
+    }
+
+    /// The most memory the program and what it started held, 0 when never measured
+    pub fn peak_mb(&self) -> u64 {
+        self.with(|s| s.peak_mb)
     }
 
     /// The program has ended, its id may soon belong to something else
     pub fn done(&self) {
-        self.with(|s| s.1 = 0);
+        self.with(|s| s.pid = 0);
     }
 
     pub fn stop(&self) {
-        self.with(|s| s.0 = true);
+        self.with(|s| s.stop = true);
     }
 }
 

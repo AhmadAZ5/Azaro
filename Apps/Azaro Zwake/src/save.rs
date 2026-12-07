@@ -1,4 +1,4 @@
-// /save and /undo: dated copies of the project in saves/, plain folders you can open yourself
+// /save and /undo: dated copies of the project in .zwake/saves/, plain folders you can open yourself
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,9 +14,9 @@ fn text<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
-/// Secrets are not worth a second copy on disk
+/// Secrets are not worth a second copy on disk, and /undo must never unsay what the AIs told each other
 fn private(path: &Path) -> bool {
-    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(".env") && n != ".env.example")
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == crate::store::CONNECTION || (n.starts_with(".env") && n != ".env.example"))
 }
 
 /// Every file under `root`, relative to it. Links are skipped, they can point anywhere
@@ -69,9 +69,13 @@ fn copy(from: &Path, to: &Path) -> Result<(), String> {
     fs::copy(from, to).map(drop).map_err(text)
 }
 
+fn saves_dir(folder: &Path) -> PathBuf {
+    folder.join(".zwake").join("saves")
+}
+
 /// Saves Zwake made, newest first
 pub fn list(folder: &Path) -> Vec<String> {
-    let mut found: Vec<String> = fs::read_dir(folder.join("saves"))
+    let mut found: Vec<String> = fs::read_dir(saves_dir(folder))
         .into_iter()
         .flatten()
         .flatten()
@@ -88,11 +92,13 @@ pub fn save(folder: &Path, stamp: &str, label: &str, prune: bool) -> Result<Stri
     if wanted.len() > MAX_FILES || bytes > MAX_BYTES {
         return Err("the project is too big to copy (500 MB or 20000 files)".into());
     }
-    let saves = folder.join("saves");
+    let zwake = folder.join(".zwake");
+    let saves = saves_dir(folder);
     fs::create_dir_all(&saves).map_err(text)?;
+    crate::store::hide_dir(&zwake);
     // copies of a project must never end up in its git
-    if !saves.join(".gitignore").exists() {
-        fs::write(saves.join(".gitignore"), "*\n").map_err(text)?;
+    if !zwake.join(".gitignore").exists() {
+        fs::write(zwake.join(".gitignore"), "*\n").map_err(text)?;
     }
     let label: String = label.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { ' ' }).take(40).collect();
     let mut name = format!("{stamp} {}", label.trim()).trim().to_string();
@@ -123,7 +129,7 @@ pub struct Changes {
 }
 
 pub fn changes(folder: &Path, name: &str) -> Result<Changes, String> {
-    let from = folder.join("saves").join(name);
+    let from = saves_dir(folder).join(name);
     let made: SystemTime = fs::metadata(from.join(MARK)).and_then(|m| m.modified()).map_err(text)?;
     let mut saved = Vec::new();
     walk(&from, Path::new(""), &mut saved)?;
@@ -139,7 +145,7 @@ pub fn changes(folder: &Path, name: &str) -> Result<Changes, String> {
 }
 
 pub fn apply(folder: &Path, name: &str, changes: &Changes) -> Result<(), String> {
-    let from = folder.join("saves").join(name);
+    let from = saves_dir(folder).join(name);
     for file in &changes.restore {
         copy(&from.join(file), &folder.join(file))?;
     }
@@ -165,7 +171,7 @@ mod tests {
         fs::write(folder.join(".env"), "KEY=1").unwrap();
         sleep(Duration::from_millis(30));
         let name = save(&folder, "2026-12-04_01-00-00", "before ../x", true).unwrap();
-        assert!(!folder.join("saves").join(&name).join(".env").exists() && !name.contains('.'));
+        assert!(!saves_dir(&folder).join(&name).join(".env").exists() && !name.contains('.'));
         sleep(Duration::from_millis(30));
         fs::write(folder.join("src/a.txt"), "changed").unwrap();
         fs::remove_file(folder.join("b.txt")).unwrap();

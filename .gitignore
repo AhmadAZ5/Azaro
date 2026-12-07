@@ -1,2 +1,6 @@
 Apps/Azaro Terminal/Azaro Herdr Setup.exe
 /desktop.ini
+Apps/Azaro Rema/art/*
+!Apps/Azaro Rema/art/README.md
+**/azaro-zwake-data/main/maeve/
+DropPoint/
