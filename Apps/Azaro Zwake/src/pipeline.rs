@@ -30,7 +30,7 @@ pub struct Pipeline {
     /// the chat it runs in, by name because tabs move
     pub room: String,
     pub job: String,
-    /// who builds, in order. A repair goes to the first
+    /// who builds, in order. A repair climbs the cost ladder rather than handing over to the reviewer
     pub builders: Vec<String>,
     /// reviews, writes the rubric, scores and reports
     pub reviewer: String,
@@ -49,6 +49,16 @@ pub struct Pipeline {
     /// the save point taken at go, to tell the judge what changed
     pub save: Option<String>,
     pub changed: Vec<String>,
+    /// single file path when the slice targets one file
+    pub target_file: Option<std::path::PathBuf>,
+    /// every model family that built or attempted to build this slice
+    pub built_families: Vec<String>,
+    /// model keys already tried in the current turn (one try per model per turn)
+    pub tried_in_turn: Vec<String>,
+    /// true when Eng.Awni explicitly targeted one builder with @name
+    pub pinned_builder: bool,
+    /// a team room: its own builders take the first try, in their order
+    pub team: bool,
     building: usize,
 }
 
@@ -66,17 +76,43 @@ fn passes(reply: &str) -> bool {
 impl Pipeline {
     pub fn new(room: String, job: String, planned: bool, builders: Vec<String>, reviewer: String, base_rubric: String) -> Self {
         let (stage, plan) = if planned { (Stage::Review, job.clone()) } else { (Stage::Plan, String::new()) };
-        Self { room, job, builders, reviewer, base_rubric, stage, plan, rubric: String::new(), check: None, repairs: 0, passed: false, held: false, failure: String::new(), save: None, changed: Vec::new(), building: 0 }
+        Self {
+            room,
+            job,
+            builders,
+            reviewer,
+            base_rubric,
+            stage,
+            plan,
+            rubric: String::new(),
+            check: None,
+            repairs: 0,
+            passed: false,
+            held: false,
+            failure: String::new(),
+            save: None,
+            changed: Vec::new(),
+            target_file: None,
+            built_families: Vec::new(),
+            tried_in_turn: Vec::new(),
+            pinned_builder: false,
+            team: false,
+            building: 0,
+        }
     }
 
-    /// Who takes the turn for the current stage. The builder does the long work, the reviewer only judges
+    /// Who takes the turn for the current stage. Failed repairs climb the cost ladder instead of handing over to the reviewer
     pub fn who(&self) -> &str {
         match self.stage {
-            // twice failed is enough, the stronger judge repairs it
-            Stage::Build if self.repairs >= 2 => &self.reviewer,
             Stage::Build => &self.builders[self.building.min(self.builders.len() - 1)],
             Stage::Plan | Stage::Report => &self.builders[0],
             _ => &self.reviewer,
+        }
+    }
+
+    pub fn record_built_family(&mut self, family: &str) {
+        if !family.is_empty() && !self.built_families.iter().any(|f| f == family) {
+            self.built_families.push(family.to_string());
         }
     }
 
@@ -168,6 +204,7 @@ impl Pipeline {
 
     fn run(&mut self, stage: Stage) -> Next {
         self.stage = stage;
+        self.tried_in_turn.clear();
         Next::Run(self.who().to_string())
     }
 
@@ -253,7 +290,7 @@ mod tests {
         assert_eq!(p.checked(Some(false), "1 failed"), Next::Run("sara".into()));
         assert!(p.prompt().contains("1 failed") && p.label() == "BUILD repair 1/3");
         assert_eq!(p.replied("fixed"), Next::Check("cargo test".into()));
-        assert_eq!(p.checked(Some(false), "again"), Next::Run("z".into()), "twice failed goes to the judge");
+        assert_eq!(p.checked(Some(false), "again"), Next::Run("sara".into()), "repair climbs the ladder rather than handing over to the judge");
         p.replied("fixed");
         assert_eq!(p.checked(Some(true), ""), Next::Run("z".into()));
         assert_eq!(p.replied("all pass\nVERDICT: PASS"), Next::Run("sara".into()), "the builder reports");
@@ -266,7 +303,7 @@ mod tests {
         let mut p = pipeline();
         p.replied("CHECK: none");
         assert_eq!(p.replied("built"), Next::Run("z".into()));
-        for who in ["sara", "z", "z"] {
+        for who in ["sara", "sara", "sara"] {
             assert_eq!(p.replied("VERDICT: PASS mostly"), Next::Run(who.into()));
             p.replied("fixed");
         }

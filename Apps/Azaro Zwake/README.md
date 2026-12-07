@@ -42,11 +42,13 @@ On by default. `/fullsecurity` turns it off and `go` works the way it did before
 
 1. For a job that changes files they first ask you only about the product, with choices, then give a short plan
 2. You say `go` (or `go: <job>`). A reviewer checks the plan and writes the rubric: your base lines in `azaro-zwake-data/shared/rubric.md` plus a few for this job, and names the command that tests it
-3. A builder, Gemini or another cheaper one when there is one, plans, builds and writes the report. A Claude only reviews and scores, on low effort and Sonnet unless you named a model. Zwake runs the test command itself, so nobody can just say it passed. Every build starts with empty memories
-4. The reviewer scores the files changed since go against the rubric. A failed test or score goes back to the builder, after two failures the reviewer repairs, up to 3 repairs, then it asks you
-5. You get a short report about the product. `/undo` takes the whole build back, `Esc` stops it
-6. With one AI on the team it reviews its own work in a separate memory, a second AI makes a better judge
-7. Risky commands still ask, and so does the test command when its writer would have had to ask. Reviewing and repairing cost more tokens than one plain turn
+3. Your right hand coordinates the hardest slice and never builds with Claude automatically. Builders follow a cost ladder: Ollama, free OmniRoute, paid OmniRoute, Gemini, then Claude. First tries pick the cheapest model that clears the context-size and file gates (unknown local or gateway memory counts as 4k and big jobs skip small models). Each failed repair climbs one step up the ladder, up to 3 repairs, then asks you
+4. Four file levels: Level 1 weak free models receive one file's text and return an edit block that Zwake writes; Level 2 stronger free or local models edit one file with tools; Level 3 Gemini takes harder single-file slices; Level 4 Claude takes the hardest slices only when its reserve is known and not reached
+5. The reviewer is always from a different model family than every model that built the slice (judged by model name). If no disjoint reviewer is available, Zwake asks Eng.Awni instead of self-scoring
+6. Rate limits and timeouts put that model on cooldown, undo any half-made changes, and step once per model per turn to the next fallback without crashing; bad keys and refused permissions stop immediately. Secrets and paths outside a slice's single file are blocked both before sending and before writing. A job naming one file holds its builder to that file, with no commands, and Gemini gets it as text that Zwake writes back. Other jobs may open the whole project, never secrets or anything outside it. A team room keeps its own builders and order on the first try, repairs climb
+7. You get a short report about the product. `/undo` takes the whole build back, `Esc` stops it
+8. Risky commands still ask, and so does the test command when its writer would have had to ask. Reviewing and repairing cost more tokens than one plain turn
+9. Cost ladder, urgency climbing, and model-disjoint review adapted under MIT from CodeZero (CADTopo, [license](docs/cadtopo-license.txt)); context-size gating and failure cooldown adapted under MIT from [musistudio/claude-code-router](https://github.com/musistudio/claude-code-router) ([license](docs/ccr-license.txt))
 
 ## Talking and hiring
 

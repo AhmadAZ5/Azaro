@@ -89,6 +89,7 @@ Proposed, not approved yet: before starting, each AI repeats its task in one lin
 3- risky commands ask in both modes
 4- `/metrics` draws tokens, time, peak RAM, his messages, approvals and build results
 5- open: the same 3 small jobs in plain Claude Code and in Zwake, side by side, before claiming Zwake saves anything
+6- updated 7 Dec 2026 (`src/router.rs`): cost ladder (Ollama -> free OmniRoute -> paid OmniRoute -> Gemini -> Claude) with one-step urgency climbing per repair; four file levels (Level 1 weak free plain-text edit written by Zwake, Level 2 stronger free/local single-file tool edit, Level 3 Gemini single-file slice, Level 4 Claude hardest slice within known reserve); zero-token context-size gate treating unknown local/gateway memory as 4k; fail-closed Claude reserve check (refused when reached or unknown); model-disjoint reviewer by model name (asks Eng.Awni if none available); failure classification (rate limit/timeout cooldown + undo half-made changes + one-try fallback; fatal auth/permission stops immediately); secret and single-file path blocks before sending and before writing. MIT credits: CodeZero/CADTopo (`docs/cadtopo-license.txt`) and musistudio/claude-code-router (`docs/ccr-license.txt`)
 
 ## 5b. Talk, hiring and tokens (4 Dec 2026)
 

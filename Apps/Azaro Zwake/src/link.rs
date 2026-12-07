@@ -34,6 +34,8 @@ pub enum Event {
     Models(Result<Vec<(String, String)>, String>),
     /// (id, hint) of every model, for the suggestions
     Catalog(Vec<(String, String)>),
+    /// Metadata for routing and context gating
+    RouterCatalog(Vec<crate::omni::ModelMeta>),
     /// The quick checks are in
     Doctor { report: String, problem: String },
     /// /setup finished
@@ -66,6 +68,11 @@ pub struct Job {
     /// how hard to think, None is the program's own
     pub effort: Option<&'static str>,
     pub mcp: bool,
+    pub no_tools: bool,
+    /// the build may touch one file only
+    pub one_file: bool,
+    /// a build: even reading is asked about
+    pub guarded: bool,
     pub cwd: Option<std::path::PathBuf>,
     pub stop: Stopper,
 }

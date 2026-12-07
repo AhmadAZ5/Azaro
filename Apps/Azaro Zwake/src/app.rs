@@ -7,6 +7,7 @@ use crate::memory::{self, Target};
 use crate::options::{self, AfterGo, Options};
 use crate::pipeline::{Next, Pipeline, Stage};
 use crate::rema::{self, Desk, TaskState, Timer};
+use crate::router::{self, Candidate, Cooldowns, FailureKind, FileLevel};
 use crate::store::Store;
 use crate::team::{self, DOCTOR, Kind, Member, Talk, display};
 use crate::wardrobe::{self, LayerCache, WardrobeEditor};
@@ -117,6 +118,14 @@ pub struct Room {
     pub needs_you: bool,
 }
 
+struct RouteTurn {
+    candidate: Candidate,
+    /// the one file of a build whose job names exactly one
+    target_file: Option<PathBuf>,
+    build: bool,
+    pre_turn_save: Option<String>,
+}
+
 struct Turn {
     id: u64,
     /// a folder this turn may write in without asking
@@ -140,6 +149,8 @@ struct Turn {
     context: u64,
     /// set for /compact: the conversation as it was, put back if no summary comes
     compacting: Option<Talk>,
+    /// routing info for autopilot turns (ladder rung, single-file guard, pre-turn snapshot)
+    route: Option<RouteTurn>,
 }
 
 /// A worker's request the right hand is looking at
@@ -226,6 +237,11 @@ pub struct App {
     /// (column, row, first shown line, height) of the typing box, set when drawn
     pub box_at: (u16, u16, usize, u16),
     catalog: Vec<(String, String)>,
+    router_catalog: Vec<omni::ModelMeta>,
+    /// stands in for the running gateways in tests
+    #[cfg(test)]
+    served: Vec<omni::ModelMeta>,
+    cooldowns: Cooldowns,
     catalog_asked: bool,
     /// (room, member) pairs that wrote a joined line this run
     joined: Vec<(String, String)>,
@@ -422,6 +438,10 @@ impl App {
             last_click: None,
             box_at: (0, 0, 0, 0),
             catalog: Vec::new(),
+            router_catalog: Vec::new(),
+            #[cfg(test)]
+            served: Vec::new(),
+            cooldowns: Cooldowns::default(),
             catalog_asked: false,
             joined: Vec::new(),
             main_mode: false,
@@ -711,11 +731,11 @@ impl App {
     }
 
     fn start(&mut self, index: usize) {
-        self.start_turn(index, None);
+        self.start_turn(index, None, None);
     }
 
     /// `stage`: the autopilot's own (prompt, memory) instead of the chat's
-    fn start_turn(&mut self, index: usize, stage: Option<(String, String)>) {
+    fn start_turn(&mut self, index: usize, stage: Option<(String, String)>, route: Option<RouteTurn>) {
         let (chat, latest) = self.asked.clone();
         let piped = stage.is_some();
         let (staged, key) = match stage {
@@ -757,7 +777,28 @@ impl App {
             None => latest.clone(),
         };
         let is_staged = staged.is_some();
-        if let Some(staged) = staged {
+        let folder = self.room_folder(chat);
+        let member = &mut self.team[index];
+        let talk = member.talks.entry(key.clone()).or_default();
+        if let Some(mut staged) = staged {
+            if let Some(rt) = route.as_ref()
+                && rt.candidate.file_level == FileLevel::HandedText
+                && let Some(rel) = rt.target_file.as_ref()
+                && !key.starts_with("check:")
+            {
+                match router::build_handed_prompt(&staged, rel, &folder) {
+                    Ok(handed) => staged = handed,
+                    Err(why) => {
+                        member.working_since = None;
+                        self.pipeline = None;
+                        self.tell(chat, &format!("autopilot stopped: {why}"));
+                        return;
+                    }
+                }
+            }
+            if let Some(rel) = route.as_ref().filter(|rt| rt.candidate.file_level != FileLevel::HandedText).and_then(|rt| rt.target_file.as_ref()) {
+                staged = format!("{staged}\n\nThis turn may open, search and write one file only: {}. No commands, Zwake runs the test.", rel.display());
+            }
             prompt = staged;
         } else if let Some(relay) = self.relay.as_mut().filter(|_| chat == 0) {
             // only what is new to them, not the chat: that is what keeps talking cheap
@@ -788,11 +829,39 @@ impl App {
         }
         (talk.briefed, talk.roster) = (version, roster);
         let session = talk.session.clone();
+        let one_file = route.as_ref().is_some_and(|rt| rt.target_file.is_some());
+        let guarded = route.as_ref().is_some_and(|rt| rt.build);
+        let (kind, model, no_tools) = if let Some(rt) = route.as_ref() {
+            if let Err(why) = router::check_content_safe("prompt", &prompt) {
+                self.pipeline = None;
+                self.tell(chat, &format!("autopilot refused to send: {why}"));
+                return;
+            }
+            if let Some(rel) = rt.target_file.as_ref() {
+                if let Err(why) = router::check_path_allowed(&folder, rel, Some(rel)) {
+                    self.pipeline = None;
+                    self.tell(chat, &format!("autopilot refused to send: {why}"));
+                    return;
+                }
+                if folder.join(rel).is_file()
+                    && let Ok(text) = std::fs::read_to_string(folder.join(rel))
+                    && let Err(why) = router::check_content_safe(&rel.to_string_lossy(), &text)
+                {
+                    self.pipeline = None;
+                    self.tell(chat, &format!("autopilot refused to send: {why}"));
+                    return;
+                }
+            }
+            (rt.candidate.kind, rt.candidate.model.clone(), rt.candidate.file_level == FileLevel::HandedText)
+        } else {
+            (kind, self.team[index].model.clone(), false)
+        };
+        let member = &mut self.team[index];
         member.working_since = Some(Instant::now());
-        let model = if member.is_doctor() { Some(self.options.doctor_model.clone()).filter(|m| !m.is_empty()) } else { member.model.clone() };
+        let model = if member.is_doctor() { Some(self.options.doctor_model.clone()).filter(|m| !m.is_empty()) } else { model };
         let stop = Stopper::default();
         // judging is short work: low effort, and Sonnet unless you named a model
-        let paid = member.paid();
+        let paid = kind == Kind::Claude && model.as_deref().and_then(claude::gateway).is_none();
         let judging = key.starts_with("check:") && paid;
         let effort = judging.then_some("low");
         let model = model.or_else(|| judging.then(|| "sonnet".to_string()));
@@ -801,11 +870,24 @@ impl App {
             Kind::Claude => paid && self.options.claude_mcp,
             Kind::Gemini => self.options.gemini_mcp,
             Kind::Codex => false,
-        };
-        let cwd = self.worktrees.get(&self.room_name(chat)).map(|w| w.path.clone());
-        let job = Job { prompt, model, session, effort, mcp, cwd, stop: stop.clone() };
+        } && !one_file;
+        let mut cwd = self.worktrees.get(&self.room_name(chat)).map(|w| w.path.clone());
+        let mut session = session;
+        // agy reads without asking, so a handed turn starts fresh in an empty folder
+        if no_tools && kind == Kind::Gemini {
+            let empty = std::env::temp_dir().join(format!("zwake-handed-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&empty);
+            if let Err(why) = std::fs::create_dir_all(&empty) {
+                self.pipeline = None;
+                self.team[index].working_since = None;
+                self.tell(chat, &format!("autopilot stopped: {why}"));
+                return;
+            }
+            (cwd, session) = (Some(empty), None);
+        }
+        let job = Job { prompt, model, session, effort, mcp, no_tools, one_file, guarded, cwd, stop: stop.clone() };
         self.turns_started += 1;
-        self.turn = Some(Turn { id: self.turns_started, writes: None, member: index, chat, reply: String::new(), auto, stop, stopped: false, visual: None, key, piped, usage: None, started: Instant::now(), context: 0, compacting: None });
+        self.turn = Some(Turn { id: self.turns_started, writes: None, member: index, chat, reply: String::new(), auto, stop, stopped: false, visual: None, key, piped, usage: None, started: Instant::now(), context: 0, compacting: None, route });
         #[cfg(test)]
         if self.offline {
             self.sent = job.prompt;
@@ -1075,6 +1157,31 @@ impl App {
         first(|m| m.promoted).or_else(|| first(|m| m.kind == Kind::Claude)).or_else(|| first(|_| true))
     }
 
+    fn undo_pre_turn(&mut self, chat: usize, save_name: Option<&str>) {
+        let folder = self.room_folder(chat);
+        if let Some(name) = save_name
+            && let Err(why) = save::changes(&folder, name).and_then(|changes| save::apply(&folder, name, &changes))
+        {
+            self.tell(chat, &format!("could not undo the half made changes: {why}"));
+        }
+    }
+
+    /// Asked at every go, a gateway may have started or stopped since. Only what already runs
+    fn load_router_catalog(&mut self) {
+        #[cfg(test)]
+        if self.offline {
+            if !self.served.is_empty() {
+                self.router_catalog = self.served.clone();
+            }
+            return;
+        }
+        self.router_catalog = ["ollama", "omni"].iter().flat_map(|by| omni::catalog(by).unwrap_or_default()).collect();
+    }
+
+    fn room_candidates(&self) -> Vec<Candidate> {
+        router::build_candidates(&self.team, &self.router_catalog)
+    }
+
     /// Starts the autopilot on a go. false when this go is an ordinary message
     fn autopilot(&mut self, chat: usize, prompt: &str, targets: &[usize], approved: Option<String>) -> bool {
         // "go: job" names its job, a bare go builds what was just talked about
@@ -1092,34 +1199,84 @@ impl App {
         };
         let able: Vec<usize> = targets.iter().copied().filter(|&i| Self::able(&self.team[i])).collect();
         let Some(&first) = able.first() else { return false };
-        // a Claude judges when there is one: it is called least and thinks best
-        let claude = |m: &Member| Self::able(m) && m.paid();
-        let judge = self.team.iter().position(|m| claude(m) && m.promoted).or_else(|| self.team.iter().position(claude)).or_else(|| self.lead()).unwrap_or(first);
-        let (builders, reviewer) = match self.group_at(chat) {
+        self.load_router_catalog();
+        let candidates = self.room_candidates();
+        let folder = self.room_folder(chat);
+        let target_file = router::target_file_from_job(&job, &folder);
+        let file_bytes = target_file
+            .as_ref()
+            .and_then(|rel| std::fs::metadata(folder.join(rel)).ok())
+            .map_or(0, |m| m.len() as usize);
+        let est_tokens = router::estimate_tokens(&job, file_bytes, true);
+        let able_team_count = self.team.iter().filter(|m| Self::able(m)).count();
+        let pinned_builder = self.group_at(chat).is_none() && able.len() == 1 && able_team_count > 1;
+        let now = Instant::now();
+        let limiter = self.store.limiter();
+
+        let (builders, reviewer_cand, built_families) = match self.group_at(chat) {
             Some(g) => {
                 let group = &self.groups[g];
                 let builders: Vec<usize> = group.members.iter().filter_map(|n| team::find(&self.team, n)).filter(|&i| Self::able(&self.team[i])).collect();
-                let reviewer = if builders.contains(&judge) { team::find(&self.team, &group.lead) } else { Some(judge) };
-                (builders, reviewer)
+                if builders.is_empty() {
+                    return false;
+                }
+                let built: Vec<String> = builders.iter().map(|&i| router::model_family(self.team[i].kind, self.team[i].model.as_deref())).collect();
+                let rev = router::select_reviewer(&candidates, &built, &self.cooldowns, now, &limiter);
+                match rev {
+                    Ok(r) => (builders.into_iter().map(|i| self.team[i].name.clone()).collect(), r, built),
+                    Err(why) => {
+                        self.rooms[chat].needs_you = true;
+                        self.tell(chat, &why);
+                        self.ping("autopilot needs you");
+                        return true;
+                    }
+                }
             }
             None => {
-                // one builder keeps the tokens down, the cheaper program first, and someone else judges when there is anyone else
-                let free = |i: &usize| *i != judge;
-                let builder = if able.len() == 1 {
-                    first
+                let mut built = Vec::new();
+                let first_builder = if pinned_builder {
+                    router::candidate_from_member(&self.team[first], &self.router_catalog)
                 } else {
-                    able.iter().copied().filter(free).find(|&i| !self.team[i].paid()).or_else(|| able.iter().copied().find(free)).unwrap_or(first)
+                    match router::select_builder(&candidates, 0, est_tokens, target_file.is_some(), &[], &self.cooldowns, now, &limiter, &[]) {
+                        Ok(c) => c,
+                        Err(why) => {
+                            self.rooms[chat].needs_you = true;
+                            self.tell(chat, &format!("NEED ENG.AWNI: {why}"));
+                            self.ping("autopilot needs you");
+                            return true;
+                        }
+                    }
                 };
-                let other = (0..self.team.len()).find(|&i| i != builder && Self::able(&self.team[i]));
-                (vec![builder], if judge != builder { Some(judge) } else { other.or(Some(builder)) })
+                if pinned_builder {
+                    built.push(first_builder.family.clone());
+                } else {
+                    // Check disjoint reviewer availability against cheapest initial builder
+                    built.push(first_builder.family.clone());
+                }
+                let rev = match router::select_reviewer(&candidates, &built, &self.cooldowns, now, &limiter) {
+                    Ok(r) => r,
+                    Err(why) => {
+                        self.rooms[chat].needs_you = true;
+                        self.tell(chat, &why);
+                        self.ping("autopilot needs you");
+                        return true;
+                    }
+                };
+                (vec![first_builder.member], rev, if pinned_builder { built } else { Vec::new() })
             }
         };
-        let Some(reviewer) = reviewer.filter(|_| !builders.is_empty()) else { return false };
-        let builders: Vec<String> = builders.into_iter().map(|i| self.team[i].name.clone()).collect();
-        let reviewer = self.team[reviewer].name.clone();
+
+        let reviewer = reviewer_cand.member.clone();
         self.tell(chat, &format!("autopilot: {} builds, {reviewer} reviews and scores. Esc stops it", builders.join(" then ")));
         let mut pipeline = Pipeline::new(room.clone(), job, planned, builders, reviewer, self.store.rubric());
-        pipeline.save = save::list(&self.folder).into_iter().next();
+        // a team's own copy needs its own save point, the one taken at go is of the main project
+        pipeline.save = if folder == self.folder { save::list(&folder).into_iter().next() } else { save::save(&folder, &chat::stamp(), "before go", true).ok() };
+        pipeline.team = self.group_at(chat).is_some();
+        pipeline.target_file = target_file;
+        pipeline.pinned_builder = pinned_builder;
+        for fam in built_families {
+            pipeline.record_built_family(&fam);
+        }
         // every build starts with an empty head, the plan and rubric carry what matters
         for member in &mut self.team {
             member.talks.remove(&format!("build:{room}"));
@@ -1165,11 +1322,79 @@ impl App {
         };
         match next {
             Next::Run(who) => {
-                let Some(index) = team::find(&self.team, &who).filter(|&i| Self::able(&self.team[i])) else {
-                    self.pipeline = None;
-                    return self.tell(chat, &format!("autopilot stopped, {who} can't work, F2 to see why"));
+                let candidates = self.room_candidates();
+                let limiter = self.store.limiter();
+                let now = Instant::now();
+                self.cooldowns.clear_expired(now);
+
+                let (stage, repairs, target_file, pinned, tried, built) = (
+                    pipeline.stage,
+                    pipeline.repairs,
+                    pipeline.target_file.clone(),
+                    pipeline.pinned_builder,
+                    pipeline.tried_in_turn.clone(),
+                    pipeline.built_families.clone(),
+                );
+                let prompt = pipeline.prompt();
+                let folder = self.room_folder(chat);
+                let file_bytes = target_file
+                    .as_ref()
+                    .and_then(|rel| std::fs::metadata(folder.join(rel)).ok())
+                    .map_or(0, |m| m.len() as usize);
+                let est_tokens = router::estimate_tokens(&prompt, file_bytes, true);
+
+                // a team's builder keeps the first try unless it can't take it, a repair climbs
+                let own = (stage == Stage::Build && pipeline.team && repairs == 0)
+                    .then(|| team::find(&self.team, &who).filter(|&i| Self::able(&self.team[i])))
+                    .flatten()
+                    .map(|i| router::candidate_from_member(&self.team[i], &self.router_catalog))
+                    .filter(|c| !tried.contains(&c.key()) && !self.cooldowns.is_cooling(&c.key(), now) && router::fits_gates(c, est_tokens, target_file.is_some()));
+
+                let picked: Result<Candidate, String> = match stage {
+                    Stage::Build if own.is_some() => own.ok_or_else(String::new),
+                    Stage::Build if !pinned => router::select_builder(&candidates, repairs, est_tokens, target_file.is_some(), &tried, &self.cooldowns, now, &limiter, &built),
+                    Stage::Review | Stage::Score => {
+                        let pool: Vec<Candidate> = candidates.into_iter().filter(|c| !tried.contains(&c.key())).collect();
+                        let current = pool.iter().find(|c| {
+                            c.member == pipeline.reviewer
+                                && !built.contains(&c.family)
+                                && !self.cooldowns.is_cooling(&c.key(), now)
+                                && (c.tier != router::Tier::Claude || limiter.auto_allowed().is_ok())
+                        });
+                        match current.cloned() {
+                            Some(c) => Ok(c),
+                            None => router::select_reviewer(&pool, &built, &self.cooldowns, now, &limiter),
+                        }
+                    }
+                    _ => match team::find(&self.team, &who).filter(|&i| Self::able(&self.team[i])) {
+                        Some(idx) => Ok(router::candidate_from_member(&self.team[idx], &self.router_catalog)),
+                        None => Err(format!("autopilot stopped, {who} can't work, F2 to see why")),
+                    },
                 };
-                if let Some(why) = self.spent(index) {
+
+                let cand = match picked {
+                    Ok(c) => c,
+                    Err(why) => {
+                        if let Some(limit_why) = limiter.reached() {
+                            if let Some(p) = self.pipeline.as_mut() {
+                                p.held = true;
+                            }
+                            self.rooms[chat].needs_you = true;
+                            self.tell(chat, &format!("autopilot is waiting: {limit_why}. Then say go here and it carries on"));
+                            return self.ping("autopilot needs you");
+                        }
+                        self.pipeline = None;
+                        self.rooms[chat].needs_you = true;
+                        self.tell(chat, &why);
+                        return self.ping("autopilot needs you");
+                    }
+                };
+
+                let Some(index) = team::find(&self.team, &cand.member).filter(|&i| Self::able(&self.team[i])) else {
+                    self.pipeline = None;
+                    return self.tell(chat, &format!("autopilot stopped, {} can't work, F2 to see why", cand.member));
+                };
+                if cand.tier == router::Tier::Claude && let Err(why) = limiter.auto_allowed() {
                     if let Some(p) = self.pipeline.as_mut() {
                         p.held = true;
                     }
@@ -1177,12 +1402,26 @@ impl App {
                     self.tell(chat, &format!("autopilot is waiting: {why}. Then say go here and it carries on"));
                     return self.ping("autopilot needs you");
                 }
+                if let Some(p) = self.pipeline.as_mut() {
+                    let key_id = cand.key();
+                    if !p.tried_in_turn.contains(&key_id) {
+                        p.tried_in_turn.push(key_id);
+                    }
+                    if matches!(stage, Stage::Build) {
+                        p.record_built_family(&cand.family);
+                    }
+                    if matches!(stage, Stage::Review | Stage::Score) {
+                        p.reviewer = cand.member.clone();
+                    }
+                }
+
+                let Some(pipeline) = self.pipeline.as_ref() else { return };
                 let key = format!("{}:{}", if pipeline.judging() { "check" } else { "build" }, pipeline.room);
                 if let (Stage::Score, Some(name)) = (pipeline.stage, pipeline.save.clone()) {
-                    let changed = save::changes(&self.folder, &name)
+                    let changed = save::changes(&folder, &name)
                         .map(|c| {
                             let old = c.restore.iter().map(|f| {
-                                let tag = if self.folder.join(f).exists() { "edited" } else { "deleted" };
+                                let tag = if folder.join(f).exists() { "edited" } else { "deleted" };
                                 format!("{} ({tag})", f.display())
                             });
                             let added = c.delete.iter().map(|f| format!("{} (added)", f.display()));
@@ -1196,9 +1435,17 @@ impl App {
                 let Some(pipeline) = self.pipeline.as_ref() else { return };
                 let _ = self.store.write_stage(&pipeline.contract(), &pipeline.plan, &pipeline.rubric, None);
                 let (prompt, job, label) = (pipeline.prompt(), pipeline.job.clone(), pipeline.label());
-                self.tell(chat, &format!("{label}: {}", display(&who)));
+                let pre_turn_save = if matches!(stage, Stage::Build) { save::snapshot(&folder).ok() } else { None };
+                self.tell(chat, &format!("{label}: {}", display(&cand.member)));
                 self.asked = (chat, format!("go: {job}"));
-                self.start_turn(index, Some((prompt, key)));
+                let target_file = target_file.filter(|_| stage == Stage::Build);
+                let mut cand = cand;
+                // Zwake can't stop agy reading, so Gemini gets a one-file slice as text and Zwake writes it
+                if target_file.is_some() && cand.kind == Kind::Gemini {
+                    cand.file_level = FileLevel::HandedText;
+                }
+                let rt = RouteTurn { candidate: cand, target_file, build: stage == Stage::Build, pre_turn_save };
+                self.start_turn(index, Some((prompt, key)), Some(rt));
             }
             Next::Check(command) => self.start_check(chat, command),
             Next::Pause => {
@@ -1231,7 +1478,7 @@ impl App {
         let stop = Stopper::default();
         self.turns_started += 1;
         let key = self.talk_of(chat);
-        self.turn = Some(Turn { id: self.turns_started, writes: None, member: index, chat, reply: String::new(), auto: AfterGo::Ask, stop: stop.clone(), stopped: false, visual: None, key, piped: true, usage: None, started: Instant::now(), context: 0, compacting: None });
+        self.turn = Some(Turn { id: self.turns_started, writes: None, member: index, chat, reply: String::new(), auto: AfterGo::Ask, stop: stop.clone(), stopped: false, visual: None, key, piped: true, usage: None, started: Instant::now(), context: 0, compacting: None, route: None });
         #[cfg(test)]
         if self.offline {
             return;
@@ -2574,7 +2821,7 @@ impl App {
         (self.compare, self.relay) = (None, None);
         self.asked = (chat, "/compact".into());
         self.tell(chat, &format!("asking {who} for a summary"));
-        self.start_turn(index, Some((COMPACT.into(), key)));
+        self.start_turn(index, Some((COMPACT.into(), key)), None);
         if let Some(turn) = self.turn.as_mut() {
             (turn.piped, turn.auto, turn.compacting) = (false, AfterGo::Ask, Some(old));
         }
@@ -2886,9 +3133,18 @@ impl App {
                 }
             }
             // only what already runs, asking must never start a server
+            let mut router_meta = Vec::new();
             for by in ["ollama", "omni"] {
-                found.extend(crate::omni::models(by).unwrap_or_default());
+                if let Ok(list) = crate::omni::catalog(by) {
+                    for m in &list {
+                        if by == "ollama" || m.tool_calling {
+                            found.push((m.id.clone(), m.label.clone()));
+                        }
+                    }
+                    router_meta.extend(list);
+                }
             }
+            link.send(Event::RouterCatalog(router_meta));
             link.send(Event::Catalog(found));
         });
     }
@@ -3457,7 +3713,7 @@ impl App {
         }
     }
 
-    fn finished(&mut self, error: Option<String>) {
+    fn finished(&mut self, mut error: Option<String>) {
         self.ask = None;
         self.judging = None;
         let Some(mut turn) = self.turn.take() else { return };
@@ -3466,6 +3722,18 @@ impl App {
         let name = display(&id);
         let room = self.room_name(chat);
         let (key, piped) = (turn.key.clone(), turn.piped);
+        let route = turn.route.take();
+        if error.is_none()
+            && !stopped
+            && piped
+            && let Some(rt) = route.as_ref()
+            && rt.candidate.file_level == FileLevel::HandedText
+            && let Some(rel) = rt.target_file.as_ref()
+            && self.pipeline.as_ref().is_some_and(|p| p.stage == Stage::Build)
+            && let Err(why) = router::apply_handed_edit(&turn.reply, rel, &self.room_folder(chat))
+        {
+            error = Some(format!("invalid edit: {why}"));
+        }
         metrics::record(
             &self.store.zwake,
             json!({"t": "turn", "who": id, "provider": self.team[index].kind.name(), "model": self.team[index].used_model, "secs": turn.started.elapsed().as_secs(), "ram_mb": turn.stop.peak_mb(), "zwake_mb": ram::own(), "usage": turn.usage}),
@@ -3521,6 +3789,10 @@ impl App {
                 self.tell(chat, &format!("this conversation with {name} is long, about {size} thousand tokens a message. /compact {id} shortens it"));
             }
         }
+        // the rollback copy has no use once the turn is good or you stopped it
+        if route.as_ref().is_some_and(|rt| rt.pre_turn_save.is_some()) && (stopped || error.is_none()) {
+            save::forget(&self.room_folder(chat));
+        }
         match error {
             _ if stopped => {}
             None => {
@@ -3552,6 +3824,50 @@ impl App {
                     self.queue.push_front(index);
                     self.after_turn(index);
                     return;
+                }
+                if piped && let Some(rt) = route.as_ref() {
+                    self.undo_pre_turn(chat, rt.pre_turn_save.as_deref());
+                    save::forget(&self.room_folder(chat));
+                    let kind_err = router::classify_failure(&error, stopped);
+                    if kind_err != FailureKind::Fatal && let Some(p) = self.pipeline.as_ref() {
+                        let model_key = rt.candidate.key();
+                        let now = Instant::now();
+                        match kind_err {
+                            FailureKind::RateLimit => self.cooldowns.put(&model_key, now, router::RATE_LIMIT_COOLDOWN),
+                            FailureKind::Timeout => self.cooldowns.put(&model_key, now, router::TIMEOUT_COOLDOWN),
+                            FailureKind::ToolError | FailureKind::Fatal => {}
+                        }
+                        let candidates = self.room_candidates();
+                        let limiter = self.store.limiter();
+                        let est = router::estimate_tokens(&p.prompt(), 0, true);
+                        let fallback = match p.stage {
+                            Stage::Build if !p.pinned_builder => router::select_builder(&candidates, p.repairs, est, p.target_file.is_some(), &p.tried_in_turn, &self.cooldowns, now, &limiter, &p.built_families),
+                            Stage::Review | Stage::Score => {
+                                let pool: Vec<Candidate> = candidates.into_iter().filter(|c| !p.tried_in_turn.contains(&c.key())).collect();
+                                router::select_reviewer(&pool, &p.built_families, &self.cooldowns, now, &limiter)
+                            }
+                            _ => Err("no fallback".into()),
+                        };
+                        if let Ok(next_cand) = fallback {
+                            let label = match kind_err {
+                                FailureKind::RateLimit => "rate limit",
+                                FailureKind::Timeout => "timeout",
+                                FailureKind::ToolError => "tool/edit error",
+                                FailureKind::Fatal => "error",
+                            };
+                            self.tell(chat, &format!("{model_key} hit {label}, trying {} instead", next_cand.key()));
+                            let next_who = next_cand.member.clone();
+                            self.pipeline_next(Next::Run(next_who));
+                            self.after_turn(index);
+                            return;
+                        }
+                        self.pipeline = None;
+                        self.rooms[chat].needs_you = true;
+                        self.tell(chat, &format!("autopilot stopped: no fallback model left ({error})"));
+                        self.ping("autopilot stopped");
+                        self.after_turn(index);
+                        return;
+                    }
                 }
                 rema::write_status(&self.main_dir(), "failed", &id, &format!("{name} failed"));
                 self.team[index].talks.entry(key).or_default().briefed = 1;
@@ -3645,6 +3961,10 @@ impl App {
         // not about one teammate
         if let Event::Catalog(found) = event {
             self.catalog = found;
+            return;
+        }
+        if let Event::RouterCatalog(list) = event {
+            self.router_catalog = list;
             return;
         }
         if let Event::Told(said) = event {
@@ -3788,10 +4108,41 @@ impl App {
                 self.act(hq::short(&label));
             }
             Event::Ask { name, input, looks, reply } => {
-                let (auto, stopped, writes) = self.turn.as_ref().map_or((AfterGo::Ask, false, None), |t| (t.auto, t.stopped, t.writes.clone()));
-                if stopped {
+                let (auto, stopped, writes, build, handed, target_file) = self.turn.as_ref().map_or((AfterGo::Ask, false, None, false, false, None), |t| {
+                    let route = t.route.as_ref();
+                    let handed = route.is_some_and(|r| r.candidate.file_level == FileLevel::HandedText && r.build);
+                    (t.auto, t.stopped, t.writes.clone(), route.is_some_and(|r| r.build), handed, route.and_then(|r| r.target_file.clone()))
+                });
+                // a handed turn has the text already and needs no tool at all
+                if stopped || handed {
                     let _ = reply.send(false);
                     return;
+                }
+                if build {
+                    let folder = self.room_folder(chat);
+                    let checked = router::check_tool(&folder, &name, &input, looks, target_file.as_deref()).and_then(|files| {
+                        for file in &files {
+                            for key in ["content", "new_string", "new_source"] {
+                                if let Some(text) = input[key].as_str() {
+                                    router::check_content_safe(&file.to_string_lossy(), text)?;
+                                }
+                            }
+                            // reading hands the text to the model, so a file holding a secret stays shut
+                            if let Ok(text) = std::fs::read_to_string(folder.join(file)) {
+                                router::check_content_safe(&file.to_string_lossy(), &text)?;
+                            }
+                        }
+                        Ok(())
+                    });
+                    if let Err(why) = checked {
+                        let _ = reply.send(false);
+                        self.tell(chat, &format!("refused {}: {why}", hq::short(&name)));
+                        return;
+                    }
+                    if looks || matches!(name.as_str(), "Read" | "Grep" | "Glob") {
+                        let _ = reply.send(true);
+                        return;
+                    }
                 }
                 // Zwake's own list comes first, the right hand never sees what is on it
                 let risk = guard::risky(&name, &input).or_else(|| (self.allow && guard::loosens(&input)).then_some("it changes what the AIs may do unasked"));
@@ -3868,7 +4219,7 @@ impl App {
             Event::Limits(_) => {}
             Event::Models(result) => self.models_arrived(index, result),
             Event::Doctor { report, problem } => self.checked(&report, &problem),
-            Event::Setup(_) | Event::Catalog(_) | Event::Told(_) | Event::CalSynced(_) | Event::FreeModels(_) | Event::Remote(_) => {}
+            Event::Setup(_) | Event::Catalog(_) | Event::RouterCatalog(_) | Event::Told(_) | Event::CalSynced(_) | Event::FreeModels(_) | Event::Remote(_) => {}
             Event::Usage(usage) => {
                 if let Some(turn) = self.turn.as_mut() {
                     turn.usage = Some(usage);
@@ -3926,7 +4277,7 @@ impl App {
     pub fn pretend_turn(&mut self, member: usize, chat: usize) {
         let auto = self.auto_for(member, "hi");
         self.turns_started += 1;
-        self.turn = Some(Turn { id: self.turns_started, writes: None, member, chat, reply: String::new(), auto, stop: Stopper::default(), stopped: false, visual: None, key: self.talk_of(chat), piped: false, usage: None, started: Instant::now(), context: 0, compacting: None });
+        self.turn = Some(Turn { id: self.turns_started, writes: None, member, chat, reply: String::new(), auto, stop: Stopper::default(), stopped: false, visual: None, key: self.talk_of(chat), piped: false, usage: None, started: Instant::now(), context: 0, compacting: None, route: None });
     }
 }
 
@@ -4023,6 +4374,8 @@ mod tests {
     fn go_runs_review_build_test_repair_and_report_on_its_own() {
         let (mut app, _rx) = app();
         app.options.full_security = false;
+        type_line(&mut app, "/add sara gemini-x");
+        week(&mut app, "claude", 10);
         type_line(&mut app, "go: a clock");
         let mut seen = Vec::new();
         let mut checks = 0;
@@ -4054,6 +4407,8 @@ mod tests {
     fn esc_ends_the_autopilot_and_full_security_turns_it_off() {
         let (mut app, _rx) = app();
         app.options.full_security = false;
+        type_line(&mut app, "/add sara gemini-x");
+        week(&mut app, "claude", 10);
         type_line(&mut app, "go: a clock");
         assert!(app.stage().is_some());
         let who = working(&app).unwrap();
@@ -4073,9 +4428,10 @@ mod tests {
         app.options.full_security = false;
         type_line(&mut app, "/add z haiku");
         type_line(&mut app, "/promote z");
+        week(&mut app, "z", 10);
         type_line(&mut app, "@z build a clock");
         reply(&mut app, "z", "the plan is a clock
-TEAM clock: omar=haiku");
+TEAM clock: omar=gemini-x");
         // said in the global chat, where the team was asked for
         app.show_chat(0);
         type_line(&mut app, "go");
@@ -4180,6 +4536,7 @@ CHECK: none");
         app.options.full_security = false;
         type_line(&mut app, "/add sara gemini-x");
         type_line(&mut app, "/promote sara");
+        week(&mut app, "claude", 10);
         app.show_chat(0);
         type_line(&mut app, "go: a clock");
         let p = app.pipeline.as_ref().unwrap();
@@ -5089,5 +5446,196 @@ CHECK: none");
         let (r_tx, r_rx) = channel();
         app.event("remote", Event::Remote(web::RemoteAction::DiscardWorktree { name: "feat".into(), reply: r_tx }));
         assert!(r_rx.try_recv().unwrap().is_err());
+    }
+
+    #[test]
+    fn autopilot_cost_ladder_level1_edit_cooldown_and_guards_end_to_end() {
+        let root = scratch();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { a }\n").unwrap();
+        std::fs::write(root.join(".env"), "SECRET=sk-1234567890abcdef123456\n").unwrap();
+
+        let (mut app, _rx) = App::for_test(&root);
+        app.options.full_security = false;
+        // Unknown Claude reserve must refuse automatic Claude review when no other disjoint reviewer exists
+        type_line(&mut app, "/add sara gemini-2.5-flash");
+        type_line(&mut app, "go: fix src/lib.rs");
+        assert!(app.pipeline.is_none() && said(&app, "NEED ENG.AWNI"), "unknown Claude reserve must block auto Claude");
+
+        // With known Claude reserve, add local Ollama + weak free + strong free + Gemini + Claude
+        week(&mut app, "claude", 10);
+        app.router_catalog = vec![
+            omni::ModelMeta { id: "ollama:gemma4:e4b".into(), label: "Ollama".into(), free: true, tool_calling: true, context_tokens: None },
+            omni::ModelMeta { id: "omni:nvidia/nemotron-free".into(), label: "OmniFreeWeak".into(), free: true, tool_calling: false, context_tokens: Some(32_000) },
+            omni::ModelMeta { id: "omni:qwen/qwen3:free".into(), label: "OmniFreeTool".into(), free: true, tool_calling: true, context_tokens: Some(64_000) },
+            omni::ModelMeta { id: "omni:deepseek/deepseek-v3".into(), label: "OmniPaid".into(), free: false, tool_calling: true, context_tokens: Some(128_000) },
+        ];
+
+        // Big file (> 4096 tokens) skips small-memory Ollama and lands on Level 1 weak free handed edit
+        let big_body = format!("// {}\npub fn add(a: i32, b: i32) -> i32 {{ a }}\n", "x".repeat(16_000));
+        std::fs::write(root.join("src/lib.rs"), &big_body).unwrap();
+        type_line(&mut app, "go: fix src/lib.rs");
+        assert!(app.pipeline.is_some());
+        // Plan runs first, then Review runs on Claude (disjoint)
+        let who = working(&app).unwrap();
+        reply(&mut app, &who, "plan");
+        assert_eq!(working(&app).as_deref(), Some("claude"));
+        reply(&mut app, "claude", "rubric\nCHECK: none");
+
+        // Build starts on weak free Level 1 (handed file text, no tools)
+        let route_model = app.turn.as_ref().and_then(|t| t.route.as_ref()).and_then(|r| r.candidate.model.clone());
+        assert_eq!(route_model.as_deref(), Some("omni:nvidia/nemotron-free"));
+        assert!(app.sent.contains("ZWAKE_FILE_EDIT:") && app.sent.contains("pub fn add"));
+
+        // Invalid Level 1 reply falls back to strong free tool model; then rate-limit on that cools down and steps to OmniPaid
+        let builder_who = working(&app).unwrap();
+        reply(&mut app, &builder_who, "sorry no edit block");
+        let after_bad_edit = app.turn.as_ref().and_then(|t| t.route.as_ref()).and_then(|r| r.candidate.model.clone());
+        assert_eq!(after_bad_edit.as_deref(), Some("omni:qwen/qwen3:free"));
+
+        // Single-file Ask guard blocks reading/writing outside src/lib.rs or secrets
+        let (ask_tx, ask_rx) = channel();
+        app.event("claude", Event::Ask { name: "Write".into(), input: serde_json::json!({"file_path": ".env"}), looks: false, reply: ask_tx });
+        assert_eq!(ask_rx.try_recv(), Ok(false));
+        let (ask_tx2, ask_rx2) = channel();
+        app.event("claude", Event::Ask { name: "Read".into(), input: serde_json::json!({"file_path": "src/other.rs"}), looks: true, reply: ask_tx2 });
+        assert_eq!(ask_rx2.try_recv(), Ok(false));
+
+        // Rate limit puts qwen on cooldown and steps to OmniPaid
+        app.event("claude", Event::Done(Some("429 rate limit exceeded".into())));
+        assert!(app.cooldowns.is_cooling("omni:qwen/qwen3:free", Instant::now()));
+        let after_429 = app.turn.as_ref().and_then(|t| t.route.as_ref()).and_then(|r| r.candidate.model.clone());
+        assert_eq!(after_429.as_deref(), Some("omni:deepseek/deepseek-v3"));
+
+        // Fatal key error does NOT retry and stops cleanly
+        app.event("claude", Event::Done(Some("401 invalid api key".into())));
+        assert!(app.pipeline.is_none() && working(&app).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn go_loads_the_models_and_a_team_room_keeps_its_builders_and_its_own_folder() {
+        let root = scratch();
+        std::fs::write(root.join("a.txt"), "main
+").unwrap();
+        let (mut app, _rx) = App::for_test(&root);
+        app.options.full_security = false;
+        week(&mut app, "claude", 10);
+        app.served = vec![omni::ModelMeta { id: "ollama:qwen3".into(), label: "Ollama".into(), free: true, tool_calling: true, context_tokens: Some(32_000) }];
+        type_line(&mut app, "go: a clock");
+        reply(&mut app, "claude", "plan");
+        reply(&mut app, "claude", "rubric
+CHECK: none");
+        assert_eq!(app.turn.as_ref().and_then(|t| t.route.as_ref()).and_then(|r| r.candidate.model.clone()).as_deref(), Some("ollama:qwen3"));
+
+        // no file named: the whole project is open, secrets and the outside are not
+        let ask = |app: &mut App, name: &str, input: Value| {
+            let (tx, rx) = channel();
+            app.event("claude", Event::Ask { name: name.into(), input, looks: false, reply: tx });
+            rx.try_recv()
+        };
+        std::fs::write(root.join(".env"), "A=1").unwrap();
+        assert_eq!(ask(&mut app, "Grep", serde_json::json!({"pattern": "x"})), Ok(true));
+        assert_eq!(ask(&mut app, "Grep", serde_json::json!({"pattern": "x", "path": root.to_string_lossy()})), Ok(true));
+        assert_eq!(ask(&mut app, "Read", serde_json::json!({"file_path": "a.txt"})), Ok(true));
+        assert_eq!(ask(&mut app, "Read", serde_json::json!({"file_path": "b.txt"})), Ok(true));
+        assert_eq!(ask(&mut app, "Read", serde_json::json!({"file_path": ".env"})), Ok(false));
+        assert_eq!(ask(&mut app, "Read", serde_json::json!({"file_path": "../x.txt"})), Ok(false));
+        assert_ne!(ask(&mut app, "Bash", serde_json::json!({"command": "cargo build"})), Ok(false), "commands go the usual way");
+        app.ask = None;
+
+        // a team with its own copy: its builder goes first and a failed turn leaves the main project alone
+        type_line(&mut app, "/kill");
+        app.pipeline = None;
+        app.turn = None;
+        let copy = root.join("copy");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(copy.join("a.txt"), "copy
+").unwrap();
+        type_line(&mut app, "/add omar gemini-x");
+        app.groups.push(Group { name: "t".into(), lead: "omar".into(), members: vec!["omar".into()], turns: 0 });
+        app.rooms.push(App::load_room(&app.store, &app.team, "groups/t"));
+        app.worktrees.insert("groups/t".into(), worktree::WorktreeInfo { name: "t".into(), branch: "zwake/t".into(), path: copy.clone(), base_branch: "main".into(), dirty_files: 0 });
+        app.show_chat(app.rooms.len() - 1);
+        type_line(&mut app, "go: fix a.txt");
+        let who = working(&app).unwrap();
+        reply(&mut app, &who, "plan");
+        let who = working(&app).unwrap();
+        reply(&mut app, &who, "rubric
+CHECK: none");
+        assert_eq!(working(&app).as_deref(), Some("omar"), "the cheaper local model must not take the team's turn");
+        assert!(app.sent.contains("ZWAKE_FILE_EDIT:"), "Gemini gets a one-file slice as text");
+        let (tx, rx) = channel();
+        app.event("omar", Event::Ask { name: "read_file".into(), input: serde_json::json!({"path": "a.txt"}), looks: true, reply: tx });
+        assert_eq!(rx.try_recv(), Ok(false));
+        std::fs::write(copy.join("a.txt"), "half").unwrap();
+        std::fs::write(root.join("a.txt"), "yours
+").unwrap();
+        app.event("omar", Event::Done(Some("request timed out".into())));
+        assert_eq!(std::fs::read_to_string(copy.join("a.txt")).unwrap(), "copy
+");
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "yours
+");
+        assert!(save::list(&copy).iter().all(|n| n != save::TURN));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn autopilot_undoes_half_edits_on_failure_and_blocks_secret_file_before_send() {
+        let root = scratch();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/app.rs"), "fn main() { println!(\"v1\"); }\n").unwrap();
+        std::fs::write(root.join("src/secret.rs"), "const KEY: &str = \"sk-1234567890abcdef123456\";\n").unwrap();
+
+        let (mut app, _rx) = App::for_test(&root);
+        app.options.full_security = false;
+        type_line(&mut app, "/remove claude");
+        type_line(&mut app, "/add z sonnet");
+        type_line(&mut app, "/promote z");
+        type_line(&mut app, "/add sara gemini-2.5-flash");
+        week(&mut app, "z", 10);
+        app.router_catalog = vec![
+            omni::ModelMeta { id: "ollama:gemma4:e4b".into(), label: "Ollama".into(), free: true, tool_calling: true, context_tokens: None },
+        ];
+
+        // Right hand coordinates and does NOT automatically build with Claude; cheapest rung (Ollama) builds
+        type_line(&mut app, "go: update src/app.rs");
+        let who = working(&app).unwrap();
+        reply(&mut app, &who, "plan");
+        reply(&mut app, "z", "rubric\nCHECK: none");
+        let build_model = app.turn.as_ref().and_then(|t| t.route.as_ref()).and_then(|r| r.candidate.model.clone());
+        assert_eq!(build_model.as_deref(), Some("ollama:gemma4:e4b"));
+
+        // Simulate half-made edit on disk before timeout; fallback undoes half-made edit and steps to Gemini (sara)
+        std::fs::write(root.join("src/app.rs"), "fn main() { BROKEN_HALF_EDIT\n").unwrap();
+        let build_who = working(&app).unwrap();
+        app.event(&build_who, Event::Done(Some("request timed out".into())));
+        assert_eq!(std::fs::read_to_string(root.join("src/app.rs")).unwrap(), "fn main() { println!(\"v1\"); }\n");
+        assert!(app.cooldowns.is_cooling("ollama:gemma4:e4b", Instant::now()));
+        assert_eq!(working(&app).as_deref(), Some("sara"));
+
+        // Rate-limit on sara cools down and steps to z; rate-limit on z leaves zero models -> one plain message, no crash or loop
+        app.event("sara", Event::Done(Some("429 rate limit exceeded".into())));
+        assert!(app.cooldowns.is_cooling("gemini-2.5-flash", Instant::now()));
+        if working(&app).as_deref() == Some("z") {
+            app.event("z", Event::Done(Some("429 rate limit exceeded".into())));
+        }
+        assert!(app.pipeline.is_none() && working(&app).is_none());
+        assert!(said(&app, "no fallback model left"));
+
+        // Refuses sending a file that contains a secret before any model call
+        app.router_catalog.push(omni::ModelMeta { id: "omni:nvidia/nemotron-free".into(), label: "Weak".into(), free: true, tool_calling: false, context_tokens: Some(32_000) });
+        app.cooldowns = Cooldowns::default();
+        type_line(&mut app, "go: fix src/secret.rs");
+        let who = working(&app).unwrap();
+        reply(&mut app, &who, "plan");
+        reply(&mut app, "z", "rubric\nCHECK: none");
+        // Build step refuses to send src/secret.rs (either handed or tool turn)
+        if working(&app).is_none() {
+            assert!(said(&app, "refused"));
+        } else {
+            assert!(!app.sent.contains("sk-1234567890abcdef123456"));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

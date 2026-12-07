@@ -81,9 +81,24 @@ pub fn list(folder: &Path) -> Vec<String> {
         .flatten()
         .filter(|e| e.path().join(MARK).is_file())
         .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name != TURN)
         .collect();
     found.sort_by(|a, b| b.cmp(a));
     found
+}
+
+/// The autopilot's rollback copy for one turn, never offered by /undo
+pub const TURN: &str = ".turn";
+
+pub fn snapshot(folder: &Path) -> Result<String, String> {
+    forget(folder);
+    let name = save(folder, "turn", "", false)?;
+    fs::rename(saves_dir(folder).join(name), saves_dir(folder).join(TURN)).map_err(text)?;
+    Ok(TURN.into())
+}
+
+pub fn forget(folder: &Path) {
+    let _ = fs::remove_dir_all(saves_dir(folder).join(TURN));
 }
 
 pub fn save(folder: &Path, stamp: &str, label: &str, prune: bool) -> Result<String, String> {
@@ -181,7 +196,11 @@ mod tests {
         apply(&folder, &name, &found).unwrap();
         assert_eq!(fs::read_to_string(folder.join("src/a.txt")).unwrap(), "one");
         assert!(folder.join("b.txt").exists() && !folder.join("new.txt").exists() && folder.join(".env").exists());
-        assert_eq!(list(&folder), vec![name]);
+        assert_eq!(list(&folder), vec![name.clone()]);
+        snapshot(&folder).unwrap();
+        assert_eq!(list(&folder), vec![name], "the turn copy is not offered");
+        forget(&folder);
+        assert!(!saves_dir(&folder).join(TURN).exists());
         fs::remove_dir_all(folder).unwrap();
     }
 }

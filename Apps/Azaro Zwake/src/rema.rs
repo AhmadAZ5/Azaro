@@ -787,7 +787,7 @@ fn run_provider_turn(kind: crate::team::Kind, model: Option<String>, prompt: &st
     use crate::link::{Event, Job, Link, Msg, Stopper};
     let (tx, rx) = std::sync::mpsc::channel();
     let link = Link { who: "rema".into(), tx };
-    let job = Job { prompt: prompt.into(), model, session: None, effort: (kind == crate::team::Kind::Claude).then_some("low"), mcp: false, cwd: None, stop: Stopper::default() };
+    let job = Job { prompt: prompt.into(), model, session: None, effort: (kind == crate::team::Kind::Claude).then_some("low"), mcp: false, no_tools: false, one_file: false, guarded: false, cwd: None, stop: Stopper::default() };
     let handle = std::thread::spawn(move || match kind {
         crate::team::Kind::Claude => crate::claude::turn(job, &link),
         crate::team::Kind::Gemini => crate::gemini::turn(job, &link),

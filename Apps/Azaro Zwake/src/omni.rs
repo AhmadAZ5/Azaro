@@ -68,9 +68,9 @@ pub fn switch(on: Option<bool>) -> String {
 }
 
 /// What `curl` gets from the url. The key goes in through stdin, a command line shows to every program on the PC
-fn fetch(url: &str, key: Option<&str>) -> Result<Value, String> {
+fn fetch(url: &str, key: Option<&str>, secs: &str) -> Result<Value, String> {
     let mut child = Command::new("curl")
-        .args(["-s", "-m", "20", "--config", "-", url])
+        .args(["-s", "--connect-timeout", "1", "-m", secs, "--config", "-", url])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -85,47 +85,98 @@ fn fetch(url: &str, key: Option<&str>) -> Result<Value, String> {
     serde_json::from_slice(&out.stdout).map_err(|_| "nothing came back, is it running?".to_string())
 }
 
+/// Metadata for routing and context-size gating, without spending tokens
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelMeta {
+    pub id: String,
+    pub label: String,
+    pub free: bool,
+    pub tool_calling: bool,
+    pub context_tokens: Option<u64>,
+}
+
 fn size(tokens: u64) -> String {
     if tokens >= 1_000_000 { format!("{}M", tokens / 1_000_000) } else { format!("{}k", tokens / 1000) }
 }
 
-/// Text models that can call tools, the ones that can work on files. Free ones first, they cost the least
-fn omni_list(answer: &Value) -> Vec<(String, String)> {
-    let mut found: Vec<(bool, String, String)> = answer["data"]
+/// Text models from OmniRoute with their tool capability and context window; free ones first
+fn omni_catalog(answer: &Value) -> Vec<ModelMeta> {
+    let mut found: Vec<(bool, bool, String, String, Option<u64>)> = answer["data"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|m| m["type"].as_str().is_none_or(|t| t == "chat") && m["capabilities"]["tool_calling"] == true)
+        .filter(|m| m["type"].as_str().is_none_or(|t| t == "chat"))
         .filter(|m| m["output_modalities"].as_array().is_none_or(|o| o.iter().any(|x| x == "text")))
         .filter_map(|m| {
             let free = m["free"] == true;
-            let window = m["context_length"].as_u64().filter(|&w| w > 0).map_or(String::new(), |w| format!("   {} context", size(w)));
-            Some((free, m["id"].as_str()?.to_string(), format!("OmniRoute{}{window}", if free { "   free" } else { "" })))
+            let tool_calling = m["capabilities"]["tool_calling"] == true;
+            let ctx = m["context_length"].as_u64().filter(|&w| w > 0);
+            let window = ctx.map_or(String::new(), |w| format!("   {} context", size(w)));
+            Some((free, tool_calling, m["id"].as_str()?.to_string(), format!("OmniRoute{}{window}", if free { "   free" } else { "" }), ctx))
         })
         .collect();
-    found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    found.into_iter().map(|(_, id, label)| (format!("omni:{id}"), label)).collect()
+    found.sort_by(|a, b| b.0.cmp(&a.0).then(a.2.cmp(&b.2)));
+    found
+        .into_iter()
+        .map(|(free, tool_calling, id, label, context_tokens)| ModelMeta {
+            id: format!("omni:{id}"),
+            label,
+            free,
+            tool_calling,
+            context_tokens,
+        })
+        .collect()
 }
 
-fn ollama_list(answer: &Value) -> Vec<(String, String)> {
+/// Text models that can call tools, the ones that can work on files. Free ones first, they cost the least
+fn omni_list(answer: &Value) -> Vec<(String, String)> {
+    omni_catalog(answer).into_iter().filter(|m| m.tool_calling).map(|m| (m.id, m.label)).collect()
+}
+
+fn ollama_catalog(answer: &Value) -> Vec<ModelMeta> {
     answer["models"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|m| {
             let gigabytes = m["size"].as_f64().unwrap_or(0.0) / 1e9;
-            Some((format!("ollama:{}", m["name"].as_str()?), format!("Ollama   on this PC   {gigabytes:.1} GB")))
+            // Ollama /api/tags does not report runtime context length; unknown memory is treated as small by the router
+            let ctx = m["context_length"].as_u64().filter(|&w| w > 0);
+            Some(ModelMeta {
+                id: format!("ollama:{}", m["name"].as_str()?),
+                label: format!("Ollama   on this PC   {gigabytes:.1} GB"),
+                free: true,
+                tool_calling: true,
+                context_tokens: ctx,
+            })
         })
         .collect()
+}
+
+fn ollama_list(answer: &Value) -> Vec<(String, String)> {
+    ollama_catalog(answer).into_iter().map(|m| (m.id, m.label)).collect()
+}
+
+/// Everything the gateway offers right now with metadata for routing
+pub fn catalog(by: &str) -> Result<Vec<ModelMeta>, String> {
+    if by == "ollama" {
+        return fetch("http://localhost:11434/api/tags", None, "3").map(|a| ollama_catalog(&a));
+    }
+    let key = std::env::var("OMNIROUTE_API_KEY").ok().filter(|k| !k.is_empty());
+    let answer = fetch(&format!("http://localhost:{PORT}/v1/models"), key.as_deref(), "3").map_err(|e| format!("{e} /omni on starts OmniRoute"))?;
+    if answer["data"].is_null() {
+        return Err("OmniRoute refused the key, set OMNIROUTE_API_KEY".into());
+    }
+    Ok(omni_catalog(&answer))
 }
 
 /// Everything the gateway offers right now, "omni" or "ollama"
 pub fn models(by: &str) -> Result<Vec<(String, String)>, String> {
     if by == "ollama" {
-        return fetch("http://localhost:11434/api/tags", None).map(|a| ollama_list(&a));
+        return fetch("http://localhost:11434/api/tags", None, "20").map(|a| ollama_list(&a));
     }
     let key = std::env::var("OMNIROUTE_API_KEY").ok().filter(|k| !k.is_empty());
-    let answer = fetch(&format!("http://localhost:{PORT}/v1/models"), key.as_deref()).map_err(|e| format!("{e} /omni on starts OmniRoute"))?;
+    let answer = fetch(&format!("http://localhost:{PORT}/v1/models"), key.as_deref(), "20").map_err(|e| format!("{e} /omni on starts OmniRoute"))?;
     if answer["data"].is_null() {
         return Err("OmniRoute refused the key, set OMNIROUTE_API_KEY".into());
     }
@@ -149,6 +200,8 @@ mod tests {
         let list = omni_list(&answer);
         assert_eq!(list.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["omni:a/free", "omni:b/paid"]);
         assert_eq!(list[0].1, "OmniRoute   free   1M context");
+        let catalog = omni_catalog(&answer);
+        assert!(catalog.iter().any(|m| m.id == "omni:c/talk-only" && !m.tool_calling));
         let local = ollama_list(&json!({"models": [{"name": "gemma4:e4b", "size": 9.6e9}]}));
         assert_eq!(local, [("ollama:gemma4:e4b".to_string(), "Ollama   on this PC   9.6 GB".to_string())]);
     }

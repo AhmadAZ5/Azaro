@@ -75,6 +75,20 @@ impl Limiter {
         (self.used >= u32::from(limit)).then(|| format!("daily Claude limit reached ({} of {limit}), /limiter raises it or turns it off", self.used))
     }
 
+    /// Fail-closed gate for automatic Claude selection and climbing: refuses when usage is unknown or reserve reached
+    pub fn auto_allowed(&self) -> Result<(), String> {
+        if self.unread() {
+            return Err("Claude usage is unknown, so autopilot will not pick Claude automatically".into());
+        }
+        if let Some(why) = self.reached() {
+            return Err(why);
+        }
+        if self.week.is_some_and(|(used, _)| used >= 100) {
+            return Err("weekly Claude allowance is used up".into());
+        }
+        Ok(())
+    }
+
     /// 1 to 100 or off, anything else changes nothing
     pub fn set(&mut self, word: &str) -> bool {
         let percent = if word.eq_ignore_ascii_case("off") {
@@ -141,5 +155,22 @@ mod tests {
         assert_eq!(l.percent, Some(15));
         assert!(l.set("20") && Limiter::from_json(&l.to_json(), TUESDAY).percent == Some(20));
         assert!(l.set("OFF") && Limiter::from_json(&l.to_json(), TUESDAY).percent.is_none());
+    }
+
+    #[test]
+    fn auto_allowed_fails_closed_when_usage_unknown_or_reserve_reached() {
+        let mut l = Limiter::from_json(&Value::Null, MONDAY);
+        assert!(l.auto_allowed().is_err(), "unknown usage must refuse automatic Claude");
+        l.set("off");
+        assert!(l.auto_allowed().is_err(), "even with /limiter off, unknown usage refuses");
+        l.set("15");
+        l.read(20, 1000, MONDAY);
+        assert!(l.auto_allowed().is_ok());
+        l.read(35, 1000, MONDAY);
+        assert!(l.auto_allowed().is_err(), "reached daily reserve refuses");
+        let mut full = Limiter::from_json(&Value::Null, MONDAY);
+        full.set("off");
+        full.read(100, 1000, MONDAY);
+        assert!(full.auto_allowed().is_err(), "100% weekly used refuses");
     }
 }

@@ -39,11 +39,17 @@ fn reroute<'a>(command: &mut Command, by: &str, id: &'a str) -> &'a str {
         .env("ANTHROPIC_DEFAULT_HAIKU_MODEL", id)
         .env("CLAUDE_CODE_SUBAGENT_MODEL", id)
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
-    if by == "ollama" {
-        // a local model has little room, the full tool list alone would fill it
-        command.args(["--tools", "Read,Edit,Write,Glob,Grep,Bash"]);
-    }
     id
+}
+
+/// A build's reads are asked about too (inside the folder they are not unless a rule says so), and searches skip secrets
+fn guarded_settings(mcp: bool) -> String {
+    let mut settings = if mcp { serde_json::from_str(ONLY_SUPABASE).unwrap_or_else(|_| json!({})) } else { json!({}) };
+    settings["permissions"] = json!({
+        "ask": ["Read", "Grep", "Glob", "Edit", "Write"],
+        "deny": ["Read(**/.env)", "Read(**/.env.local)", "Read(**/*.pem)", "Read(**/*.key)"]
+    });
+    settings.to_string()
 }
 
 pub fn base() -> Command {
@@ -51,6 +57,11 @@ pub fn base() -> Command {
 }
 
 pub fn command_for(mcp: bool) -> Command {
+    with_settings(mcp, mcp.then(|| ONLY_SUPABASE.to_string()))
+}
+
+/// One --settings only, a second would drop the MCP list
+fn with_settings(mcp: bool, settings: Option<String>) -> Command {
     let mut command = Command::new(program());
     command
         .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
@@ -59,9 +70,10 @@ pub fn command_for(mcp: bool) -> Command {
         .stdout(Stdio::piped())
         // anything printed straight to the terminal would tear the screen
         .stderr(Stdio::null());
-    if mcp {
-        command.args(["--settings", ONLY_SUPABASE]);
-    } else {
+    if let Some(settings) = settings {
+        command.args(["--settings", &settings]);
+    }
+    if !mcp {
         command.arg("--strict-mcp-config");
     }
     command
@@ -106,8 +118,13 @@ fn permission_reply(event: &Value, allow: bool) -> Value {
     reply(&event["request_id"], decision)
 }
 
+/// Which error results end the turn as failed, so another model can take over
+fn turn_error(why: &str, gateway: bool) -> Option<String> {
+    (gateway || crate::router::classify_failure(why, false) == crate::router::FailureKind::RateLimit).then(|| why.to_string())
+}
+
 pub fn turn(job: Job, link: &Link) -> Result<()> {
-    let mut command = command_for(job.mcp);
+    let mut command = if job.guarded { with_settings(job.mcp, Some(guarded_settings(job.mcp))) } else { command_for(job.mcp) };
     if let Some(cwd) = &job.cwd {
         command.current_dir(cwd);
     }
@@ -125,6 +142,18 @@ pub fn turn(job: Job, link: &Link) -> Result<()> {
         };
         command.args(["--model", model]);
     }
+    let tools = if job.no_tools {
+        // Level 1 weak free models receive one file's text and must never call tools
+        Some("")
+    } else if job.one_file {
+        Some("Read,Edit,Write,Grep")
+    } else {
+        // a local model has little room, the full tool list alone would fill it
+        via.filter(|(by, _)| *by == "ollama").map(|_| "Read,Edit,Write,Glob,Grep,Bash")
+    };
+    if let Some(tools) = tools {
+        command.args(["--tools", tools]);
+    }
     if let Some(effort) = job.effort {
         command.args(["--effort", effort]);
     }
@@ -138,6 +167,7 @@ pub fn turn(job: Job, link: &Link) -> Result<()> {
     writeln!(to_claude, "{}", json!({"type": "user", "message": {"role": "user", "content": job.prompt}}))?;
 
     let mut finished = false;
+    let mut failed = None;
     for line in BufReader::new(output).lines() {
         let Ok(event) = serde_json::from_str::<Value>(&line?) else { continue };
         match event["type"].as_str().unwrap_or("") {
@@ -185,6 +215,7 @@ pub fn turn(job: Job, link: &Link) -> Result<()> {
                     link.send(Event::Usage(usage));
                 }
                 if event["is_error"] == true {
+                    failed = turn_error(event["result"].as_str().unwrap_or("no details"), via.is_some());
                     link.send(Event::Note(format!("turn ended with an error: {}", event["result"].as_str().unwrap_or("no details"))));
                 }
                 break; // streaming input keeps claude alive until its input closes
@@ -197,6 +228,9 @@ pub fn turn(job: Job, link: &Link) -> Result<()> {
     job.stop.done();
     if !finished {
         return Err(Error::other(format!("it stopped early ({status}), is it signed in?")));
+    }
+    if let Some(why) = failed {
+        return Err(Error::other(why));
     }
     Ok(())
 }
@@ -225,11 +259,20 @@ mod tests {
     }
 
     #[test]
+    fn a_rate_limit_fails_the_turn_even_on_claude_itself() {
+        assert!(turn_error("API Error: 429 rate_limit_error", false).is_some());
+        assert!(turn_error("Claude AI usage limit reached", false).is_some());
+        assert!(turn_error("reached max turns", false).is_none() && turn_error("reached max turns", true).is_some());
+    }
+
+    #[test]
     fn mcp_flag_controls_strict_mcp_config() {
         let disabled: Vec<String> = command_for(false).get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         let enabled: Vec<String> = command_for(true).get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(disabled.iter().any(|a| a == "--strict-mcp-config"));
         assert!(!enabled.iter().any(|a| a == "--strict-mcp-config"));
         assert!(enabled.iter().any(|a| a == ONLY_SUPABASE) && serde_json::from_str::<Value>(ONLY_SUPABASE).is_ok());
+        let guarded: Value = serde_json::from_str(&guarded_settings(true)).unwrap();
+        assert!(guarded["allowedMcpServers"].is_array() && guarded["permissions"]["ask"].is_array());
     }
 }
