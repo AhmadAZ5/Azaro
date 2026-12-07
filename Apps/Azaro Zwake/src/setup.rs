@@ -4,9 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const FOLDERS: [&str; 4] = ["docs/plans", "saves", "brand", "Main Code"];
+const FOLDERS: [&str; 3] = ["docs/plans", "brand", "Main Code"];
 const HACKATHON: [&str; 3] = ["docs/research", "pitch", "dev"];
-const IGNORE: [&str; 10] = [".env", ".env.*", "!.env.example", ".zwake/", "saves/", "node_modules/", "target/", "build/", "dist/", "__pycache__/"];
+const IGNORE: [&str; 11] = ["CONNECTION.md", ".env", ".env.*", "!.env.example", ".zwake/", "saves/", "node_modules/", "target/", "build/", "dist/", "__pycache__/"];
 
 pub struct Plan {
     pub folders: Vec<&'static str>,
@@ -26,7 +26,7 @@ fn run_in(folder: &Path, program: &str, args: &[&str]) -> Result<String, String>
     Err(format!("{program} {}: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim()))
 }
 
-fn looks_secret(name: &str, content: &str) -> bool {
+pub fn looks_secret(name: &str, content: &str) -> bool {
     let file = name.rsplit('/').next().unwrap_or(name).to_lowercase();
     let by_name = (file.starts_with(".env") && file != ".env.example")
         || file.ends_with(".pem")
@@ -60,9 +60,28 @@ pub fn plan(folder: &Path, scratch: &Path, hackathon: bool, public: bool) -> Res
     if hackathon {
         ignore.push_str("dev/\n");
     }
+    let agents = format!(
+        "# {title}\n\n\
+         Project workspace following Zwake ICM layout.\n\n\
+         ## Where things live\n\n\
+         | Folder / File | What it holds |\n\
+         |---|---|\n\
+         | `Main Code/` | application source code |\n\
+         | `docs/plans/` | dated plans (`date-topic.md`) |\n\
+         | `brand/` | logos, palette, icons |\n\
+         | `.zwake/saves/` | Zwake save points (hidden, never committed) |\n\
+         | `dropoff.md` | where work stopped, newest on top |\n\n\
+         ## Rules\n\n\
+         1- Read `dropoff.md` first when resuming; add a dated entry at the top on stop (Done, State, Next)\n\
+         2- Plans go in `docs/plans/` as `date-topic.md`\n\
+         3- Brand files live in `brand/`\n\
+         4- Keep code in `Main Code/`\n"
+    );
     let create: Vec<(&str, String)> = [
         ("README.md", format!("# {title}\n")),
-        ("CLAUDE.md", format!("# {title} rules\n\n1- Plans go in docs/plans, named date-topic.md\n2- Brand files live in brand\n3- Read dropoff.md first, add to its top on stop\n4- The code lives in Main Code\n")),
+        ("AGENTS.md", agents),
+        ("CLAUDE.md", "@AGENTS.md\n".into()),
+        ("GEMINI.md", "@./AGENTS.md\n".into()),
         ("dropoff.md", "# Dropoff\n\nWhere work stopped, newest on top. Done, State, Next\n".into()),
         (".gitignore", ignore),
     ]
@@ -174,7 +193,19 @@ mod tests {
         assert!(plan1.files.contains(&"main.py".into()) && plan1.files.contains(&"pitch/.gitkeep".into()) && !plan1.files.contains(&".env".into()));
         assert!(!folder.join("brand").exists(), "planning changes nothing");
         lay_out(&folder, &plan1).unwrap();
-        assert!(folder.join("docs/plans").is_dir() && folder.join("Main Code").is_dir() && folder.join("CLAUDE.md").is_file());
+        assert!(folder.join("docs/plans").is_dir() && folder.join("Main Code").is_dir());
+        assert!(folder.join("AGENTS.md").is_file());
+        assert_eq!(fs::read_to_string(folder.join("CLAUDE.md")).unwrap(), "@AGENTS.md\n");
+        assert_eq!(fs::read_to_string(folder.join("GEMINI.md")).unwrap(), "@./AGENTS.md\n");
+
+        // existing AGENTS, CLAUDE or GEMINI files must never be overwritten
+        fs::write(folder.join("CLAUDE.md"), "custom claude").unwrap();
+        fs::write(folder.join("GEMINI.md"), "custom gemini").unwrap();
+        let plan_keep = plan(&folder, &root, false, false).unwrap();
+        assert!(!plan_keep.create.iter().any(|(name, _)| matches!(*name, "AGENTS.md" | "CLAUDE.md" | "GEMINI.md")));
+        lay_out(&folder, &plan_keep).unwrap();
+        assert_eq!(fs::read_to_string(folder.join("CLAUDE.md")).unwrap(), "custom claude");
+        assert_eq!(fs::read_to_string(folder.join("GEMINI.md")).unwrap(), "custom gemini");
 
         fs::write(folder.join("config.py"), format!("TOKEN = 'ghp_{}'", "a1".repeat(18))).unwrap();
         assert!(plan(&folder, &root, false, false).err().unwrap().contains("config.py"));

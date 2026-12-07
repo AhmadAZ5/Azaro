@@ -52,7 +52,7 @@ pub fn handover(unseen: &[Entry], me: &str, latest: &str) -> String {
 }
 
 /// (year, month, day, hour, minute, second) here, where Eng.Awni is
-fn local() -> [u16; 6] {
+pub fn local() -> [u16; 6] {
     #[cfg(windows)]
     {
         #[repr(C)]

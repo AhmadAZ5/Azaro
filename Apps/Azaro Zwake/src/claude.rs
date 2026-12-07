@@ -12,15 +12,58 @@ pub fn program() -> String {
     })
 }
 
+// Eng.Awni's pick: no MCP but Supabase, ever. Teammates skip user settings, so the list is passed here
+const ONLY_SUPABASE: &str = r#"{"allowedMcpServers":[{"serverName":"supabase"},{"serverUrl":"https://mcp.supabase.com/*"}]}"#;
+
+/// A cheap model reached through Claude Code: "ollama:name" runs on this PC, "omni:name" goes through OmniRoute
+pub fn gateway(model: &str) -> Option<(&str, &str)> {
+    model.split_once(':').filter(|(by, id)| matches!(*by, "ollama" | "omni") && !id.is_empty())
+}
+
+/// Points one turn at the gateway. Returns the name the gateway knows the model by
+fn reroute<'a>(command: &mut Command, by: &str, id: &'a str) -> &'a str {
+    let from = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let (url, key) = if by == "ollama" {
+        ("http://localhost:11434".to_string(), None)
+    } else {
+        (from("ZWAKE_OMNI_URL").unwrap_or_else(|| "http://localhost:20128".into()), from("OMNIROUTE_API_KEY"))
+    };
+    command
+        .env("ANTHROPIC_BASE_URL", url)
+        // always set, even to a dummy: without it Claude Code would send your Claude sign in to the gateway
+        .env("ANTHROPIC_AUTH_TOKEN", key.unwrap_or_else(|| "none".into()))
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+        .env_remove("ANTHROPIC_CUSTOM_HEADERS")
+        // its small background jobs and helpers must not ask the gateway for Claude models
+        .env("ANTHROPIC_DEFAULT_HAIKU_MODEL", id)
+        .env("CLAUDE_CODE_SUBAGENT_MODEL", id)
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+    if by == "ollama" {
+        // a local model has little room, the full tool list alone would fill it
+        command.args(["--tools", "Read,Edit,Write,Glob,Grep,Bash"]);
+    }
+    id
+}
+
 pub fn base() -> Command {
+    command_for(false)
+}
+
+pub fn command_for(mcp: bool) -> Command {
     let mut command = Command::new(program());
     command
-        .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--strict-mcp-config"])
+        .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
         .env_remove("CLAUDECODE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         // anything printed straight to the terminal would tear the screen
         .stderr(Stdio::null());
+    if mcp {
+        command.args(["--settings", ONLY_SUPABASE]);
+    } else {
+        command.arg("--strict-mcp-config");
+    }
     command
 }
 
@@ -64,15 +107,26 @@ fn permission_reply(event: &Value, allow: bool) -> Value {
 }
 
 pub fn turn(job: Job, link: &Link) -> Result<()> {
-    let mut command = base();
+    let mut command = command_for(job.mcp);
+    if let Some(cwd) = &job.cwd {
+        command.current_dir(cwd);
+    }
     command
         .args(["--permission-mode", "manual", "--permission-prompts", "host", "--permission-prompt-tool", "stdio"])
         // no user settings: an "auto" default there would approve without asking us
         .args(["--setting-sources", "project,local"])
         // its multiple choice questions have no screen here yet, it asks in plain text instead
         .args(["--disallowedTools", "AskUserQuestion"]);
+    let via = job.model.as_deref().and_then(gateway);
     if let Some(model) = &job.model {
+        let model = match via {
+            Some((by, id)) => reroute(&mut command, by, id),
+            None => model,
+        };
         command.args(["--model", model]);
+    }
+    if let Some(effort) = job.effort {
+        command.args(["--effort", effort]);
     }
     if let Some(session) = &job.session {
         command.args(["--resume", session]);
@@ -91,8 +145,15 @@ pub fn turn(job: Job, link: &Link) -> Result<()> {
                 id: event["session_id"].as_str().unwrap_or("").into(),
                 model: event["model"].as_str().unwrap_or("unknown").into(),
             }),
-            "rate_limit_event" => link.send(Event::Limits(limits::from_claude_event(&event["rate_limit_info"]))),
+            // a gateway's figures are not your Claude plan
+            "rate_limit_event" if via.is_none() => link.send(Event::Limits(limits::from_claude_event(&event["rate_limit_info"]))),
             "assistant" => {
+                // a helper it started has its own, shorter conversation
+                if event["parent_tool_use_id"].is_null() {
+                    let usage = &event["message"]["usage"];
+                    let size = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].iter().filter_map(|k| usage[*k].as_u64()).sum();
+                    link.send(Event::Context(size));
+                }
                 for part in event["message"]["content"].as_array().into_iter().flatten() {
                     match part["type"].as_str().unwrap_or("") {
                         "text" => link.send(Event::Say(part["text"].as_str().unwrap_or("").into())),
@@ -120,6 +181,9 @@ pub fn turn(job: Job, link: &Link) -> Result<()> {
             )?,
             "result" => {
                 finished = true;
+                if let Some(usage) = crate::metrics::claude_usage(&event) {
+                    link.send(Event::Usage(usage));
+                }
                 if event["is_error"] == true {
                     link.send(Event::Note(format!("turn ended with an error: {}", event["result"].as_str().unwrap_or("no details"))));
                 }
@@ -148,5 +212,24 @@ mod tests {
         assert_eq!(allow["response"]["request_id"], "7");
         assert_eq!(allow["response"]["response"]["updatedInput"]["file_path"], "a");
         assert_eq!(permission_reply(&event, false)["response"]["response"]["behavior"], "deny");
+    }
+
+    #[test]
+    fn a_gateway_model_never_gets_the_claude_sign_in() {
+        assert_eq!(gateway("ollama:qwen2.5-coder:7b"), Some(("ollama", "qwen2.5-coder:7b")));
+        assert!(gateway("opus").is_none() && gateway("ollama:").is_none() && gateway("other:x").is_none());
+        let mut command = Command::new("x");
+        assert_eq!(reroute(&mut command, "omni", "glm"), "glm");
+        let env: std::collections::HashMap<_, _> = command.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.is_some())).collect();
+        assert!(env["ANTHROPIC_AUTH_TOKEN"] && env["ANTHROPIC_BASE_URL"] && !env["ANTHROPIC_API_KEY"] && !env["CLAUDE_CODE_OAUTH_TOKEN"]);
+    }
+
+    #[test]
+    fn mcp_flag_controls_strict_mcp_config() {
+        let disabled: Vec<String> = command_for(false).get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let enabled: Vec<String> = command_for(true).get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(disabled.iter().any(|a| a == "--strict-mcp-config"));
+        assert!(!enabled.iter().any(|a| a == "--strict-mcp-config"));
+        assert!(enabled.iter().any(|a| a == ONLY_SUPABASE) && serde_json::from_str::<Value>(ONLY_SUPABASE).is_ok());
     }
 }

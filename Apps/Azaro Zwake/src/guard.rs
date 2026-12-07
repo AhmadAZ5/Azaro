@@ -10,6 +10,11 @@ pub fn risky(tool: &str, input: &Value) -> Option<&'static str> {
     }
     input.as_object()?.iter().find_map(|(key, value)| {
         let key = key.to_lowercase();
+        // only /limiter may change the daily limit, so a request that touches its file always asks
+        let named = key.contains("path") || key.contains("command") || key == "cmd" || key == "title";
+        if named && value.to_string().to_lowercase().contains("limiter.json") {
+            return Some("it touches your daily limit");
+        }
         // agy puts the command in a title when it sends no raw input
         if !(key.contains("command") || key == "cmd" || key == "title") {
             return None;
@@ -86,6 +91,8 @@ mod tests {
         assert!(!loosens(&json!({"file_path": "D:\\p\\.gitignore"})) && !loosens(&json!({"content": ".claude"})));
         assert!(risky("run_command", &json!({"CommandLine": "git push"})).is_some());
         assert!(risky("delete_file", &json!({})).is_some());
+        assert!(risky("Write", &json!({"file_path": "D:\\z\\azaro-zwake-data\\limiter.json"})).is_some());
+        assert!(risky("Bash", &json!({"command": "echo {} > limiter.json"})).is_some());
         assert!(risky("Write", &json!({"content": "rm -rf /"})).is_none(), "file text is not a command");
     }
 }

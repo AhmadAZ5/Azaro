@@ -40,6 +40,15 @@ pub fn proposal(reply: &str) -> Option<Proposal> {
     (team::valid_name(&group) && !members.is_empty()).then_some(Proposal { group, members })
 }
 
+/// Whole-word `@word` tokens in `text`, ignoring emails like `a@b.com`
+fn at_words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.match_indices('@').filter_map(|(at, _)| {
+        let clean_before = !text[..at].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        let word: String = text[at + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+        (clean_before && !word.is_empty()).then_some(word)
+    })
+}
+
 /// Members named with @, in the order they appear
 pub fn mentions(text: &str, members: &[String]) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
@@ -50,6 +59,37 @@ pub fn mentions(text: &str, members: &[String]) -> Vec<String> {
         }
     }
     found
+}
+
+/// Whole-word `@name` tags from `team_names` anywhere in `text`, in order of appearance, skipping emails
+pub fn mentioned_in<S: AsRef<str>>(text: &str, team_names: &[S]) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for word in at_words(text) {
+        if let Some(matched) = team_names.iter().find(|n| n.as_ref().eq_ignore_ascii_case(&word)) {
+            let lower = matched.as_ref().to_ascii_lowercase();
+            if !found.contains(&lower) {
+                found.push(lower);
+            }
+        }
+    }
+    found
+}
+
+/// Whole-word @all anywhere in the line, ignoring emails like a@all.com or @allx
+pub fn mentions_all(text: &str) -> bool {
+    at_words(text).any(|word| word.eq_ignore_ascii_case("all"))
+}
+
+/// Strips a leading @all when there is more text after it, or returns None if @all is alone
+pub fn strip_leading_all(text: &str) -> Result<&str, String> {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("@all") {
+        return Err("write something after @all".into());
+    }
+    if trimmed.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("@all")) && trimmed[4..].chars().next().is_some_and(char::is_whitespace) {
+        return Ok(trimmed[4..].trim_start());
+    }
+    Ok(text)
 }
 
 /// What follows "REPORT:", the lead's word to Eng.Awni
@@ -104,6 +144,13 @@ mod tests {
         assert!(proposal("no team here").is_none() && proposal("TEAM ../x: sara").is_none());
         let members = vec!["sara".to_string(), "omar".to_string()];
         assert_eq!(mentions("@Omar do a, then @sara do b. @omar again, @bob no", &members), ["omar", "sara"]);
+        let names = ["sara", "omar"];
+        assert_eq!(mentioned_in("hey @Omar, ask @sara and a@sara.com and @omar and @bob", &names), ["omar", "sara"]);
+        assert!(mentioned_in("mail@omar.com @omarx @", &names).is_empty());
+        assert!(mentions_all("hey @ALL, check this") && mentions_all("@all.") && !mentions_all("mail@all.com") && !mentions_all("@allx"));
+        assert_eq!(strip_leading_all("@all hello").unwrap(), "hello");
+        assert_eq!(strip_leading_all("hey @all").unwrap(), "hey @all");
+        assert!(strip_leading_all(" @all ").is_err());
         assert_eq!(report("ok\nREPORT: all done"), Some("all done"));
         let group = Group { name: "g".into(), lead: "z".into(), members, turns: 0 };
         assert_eq!(from_json(&to_json(std::slice::from_ref(&group))), vec![group]);

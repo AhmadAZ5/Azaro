@@ -10,7 +10,7 @@ const SECTIONS: [(&str, &[Entry]); 8] = [
             ("", "", "Zwake opens empty"),
             ("/add", "name [model]", "new teammate, or one you had here back with their memory"),
             ("/quick", "", "Z on Sonnet 5.5 as right hand ♛ and sara on Gemini"),
-            ("/resume", "", "everyone from before, their groups and the old chat"),
+            ("/resume", "", "the team from last time, their groups and the old chat"),
             ("/remove", "name", "take one off"),
             ("/model", "[name] [model]", "change a model"),
             ("/mute", "name", "again undoes"),
@@ -27,11 +27,13 @@ const SECTIONS: [(&str, &[Entry]); 8] = [
             ("/kill", "[name]", "stop everyone, or only that one"),
             ("/allow", "", "your right hand allows requests for you, deleting and other risky ones still ask. Again turns it off"),
             ("", "", "go, go a, go: ... lets them work without asking, risky commands still ask"),
+            ("/fullsecurity", "", "turns autopilot off so go works the old way, again turns it back on"),
         ],
     ),
     (
         "WORK",
         &[
+            ("", "", "autopilot: after go they review the plan, write a rubric, build, test and repair on their own"),
             ("/plan", "job", "a written plan in docs/plans, then waits for go"),
             ("/compare", "question", "each answers alone, then the answers side by side"),
         ],
@@ -39,9 +41,11 @@ const SECTIONS: [(&str, &[Entry]); 8] = [
     (
         "FILES AND GIT",
         &[
-            ("/save", "[label]", "a copy of your files in saves/"),
+            ("/save", "[label]", "a copy of your files in .zwake/saves/"),
             ("/undo", "[n]", "back to the newest save point, or the n-th"),
             ("/setup", "[hackathon] [public]", "folders, git and GitHub"),
+            ("/worktree", "[new|list|use|merge|discard|off]", "give this chat its own safe git copy"),
+            ("/diff", "[pr]", "review changes, approve, commit or prep a PR"),
         ],
     ),
     (
@@ -57,10 +61,27 @@ const SECTIONS: [(&str, &[Entry]); 8] = [
         "OTHER",
         &[
             ("/copy", "[all]", "the last reply, or the whole chat, to your clipboard"),
-            ("/settings", "", "pings, rings, what go allows"),
+            ("/settings", "", "pings, rings, what go allows, cheaper models"),
+            ("/mcp", "[enable|disable claude|gemini]", "turn MCPs on or off for a provider across all projects, or check status"),
             ("/doctor", "[problem]", "check what is wrong"),
             ("/limits", "", "ask for the limits again"),
+            ("/apps", "[off]", "put every Azaro app in the Start Menu so Windows search finds it"),
+            ("/omni", "[on|off]", "start or stop your OmniRoute, alone shows if it runs"),
+            ("/limiter", "[1-100|off]", "your daily Claude limit, a share of the weekly allowance, alone shows it"),
+            ("/compact", "[name]", "shorten a long conversation to a summary"),
+            ("/metrics", "", "charts of tokens, time, RAM and builds"),
             ("/new", "", "fresh memory for this chat"),
+            ("/main", "", "open or leave Rema's personal office desk"),
+            ("/rema", "", "open or wake the Azaro Rema desktop window"),
+            ("/drop", "path", "copy a file into DropPoint and use it"),
+            ("/task", "add|state|note|del", "manage tasks on Rema's desk"),
+            ("/remind", "toggle|add|done", "show, hide or update reminders"),
+            ("/timer", "[mins|pause|reset]", "focus timer on Rema's desk"),
+            ("/cal", "add|sync|list|clear", "read-only Outlook and Google calendar feeds"),
+            ("/open", "room", "open a mapped room in Zwake"),
+            ("/quote", "[refresh]", "refresh today's quote on Rema's desk"),
+            ("/wardrobe", "", "edit Rema's hair, outfits and look"),
+            ("/remote", "[on|lan|off|rotate|status]", "watch and approve from your phone or browser"),
             ("/help", "", "this list"),
             ("/stop", "", "close Zwake"),
         ],
@@ -68,9 +89,12 @@ const SECTIONS: [(&str, &[Entry]); 8] = [
     (
         "CHATS AND TYPING",
         &[
-            ("", "", "tab changes chat. In global everyone alive answers, @name picks one"),
+            ("", "", "tab changes chat. In global @name wakes them anywhere in a line, @all wakes everyone (in groups too)"),
             ("", "", "click ... or Ctrl+O shows what they did"),
-            ("", "", "wheel or PgUp PgDn scrolls, Home End jump in the line, Shift+drag selects text"),
+            ("", "", "wheel or PgUp PgDn scrolls, Home End jump in the line, Shift+drag selects chat text"),
+            ("", "", "in your line, drag or double click marks words, Ctrl+C copies them"),
+            ("", "", "up and down bring back what you sent, Ctrl+Z undoes, Ctrl+Y redoes, Ctrl+A selects all, Ctrl+X cuts it"),
+            ("", "", "Ctrl+left and right jump a word, Ctrl+W or Ctrl+Backspace deletes one"),
         ],
     ),
 ];
@@ -102,6 +126,9 @@ pub struct Names {
     pub groups: Vec<String>,
     pub addable: Vec<String>,
     pub skills: Vec<String>,
+    /// (id, hint) as the programs list them, empty until they answered
+    pub models: Vec<(String, String)>,
+    pub allow_all: bool,
 }
 
 pub struct Suggestion {
@@ -127,30 +154,54 @@ pub fn suggest(input: &str, names: &Names) -> Vec<Suggestion> {
             .collect();
     }
     if let Some(name) = typed.strip_prefix('@') {
-        return names.team.iter().filter(|n| n.starts_with(name)).map(|n| Suggestion { word: format!("@{n}"), hint: "teammate".into() }).collect();
+        let all = (names.allow_all && "all".starts_with(name)).then(|| Suggestion { word: "@all".into(), hint: "everyone".into() });
+        return all.into_iter().chain(names.team.iter().filter(|n| n.starts_with(name)).map(|n| Suggestion { word: format!("@{n}"), hint: "teammate".into() })).collect();
     }
     let words: Vec<&str> = input.split(' ').collect();
     if !input.starts_with('/') || words.len() < 2 {
         return Vec::new();
     }
     let fixed = |list: &[&str], hint: &str| plain(&list.iter().map(|s| s.to_string()).collect::<Vec<_>>(), hint);
-    let models = ["haiku", "sonnet", "opus", "claude-sonnet-5-5", "gemini", "default"];
+    let models = || -> Vec<Suggestion> {
+        // enough to choose by until the real list is in
+        let known = [("haiku", "Claude   cheapest, light work"), ("sonnet", "Claude   most coding"), ("opus", "Claude   hardest work, dearest"), ("gemini", "Gemini   its default model")];
+        let listed: Vec<(&str, &str)> = if names.models.is_empty() { known.to_vec() } else { names.models.iter().map(|(id, hint)| (id.as_str(), hint.as_str())).collect() };
+        let cheap = [("ollama:", "add a model name, runs on this PC"), ("omni:", "add a model name, through OmniRoute")];
+        listed.into_iter().chain(cheap).chain([("default", "the program's own choice")]).filter(|(id, _)| id.to_lowercase().contains(&typed)).map(|(id, hint)| Suggestion { word: id.into(), hint: hint.into() }).collect()
+    };
     match (words[0], words.len() - 1) {
-        ("/remove" | "/mute" | "/ban" | "/promote" | "/kill" | "/model", 1) => plain(&names.team, "teammate"),
+        ("/remove" | "/mute" | "/ban" | "/promote" | "/kill" | "/model" | "/compact", 1) => plain(&names.team, "teammate"),
         ("/add", 1) => plain(&names.parked, "had here before"),
-        ("/add" | "/model", 2) => fixed(&models, "model"),
+        ("/add" | "/model", 2) => models(),
         ("/ungroup", 1) => plain(&names.groups, "group"),
         ("/skilladd", 1) => plain(&names.addable, "skill"),
         ("/skilldel", 1) => plain(&names.skills, "skill"),
         ("/skilladd" | "/skilldel", 2) => fixed(&["here"], "only this project"),
         ("/setup", 1 | 2) => fixed(&["hackathon", "public"], "option"),
         ("/copy", 1) => fixed(&["all"], "the whole chat"),
+        ("/apps", 1) => fixed(&["off"], "take the shortcuts away"),
+        ("/omni", 1) => fixed(&["on", "off"], "OmniRoute"),
+        ("/limiter", 1) => fixed(&["off"], "no daily limit"),
+        ("/mcp", 1) => fixed(&["enable", "disable", "status"], "MCPs for a provider"),
+        ("/mcp", 2) if matches!(words[1].to_ascii_lowercase().as_str(), "enable" | "disable") => fixed(&["claude", "gemini"], "provider"),
+        ("/task", 1) => fixed(&["add", "state", "note", "del"], "task action"),
+        ("/remind", 1) => fixed(&["toggle", "add", "done"], "reminders"),
+        ("/timer", 1) => fixed(&["25", "pause", "reset"], "focus timer"),
+        ("/cal", 1) => fixed(&["add", "sync", "list", "clear"], "calendar feeds"),
+        ("/quote", 1) => fixed(&["refresh"], "new quote today"),
+        ("/worktree", 1) => fixed(&["new", "list", "use", "merge", "discard", "off"], "isolated git copy"),
+        ("/diff", 1) => fixed(&["pr"], "prepare a commit or PR"),
+        ("/remote", 1) => fixed(&["on", "lan", "off", "rotate", "status"], "phone and browser bridge"),
         _ => Vec::new(),
     }
 }
 
 /// The grey text after a command that still waits for what it takes
 pub fn ghost(input: &str) -> Option<&'static str> {
+    // the name is typed, the model comes next
+    if matches!(input.split(' ').collect::<Vec<_>>()[..], ["/add" | "/model", name] if !name.is_empty()) {
+        return Some("model");
+    }
     let command = input.strip_suffix(' ').unwrap_or(input);
     commands().find(|(c, takes, _)| *c == command && !takes.is_empty()).map(|(_, takes, _)| *takes)
 }
@@ -161,15 +212,27 @@ mod tests {
 
     #[test]
     fn suggests_commands_names_and_models() {
-        let names = Names { team: vec!["sara".into(), "z".into()], parked: vec!["omar".into()], ..Names::default() };
+        let names = Names { team: vec!["sara".into(), "z".into()], parked: vec!["omar".into()], allow_all: true, ..Names::default() };
         let words = |input: &str| suggest(input, &names).into_iter().map(|s| s.word).collect::<Vec<_>>();
+        assert_eq!(words("@"), ["@all", "@sara", "@z"]);
+        assert_eq!(words("hey @a"), ["@all"]);
+        assert_eq!(words("@"), ["@all", "@sara", "@z"]);
+        let private = Names { team: names.team.clone(), ..Names::default() };
+        assert_eq!(suggest("@", &private).into_iter().map(|s| s.word).collect::<Vec<_>>(), ["@sara", "@z"]);
         assert_eq!(words("/pro"), ["/promote"]);
         assert_eq!(words("/remove s"), ["sara"]);
         assert_eq!(words("/add "), ["omar"]);
         assert_eq!(words("/add bob op"), ["opus"]);
+        assert!(suggest("/add bob ", &names).iter().any(|s| s.word == "gemini" && s.hint.starts_with("Gemini")));
+        let live = Names { models: vec![("gemini-x-high".into(), "Gemini   X High".into())], ..Names::default() };
+        assert_eq!(suggest("/model bob high", &live)[0].word, "gemini-x-high");
+        assert_eq!((ghost("/add bob"), ghost("/add bob ")), (Some("model"), None));
         assert_eq!(words("hey @s"), ["@sara"]);
         assert!(words("hello there").is_empty() && words("").is_empty());
         assert_eq!((ghost("/add "), ghost("/help")), (Some("name [model]"), None));
         assert!(help().contains("/allow") && help().contains("/compare question"));
+        assert!(words("/worktree ").contains(&"merge".to_string()));
+        assert!(words("/remote ").contains(&"lan".to_string()));
+        assert_eq!(words("/diff "), ["pr"]);
     }
 }

@@ -1,5 +1,6 @@
 // Azaro Zwake: your AI team in the terminal you are in, nothing risky without a yes
 // zwake                     opens HQ here
+// zwake main                opens Rema's personal office desk
 // zwake --folder <path>     the right click entry uses this
 mod app;
 mod chat;
@@ -7,21 +8,34 @@ mod claude;
 mod clipboard;
 mod complete;
 mod doctor;
+mod edit;
 mod gemini;
 mod group;
 mod guard;
 mod hq;
 mod input;
 mod judge;
+mod limiter;
 mod limits;
 mod link;
 mod logo;
+mod memory;
+mod metrics;
+mod omni;
 mod options;
+mod pipeline;
+mod portrait;
+mod ram;
+mod rema;
 mod save;
 mod setup;
 mod skills;
 mod store;
 mod team;
+mod threats;
+mod wardrobe;
+mod web;
+mod worktree;
 
 use app::App;
 use link::Msg;
@@ -49,13 +63,13 @@ fn trusted(folder: &std::path::Path, data: &std::path::Path) -> bool {
 const RISE: Duration = Duration::from_secs(4);
 
 /// The title screen, waits for enter like a game. false means Ctrl+C
-fn intro(terminal: &mut DefaultTerminal) -> Result<bool> {
+fn intro(terminal: &mut DefaultTerminal, app: &App) -> Result<bool> {
     let started = Instant::now();
     let mut skipped = false;
     loop {
         let time = started.elapsed().as_secs_f32();
         let rise = if skipped { 1.0 } else { (time / RISE.as_secs_f32()).min(1.0) };
-        terminal.draw(|f| hq::splash(f, rise, time))?;
+        terminal.draw(|f| if app.main_mode { hq::rema_splash(f, rise, time, &app.desk.outfit, &app.rema_layers) } else { hq::splash(f, rise, time) })?;
         if !event::poll(Duration::from_millis(100))? {
             continue;
         }
@@ -101,7 +115,9 @@ fn read_keys(tx: Sender<Msg>) {
             // Linux terminals hand over the whole paste at once
             Event::Paste(text) => Msg::Paste(text),
             Event::Mouse(mouse) => match mouse.kind {
-                MouseEventKind::Down(MouseButton::Left) => Msg::Click(mouse.row),
+                MouseEventKind::Down(MouseButton::Left) => Msg::Click(mouse.column, mouse.row),
+                // Azaro Terminal sends only the press and the let go, others every move too
+                MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => Msg::Drag(mouse.column, mouse.row),
                 MouseEventKind::ScrollUp => Msg::Wheel(true),
                 MouseEventKind::ScrollDown => Msg::Wheel(false),
                 _ => continue,
@@ -122,7 +138,7 @@ fn mouse(on: bool) {
 }
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App, tx: Sender<Msg>, messages: &Receiver<Msg>) -> Result<()> {
-    if std::env::var_os("NO_COLOR").is_none() && !intro(terminal)? {
+    if std::env::var_os("NO_COLOR").is_none() && !intro(terminal, app)? {
         return Ok(());
     }
     mouse(true);
@@ -132,9 +148,10 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, tx: Sender<Msg>, messages:
     let mut tick = 0;
     terminal.clear()?;
     while !app.quit {
+        app.tick();
         terminal.draw(|f| hq::draw(f, app, tick))?;
-        // fast only while a spinner is turning, an idle HQ wakes up once a minute
-        let wait = Duration::from_millis(if app.working() { 120 } else { 60_000 });
+        // fast while working, 1s while Rema's timer runs, once a minute when idle
+        let wait = Duration::from_millis(if app.working() { 120 } else if app.main_mode && app.timer.running { 1000 } else { 60_000 });
         match messages.recv_timeout(wait) {
             Ok(message) => {
                 let mut next = Some(message);
@@ -142,7 +159,8 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, tx: Sender<Msg>, messages:
                     match message {
                         Msg::Key(key) => app.key(key),
                         Msg::Paste(text) => app.paste(&text),
-                        Msg::Click(row) => app.click(row),
+                        Msg::Click(column, row) => app.click(column, row),
+                        Msg::Drag(column, row) => app.drag(column, row),
                         Msg::Wheel(up) => app.wheel(up),
                         Msg::From(who, event) => {
                             let asked = matches!(event, link::Event::Ask { .. });
@@ -166,10 +184,19 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, tx: Sender<Msg>, messages:
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.as_slice() == ["--rema-ask"] {
+        let mut prompt = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut prompt);
+        let (ok, reply, provider) = rema::run_ask_cli(&prompt);
+        println!("{}", serde_json::json!({"ok": ok, "reply": reply, "provider": provider}));
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+    let mut main_mode = false;
     match args.as_slice() {
         [] => {}
         // kept so older shortcuts still open
         [here] if here == "--here" => {}
+        [cmd] if cmd == "main" || cmd == "--main" => main_mode = true,
         [flag, path] if flag == "--folder" => {
             if let Err(e) = std::env::set_current_dir(path) {
                 eprintln!("cannot open {path}: {e}");
@@ -177,7 +204,7 @@ fn main() {
             }
         }
         _ => {
-            eprintln!("use: zwake [--folder <path>]");
+            eprintln!("use: zwake [main | --folder <path>]");
             std::process::exit(2);
         }
     }
@@ -185,11 +212,22 @@ fn main() {
         eprintln!("zwake needs a terminal to draw in");
         std::process::exit(1);
     }
-    let Ok(folder) = std::env::current_dir() else {
+    let Ok(mut folder) = std::env::current_dir() else {
         eprintln!("this folder can't be read");
         std::process::exit(1);
     };
-    let opened = store::data_folder().and_then(|data| if trusted(&folder, &data) { store::Store::open(&folder, &data).map(Some) } else { Ok(None) });
+    let Ok(data) = store::data_folder() else {
+        eprintln!("cannot find data folder");
+        std::process::exit(1);
+    };
+    if main_mode {
+        folder = rema::rema_workspace(&folder, &data);
+        if let Err(e) = std::env::set_current_dir(&folder) {
+            eprintln!("cannot open main desk {}: {e}", folder.display());
+            std::process::exit(1);
+        }
+    }
+    let opened = if trusted(&folder, &data) { store::Store::open(&folder, &data).map(Some) } else { Ok(None) };
     let store = match opened {
         Ok(Some(store)) => store,
         Ok(None) => return,
@@ -201,6 +239,9 @@ fn main() {
 
     let (tx, messages) = channel();
     let mut app = App::new(folder, store, tx.clone());
+    if main_mode {
+        app.enter_main();
+    }
     let mut terminal = ratatui::init();
     // not on Windows: there the markers would arrive as typed junk
     #[cfg(unix)]

@@ -1,11 +1,13 @@
 // How HQ looks: the sunrise, a desk per AI, the meeting room, your inbox
-use crate::app::{App, Overlay};
+use crate::app::{App, DeskFocus, Overlay};
 use crate::complete;
 use crate::input;
 use crate::limits::resets_in;
 use crate::logo;
 use crate::options;
+use crate::rema::{self, TaskState};
 use crate::team::{Kind, Member, display};
+use crate::wardrobe;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -179,11 +181,23 @@ pub fn sunrise(area: Rect, buffer: &mut Buffer, rise: f32, time: f32) {
     }
 }
 
+pub const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"));
+pub const NEWS: &str = "worktrees (/worktree), /diff review, /remote phone, hidden .zwake";
+
+/// Keyed on both the version and line so either a bump or a rewording shows once
+pub fn seen_key() -> String {
+    format!("{VERSION}: {NEWS}")
+}
+
+pub fn whats_new(seen: &str) -> Option<&'static str> {
+    (seen.trim() != seen_key()).then_some(NEWS)
+}
+
 pub fn splash(frame: &mut Frame, rise: f32, time: f32) {
     let area = frame.area();
     // the big logo when the window is tall enough for it, else the small one, else none
     let mark = [(34, logo::BIG), (26, logo::SMALL)].into_iter().find(|(tall, _)| area.height >= *tall).map(|(_, grid)| grid);
-    let [_, sky, logo_area, title, hello, _, press, _] = Layout::vertical([
+    let [_, sky, logo_area, title, hello, news, press, _] = Layout::vertical([
         Constraint::Fill(1),
         Constraint::Length(SKY_ROWS),
         Constraint::Length(mark.map_or(0, |grid| logo::size(grid).1 + 1)),
@@ -204,11 +218,35 @@ pub fn splash(frame: &mut Frame, rise: f32, time: f32) {
     let mut rows = vec![Line::from("")];
     rows.extend((0..4).map(|r| Line::from(FONT.iter().zip(colours).map(|(letter, c)| Span::styled(format!("{}  ", letter[r]), fg(c))).collect::<Vec<_>>())));
     frame.render_widget(Paragraph::new(rows).centered(), title);
-    frame.render_widget(Paragraph::new("good morning, Eng.Awni").style(fg(GREY)).centered(), hello);
+    frame.render_widget(Paragraph::new(format!("good morning, Eng.Awni · {VERSION}")).style(fg(GREY)).centered(), hello);
+    let highlight = format!("new: {NEWS}");
+    // skip when narrow so the highlight cannot wrap into the PRESS ENTER row
+    if area.width as usize >= highlight.chars().count() {
+        frame.render_widget(Paragraph::new(highlight).style(fg(AQUA)).centered(), news);
+    }
     // half a second on, half off, once the sun is up
     if rise >= 1.0 && (time * 2.0) as u32 % 2 == 0 {
         frame.render_widget(Paragraph::new("▶ PRESS ENTER ◀").style(fg(YELLOW).bold()).centered(), press);
     }
+}
+
+/// Special Rema entry splash: faceless desk welcome + Zwake title (Rema has her own window now)
+pub fn rema_splash(frame: &mut Frame, rise: f32, time: f32, _outfit: &wardrobe::OutfitConfig, _layers: &wardrobe::LayerCache) {
+    let area = frame.area();
+    let colours = [YELLOW, (140, 244, 120), AQUA, (110, 160, 255), (190, 130, 255)];
+    let mut title_rows: Vec<Line> = (0..4)
+        .map(|r| Line::from(FONT.iter().zip(colours).map(|(letter, c)| Span::styled(format!("{}  ", letter[r]), fg(c))).collect::<Vec<_>>()))
+        .collect();
+    title_rows.push(Line::from(""));
+    title_rows.push(Line::from(Span::styled("welcome back, Eng.Awni · Rema is ready", fg(WHITE).bold())));
+    title_rows.push(Line::from(Span::styled(format!("Azaro Rema · Main Desk {VERSION}"), fg(AQUA))));
+    if rise >= 1.0 && (time * 2.0) as u32 % 2 == 0 {
+        title_rows.push(Line::from(""));
+        title_rows.push(Line::from(Span::styled("▶ PRESS ENTER ◀", fg(YELLOW).bold())));
+    }
+
+    let [_, text_area, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(title_rows.len() as u16), Constraint::Fill(1)]).areas(area);
+    frame.render_widget(Paragraph::new(title_rows).centered(), text_area);
 }
 
 fn state_of(member: &Member, app: &App, tick: usize) -> (String, Rgb) {
@@ -451,12 +489,60 @@ fn confirm(frame: &mut Frame, title: &str, rows: &[String], scroll: &mut usize, 
     frame.render_widget(Paragraph::new(lines).block(panel(title, YELLOW)), area);
 }
 
-fn overlay(frame: &mut Frame, app: &mut App) {
+fn diff_view(frame: &mut Frame, title: &str, lines_raw: &[String], worktree: Option<&str>, scroll: &mut usize) {
+    let screen = frame.area();
+    let width = screen.width.min(110);
+    let wrapped: Vec<String> = lines_raw.iter().flat_map(|r| wrap(r, width.saturating_sub(2) as usize)).collect();
+    let area = centred(screen, width, (wrapped.len() as u16 + 4).clamp(10, screen.height));
+    let height = area.height.saturating_sub(4) as usize;
+    *scroll = (*scroll).min(wrapped.len().saturating_sub(height));
+    let mut lines: Vec<Line> = wrapped
+        .iter()
+        .skip(*scroll)
+        .take(height)
+        .map(|r| {
+            let colour = if r.starts_with("+++") || r.starts_with("diff ") || r.starts_with("Changed files:") {
+                YELLOW
+            } else if r.starts_with('+') {
+                GREEN
+            } else if r.starts_with('-') {
+                RED
+            } else if r.starts_with("@@") {
+                AQUA
+            } else {
+                WHITE
+            };
+            Line::styled(r.clone(), fg(colour))
+        })
+        .collect();
+    lines.push(Line::from(""));
+    let help = if worktree.is_some() {
+        "↑↓ scroll   a approve & merge   x discard   p PR prep   esc close"
+    } else {
+        "↑↓ scroll   c commit locally   p PR prep   esc close"
+    };
+    lines.push(Line::styled(help, fg(GREY)));
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines).block(panel(title, AQUA)), area);
+}
+
+fn overlay(frame: &mut Frame, app: &mut App, tick: usize) {
     if let Overlay::Confirm { title, lines, scroll, seen_end, .. } = &mut app.overlay {
         return confirm(frame, title, lines, scroll, seen_end);
     }
+    if let Overlay::Diff { report, worktree, scroll } = &mut app.overlay {
+        let title = match worktree {
+            Some(wt) => format!("DIFF REVIEW · worktree {wt}"),
+            None => "DIFF REVIEW".into(),
+        };
+        let rendered = report.render_lines();
+        return diff_view(frame, &title, &rendered, worktree.as_deref(), scroll);
+    }
+    if let Overlay::Wardrobe(editor) = &app.overlay {
+        return wardrobe::draw_editor(frame, editor, &app.rema_layers, tick);
+    }
     let (title, rows, selected, help): (String, Vec<(String, Rgb)>, usize, &str) = match &app.overlay {
-        Overlay::None | Overlay::Confirm { .. } => return,
+        Overlay::None | Overlay::Confirm { .. } | Overlay::Diff { .. } | Overlay::Wardrobe(_) => return,
         Overlay::Team { row } => (
             "TEAM".into(),
             app.team
@@ -538,6 +624,9 @@ fn suggestions(frame: &mut Frame, above: Rect, app: &App) {
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
+    if app.main_mode {
+        return draw_main(frame, app, tick);
+    }
     let area = frame.area();
     let wide = area.width >= 84 && area.height >= 24;
     let wanted = inbox_rows(app, area.width.saturating_sub(2) as usize).len() as u16 + 4;
@@ -569,7 +658,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
     let [header, top] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(beside);
 
     let folder = app.folder.display().to_string();
-    let mut title = vec![tag("AZARO ZWAKE", YELLOW), Span::styled(" HQ ", fg(AQUA).bold())];
+    let mut title = vec![tag("AZARO ZWAKE", YELLOW), Span::styled(format!(" HQ {VERSION} "), fg(AQUA).bold())];
     // before the folder, so a long path never pushes it off the screen
     if app.ask.is_some() || app.rooms.iter().any(|r| r.needs_you) {
         title.push(tag("NEED ENG.AWNI", RED));
@@ -579,13 +668,33 @@ pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
         title.push(tag("ALLOW", RED));
         title.push(Span::raw(" "));
     }
+    if app.options.full_security {
+        title.push(tag("FULL SECURITY", GREEN));
+        title.push(Span::raw(" "));
+    }
+    if let Some(stage) = app.stage() {
+        title.push(tag(stage, AQUA));
+        title.push(Span::raw(" "));
+    }
+    if let Some(wt) = app.active_worktree_name() {
+        title.push(tag(format!("WT:{wt}"), GREEN));
+        title.push(Span::raw(" "));
+    }
+    if let Some(port) = app.remote_port() {
+        title.push(tag(format!("REMOTE:{port}"), AQUA));
+        title.push(Span::raw(" "));
+    }
     title.push(Span::styled(folder, fg(GREY)));
     frame.render_widget(Paragraph::new(Line::from(title)), header);
     if team == 0 { nobody(frame, top) } else if roomy { desks(frame, top, app, tick) } else { desk_rows(frame, top, app, tick) }
     tabs(frame, tab_row, app);
     room(frame, middle, app);
     inbox(frame, bottom, app);
+    draw_input_and_overlays(frame, app, tick, middle, input, hint, if app.working() { " Esc or /kill stops them   tab chat   wheel scrolls" } else { " tab chat   @name   go   / commands   ctrl+o what they did   /stop" });
+}
 
+fn draw_input_and_overlays(frame: &mut Frame, app: &mut App, tick: usize, middle: Rect, input: Rect, hint: Rect, hint_text: &str) {
+    let typed = input::rows(&app.input, app.input_width);
     let block = panel("Eng.Awni", YELLOW);
     let inner = block.inner(input);
     let (row, column) = input::place(&typed, app.cursor());
@@ -597,15 +706,227 @@ pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
         lines.iter_mut().for_each(|l| l.spans.push(Span::styled(format!("{space}{takes}"), fg(GREY))));
     }
     frame.render_widget(Paragraph::new(lines).block(block), input);
+    app.box_at = (inner.x, inner.y, from, inner.height);
+    if let Some((start, end)) = app.selection() {
+        for (y, &(first, last)) in typed.iter().skip(from).take(inner.height as usize).enumerate() {
+            let (a, b) = (start.max(first), end.min(last));
+            if a < b {
+                let area = Rect { x: inner.x + (a - first) as u16, y: inner.y + y as u16, width: (b - a) as u16, height: 1 };
+                frame.buffer_mut().set_style(area.intersection(inner), Style::default().reversed());
+            }
+        }
+    }
     if matches!(app.overlay, Overlay::None) {
         frame.set_cursor_position(Position::new(inner.x + column as u16, inner.y + (row - from) as u16));
     }
     suggestions(frame, middle, app);
-    frame.render_widget(Paragraph::new(if app.working() { " Esc or /kill stops them   tab chat   wheel scrolls" } else { " tab chat   @name   go   / commands   ctrl+o what they did   /stop" }).style(fg(GREY)), hint);
-    // an AI waiting for an answer comes before any menu
+    frame.render_widget(Paragraph::new(hint_text).style(fg(GREY)), hint);
     if app.ask.is_none() {
-        overlay(frame, app);
+        overlay(frame, app, tick);
     }
+}
+
+fn draw_calendar(frame: &mut Frame, area: Rect, app: &App) {
+    let (year, month, today_d) = rema::today_parts();
+    let (first_wd, days) = rema::month_meta(year, month);
+    let title = format!("{} {year}", rema::month_name(month));
+    let mut lines = vec![Line::from(Span::styled(" Su Mo Tu We Th Fr Sa", fg(GREY)))];
+    let mut row_spans: Vec<Span> = Vec::new();
+    for _ in 0..first_wd {
+        row_spans.push(Span::raw("   "));
+    }
+    for d in 1..=days {
+        let ymd = format!("{year:04}-{month:02}-{d:02}");
+        let style = if d == today_d {
+            fg(YELLOW).bold().reversed()
+        } else if app.desk.has_day_activity(&ymd) {
+            fg(AQUA).bold()
+        } else {
+            fg(WHITE)
+        };
+        row_spans.push(Span::styled(format!("{d:>3}"), style));
+        if (first_wd + d) % 7 == 0 {
+            lines.push(Line::from(std::mem::take(&mut row_spans)));
+        }
+    }
+    if !row_spans.is_empty() {
+        lines.push(Line::from(row_spans));
+    }
+    let today_s = rema::today_ymd();
+    let mut upcoming = app.desk.events.iter().filter(|e| e.date >= today_s).peekable();
+    if upcoming.peek().is_some() {
+        lines.push(Line::from(Span::styled("Upcoming:", fg(GREY))));
+        for ev in upcoming.take(3) {
+            lines.push(Line::from(vec![
+                Span::styled(format!("{} {} ", &ev.date[5..], ev.time), fg(AQUA)),
+                Span::styled(ev.title.clone(), fg(WHITE)),
+            ]));
+        }
+    } else {
+        lines.push(Line::from(Span::styled("No synced events (/cal add)", fg(GREY))));
+    }
+    frame.render_widget(Paragraph::new(lines).block(panel(&title, AQUA)), area);
+}
+
+fn draw_tasks(frame: &mut Frame, area: Rect, app: &App) {
+    let colour = if app.desk_focus == DeskFocus::Tasks { YELLOW } else { GREY };
+    let mut lines: Vec<Line> = app
+        .desk
+        .tasks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let selected = app.desk_focus == DeskFocus::Tasks && i == app.task_pick;
+            let badge_colour = match t.state {
+                TaskState::Empty => WHITE,
+                TaskState::Half => AQUA,
+                TaskState::Done => GREEN,
+                TaskState::Removed => GREY,
+            };
+            let mut text_style = if t.state == TaskState::Removed { fg(GREY) } else { fg(WHITE) };
+            if selected {
+                text_style = fg(YELLOW).bold().reversed();
+            }
+            let mut spans = vec![
+                Span::styled(format!("{} ", t.state.badge()), fg(badge_colour).bold()),
+                Span::styled(t.text.clone(), text_style),
+            ];
+            if !t.note.is_empty() {
+                spans.push(Span::styled(format!("  | {}", t.note), fg(GREY)));
+            }
+            Line::from(spans)
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push(Line::from(Span::styled("No tasks yet (/task add ...)", fg(GREY))));
+    }
+    frame.render_widget(Paragraph::new(lines).block(panel("Tasks", colour)), area);
+}
+
+fn draw_rooms_and_reminders(frame: &mut Frame, area: Rect, app: &App) {
+    let (r_area, rem_area) = if app.desk.reminders_open {
+        let [a, b] = Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)]).areas(area);
+        (a, b)
+    } else {
+        let [a, b] = Layout::horizontal([Constraint::Min(10), Constraint::Length(26)]).areas(area);
+        (a, b)
+    };
+    let r_col = if app.desk_focus == DeskFocus::Rooms { YELLOW } else { GREY };
+    let mut r_lines: Vec<Line> = app
+        .desk
+        .rooms
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let selected = app.desk_focus == DeskFocus::Rooms && i == app.room_pick;
+            let style = if selected { fg(YELLOW).bold().reversed() } else { fg(WHITE) };
+            let mut spans = vec![Span::styled(r.name.clone(), style)];
+            if !r.status.is_empty() {
+                spans.push(Span::styled(format!(": {}", r.status), fg(GREY)));
+            }
+            Line::from(spans)
+        })
+        .collect();
+    if r_lines.is_empty() {
+        r_lines.push(Line::from(Span::styled("No rooms yet (/room add ...)", fg(GREY))));
+    }
+    frame.render_widget(Paragraph::new(r_lines).block(panel("Rooms", r_col)), r_area);
+
+    let rem_col = if app.desk_focus == DeskFocus::Reminders { YELLOW } else { GREY };
+    if !app.desk.reminders_open {
+        let open_count = app.desk.reminders.iter().filter(|r| !r.done).count();
+        let bar = Line::from(Span::styled(format!(" {open_count} hidden (/remind)"), fg(GREY)));
+        frame.render_widget(Paragraph::new(bar).block(panel("Reminders", rem_col)), rem_area);
+        return;
+    }
+    let mut rem_lines: Vec<Line> = app
+        .desk
+        .reminders
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let selected = app.desk_focus == DeskFocus::Reminders && i == app.remind_pick;
+            let mark = if r.done { "[x]" } else { "[ ]" };
+            let style = if selected { fg(YELLOW).bold().reversed() } else if r.done { fg(GREY) } else { fg(WHITE) };
+            let when = if r.when.is_empty() { String::new() } else { format!("{} ", r.when) };
+            Line::from(vec![Span::styled(format!("{mark} "), fg(if r.done { GREEN } else { AQUA })), Span::styled(format!("{when}{}", r.text), style)])
+        })
+        .collect();
+    if rem_lines.is_empty() {
+        rem_lines.push(Line::from(Span::styled("No reminders (/remind add)", fg(GREY))));
+    }
+    frame.render_widget(Paragraph::new(rem_lines).block(panel("Reminders", rem_col)), rem_area);
+}
+
+pub fn draw_main(frame: &mut Frame, app: &mut App, tick: usize) {
+    let area = frame.area();
+    app.input_width = (area.width as usize).saturating_sub(3).max(1);
+    let typed = input::rows(&app.input, app.input_width);
+    let input_height = typed.len().min(6) as u16 + 2;
+    let wanted = inbox_rows(app, area.width.saturating_sub(2) as usize).len() as u16 + 4;
+    let inbox_height = if app.ask.is_some() { wanted.min((area.height / 2).max(7)) } else { 0 };
+    let desk_height = if area.height >= 28 { 15 } else if area.height >= 18 { 8 } else { 0 };
+
+    let [header, quote_row, desk_area, middle, bottom, input, hint] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(desk_height),
+        Constraint::Min(3),
+        Constraint::Length(inbox_height),
+        Constraint::Length(input_height),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    let rema_model = app
+        .team
+        .iter()
+        .find(|m| m.name == "rema")
+        .map(|m| m.model_label())
+        .unwrap_or_else(|| "Claude".into());
+    let timer_tag = if app.timer.running {
+        tag(format!("TIMER {} RUN", app.timer.display()), GREEN)
+    } else {
+        tag(format!("TIMER {}", app.timer.display()), GREY)
+    };
+    let mut title = vec![
+        tag("AZARO REMA", YELLOW),
+        Span::raw(" "),
+        tag("MAIN DESK", AQUA),
+        Span::styled(format!("  {rema_model}  "), fg(WHITE)),
+        timer_tag,
+        Span::raw(" "),
+    ];
+    if app.cal_syncing {
+        title.push(Span::styled("syncing cal...", fg(AQUA)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(title)), header);
+    let quote = app.desk.active_quote(&rema::today_ymd());
+    frame.render_widget(Paragraph::new(Line::from(vec![Span::styled(" Quote: ", fg(YELLOW)), Span::styled(quote, fg(WHITE))])).style(fg(WHITE)), quote_row);
+
+    if desk_height >= 14 && area.width >= 96 {
+        let [cal_box, right_col] = Layout::horizontal([Constraint::Length(27), Constraint::Min(30)]).areas(desk_area);
+        draw_calendar(frame, cal_box, app);
+        let [tasks_area, low_area] = Layout::vertical([Constraint::Length(8), Constraint::Min(4)]).areas(right_col);
+        draw_tasks(frame, tasks_area, app);
+        draw_rooms_and_reminders(frame, low_area, app);
+    } else if desk_height > 0 {
+        let [tasks_area, low_area] = Layout::vertical([Constraint::Length(desk_height / 2), Constraint::Min(3)]).areas(desk_area);
+        draw_tasks(frame, tasks_area, app);
+        draw_rooms_and_reminders(frame, low_area, app);
+    }
+
+    room(frame, middle, app);
+    inbox(frame, bottom, app);
+    draw_input_and_overlays(
+        frame,
+        app,
+        tick,
+        middle,
+        input,
+        hint,
+        " F3 desk focus   w wardrobe   r reminders   t timer   /drop file   /open room   /main exit",
+    );
 }
 
 #[cfg(test)]
@@ -664,6 +985,34 @@ mod tests {
     }
 
     #[test]
+    fn splash_shows_whats_new_at_80_cols_and_skips_when_too_narrow() {
+        let rows = |width: u16| -> Vec<String> {
+            let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+            terminal.draw(|f| splash(f, 1.0, 4.0)).unwrap();
+            let buf = terminal.backend().buffer();
+            (0..30)
+                .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect()
+        };
+        let wide = rows(80);
+        let hello_row = wide.iter().position(|r| r.contains(VERSION)).unwrap();
+        assert!(wide[hello_row + 1].contains(NEWS));
+        assert!(wide[hello_row + 2].contains("PRESS ENTER"));
+
+        let narrow = rows(40);
+        assert!(narrow.iter().all(|r| !r.contains(NEWS)));
+        assert!(narrow.iter().any(|r| r.contains("PRESS ENTER")));
+    }
+
+    #[test]
+    fn whats_new_shows_only_until_this_version_is_seen() {
+        assert_eq!(whats_new(""), Some(NEWS));
+        assert_eq!(whats_new("v0.0: earlier"), Some(NEWS));
+        assert_eq!(whats_new(&seen_key()), None);
+        assert_eq!(whats_new(&format!("  {}\n", seen_key())), None);
+    }
+
+    #[test]
     fn a_bigger_team_gets_rows_a_crown_and_settings() {
         let (mut app, _rx) = App::for_test(&scratch());
         for line in ["/add z opus", "/add sara haiku", "/add omar sonnet", "/promote z"] {
@@ -715,7 +1064,7 @@ mod tests {
         let shown = screen(100, 30, &mut app);
         assert!(shown.contains("done ...") && !shown.contains("⚙") && shown.contains("ALLOW"));
         let row = app.hits[0].0;
-        app.click(row);
+        app.click(0, row);
         assert!(screen(100, 30, &mut app).contains("⚙ Read secret-file"));
         for (w, h) in [(40, 12), (20, 8)] {
             app.input = "/".into();
@@ -757,5 +1106,27 @@ mod tests {
         app.ask.as_mut().unwrap().scroll = 999;
         assert!(screen(110, 30, &mut app).contains("y allow"));
         println!("{asking}");
+    }
+
+    #[test]
+    fn rema_splash_and_main_desk_draw_at_wide_and_narrow_sizes() {
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let def = wardrobe::OutfitConfig::default();
+        let cache = wardrobe::LayerCache::default();
+        terminal.draw(|f| rema_splash(f, 1.0, 2.0, &def, &cache)).unwrap();
+        let splash_text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(splash_text.contains("Rema") && splash_text.contains("Eng.Awni") && splash_text.contains("PRESS ENTER"));
+
+        let (mut app, _rx) = App::for_test(&scratch());
+        app.enter_main();
+        app.desk.tasks.push(crate::rema::TaskItem { text: "Finish lab".into(), note: "due Mon".into(), state: TaskState::Half });
+        app.desk.reminders_open = false;
+        let wide = screen(120, 34, &mut app);
+        assert!(wide.contains("AZARO REMA") && wide.contains("MAIN DESK") && wide.contains("[/] Finish lab") && wide.contains("hidden"));
+        app.input = "/wardrobe".into();
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let ward = screen(120, 34, &mut app);
+        assert!(ward.contains("Rema Wardrobe") && ward.contains("Hair Style") && ward.contains("Preview"));
+        screen(40, 12, &mut app);
     }
 }
