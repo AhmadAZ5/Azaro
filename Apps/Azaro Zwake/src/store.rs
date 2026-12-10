@@ -69,6 +69,17 @@ pub fn is_unknown(folder: &Path, data: &Path) -> bool {
     folder.join(".zwake").exists() && !trusted_list(data).lines().any(|l| l == key(folder))
 }
 
+/// Returns the trust question if `folder` has its own AI settings or an unknown `.zwake`
+pub fn trust_question(folder: &Path, data: &Path) -> Option<&'static str> {
+    // headless AIs skip their own "do you trust this folder" question, so we ask it
+    let own = [".claude/settings.json", ".claude/settings.local.json", ".gemini/settings.json"].iter().any(|f| folder.join(f).exists());
+    match (own, is_unknown(folder, data)) {
+        (false, false) => None,
+        (true, _) => Some("This folder has its own AI settings, they can run commands or pre approve tools. Trust them? (y/n)"),
+        (false, true) => Some("This folder has a .zwake that Zwake did not make here, its rules and skills steer the AIs. Trust it? (y/n)"),
+    }
+}
+
 fn create_if_missing(file: &Path, content: &str) -> Result<()> {
     if file.exists() {
         return Ok(());
@@ -454,6 +465,12 @@ pub mod tests {
         let cloned = root.join("cloned");
         std::fs::create_dir_all(cloned.join(".zwake")).unwrap();
         assert!(is_unknown(&cloned, &data));
+        assert!(trust_question(&cloned, &data).is_some());
+        assert!(trust_question(&project, &data).is_none());
+        let own = root.join("own");
+        std::fs::create_dir_all(own.join(".claude")).unwrap();
+        std::fs::write(own.join(".claude/settings.json"), "{}").unwrap();
+        assert!(trust_question(&own, &data).is_some());
         std::fs::remove_dir_all(root).unwrap();
     }
 

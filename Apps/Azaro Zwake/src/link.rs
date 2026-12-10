@@ -7,6 +7,13 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
+pub enum RoomEvent {
+    Stage(String),
+    AskApproval { who: String, name: String, details: Vec<String>, reply: Sender<bool> },
+    AskProduct { who: String, question: String, reply: Sender<Option<String>> },
+    Finished { confirmed: bool, summary: String, stopped: bool },
+}
+
 pub enum Event {
     /// what a slash command found or did, shown as a note
     Told(String),
@@ -43,6 +50,7 @@ pub enum Event {
     /// Free OpenRouter models fetched for Rema's fallback
     FreeModels(Vec<String>),
     Remote(crate::web::RemoteAction),
+    Room { id: u64, event: RoomEvent },
     Done(Option<String>),
 }
 
@@ -170,8 +178,11 @@ fn kill_tree(pid: u32) {
     let _ = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
-/// On Linux the program gets its own process group, so it and what it starts can be killed together
+/// On Linux the program gets its own process group, so it and what it starts can be killed together.
+/// On Windows it gets no window, so background work never flashes a cmd or PowerShell one
 pub fn own_group(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(command, 0x0800_0000); // CREATE_NO_WINDOW
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(command, 0);
     command

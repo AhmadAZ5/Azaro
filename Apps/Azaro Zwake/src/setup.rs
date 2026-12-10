@@ -1,17 +1,125 @@
-// /setup: Eng.Awni's folder layout, a git repo and a GitHub one. Nothing happens until the list was read and y pressed
-use crate::save;
+// /setup: Eng.Awni's folder layout for each mode, and for some a git and GitHub repo. Nothing happens until the list was read and y pressed
+use crate::{chat, save};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const FOLDERS: [&str; 3] = ["docs/plans", "brand", "Main Code"];
-const HACKATHON: [&str; 3] = ["docs/research", "pitch", "dev"];
+pub struct Mode {
+    pub word: &'static str,
+    pub label: &'static str,
+    folders: &'static [&'static str],
+    /// research, study material and loose folders may be private or copyrighted, so those never reach git or GitHub
+    pub github: bool,
+}
+
+const BASE: &[&str] = &["docs/plans", "brand", "Main Code"];
+
+/// In the order of the menu
+pub const MODES: [Mode; 7] = [
+    Mode { word: "research", label: "Research", folders: &["docs/research", "docs/sources", "docs/plans"], github: false },
+    Mode { word: "game", label: "Game development", folders: &["docs/plans", "brand", "Main Code", "docs/design", "assets/art", "assets/audio"], github: true },
+    Mode { word: "studying", label: "Studying", folders: &["material", "notes", "docs/study"], github: false },
+    Mode { word: "hackathon", label: "Hackathons", folders: &["docs/plans", "brand", "Main Code", "docs/research", "pitch", "dev"], github: true },
+    Mode { word: "important", label: "Important projects", folders: &["docs/plans", "brand", "Main Code", "docs/decisions"], github: true },
+    Mode { word: "extra", label: "Extra", folders: BASE, github: false },
+    Mode { word: "public", label: "Public", folders: BASE, github: true },
+];
+
+/// /setup private: the normal layout, as /setup alone did before the menu
+static PLAIN: Mode = Mode { word: "private", label: "Private", folders: BASE, github: true };
+
+const USAGE: &str = "/setup [research|game|studying|hackathon|important|extra] [public|private]";
+
+/// None means show the menu, otherwise the mode and whether its repo is public
+pub fn parse(args: &[&str]) -> Result<Option<(&'static Mode, bool)>, String> {
+    let (mut mode, mut public, mut private) = (None::<&'static Mode>, false, false);
+    for arg in args {
+        match arg.to_lowercase().as_str() {
+            "public" => public = true,
+            "private" => private = true,
+            word => {
+                let found = MODES.iter().find(|m| m.word == word).ok_or_else(|| format!("/setup does not know {arg}, use {USAGE}"))?;
+                if mode.replace(found).is_some_and(|before| before.word != found.word) {
+                    return Err("/setup takes one mode at a time".into());
+                }
+            }
+        }
+    }
+    if public && private {
+        return Err("/setup cannot be both public and private".into());
+    }
+    if let Some(local) = mode.filter(|m| !m.github && (public || private)) {
+        return Err(format!("{} stays on this PC, run /setup {} without public or private", local.label, local.word));
+    }
+    let fallback = if public { MODES.iter().find(|m| m.word == "public") } else { private.then_some(&PLAIN) };
+    Ok(mode.or(fallback).map(|m| (m, public || m.word == "public")))
+}
+
+fn holds(folder: &str) -> &'static str {
+    match folder {
+        "docs/plans" => "dated plans (`date-topic.md`)",
+        "brand" => "logos, palette, icons",
+        "Main Code" => "application source code",
+        "docs/research" => "research notes and findings",
+        "docs/sources" => "papers, links and other sources",
+        "docs/design" => "game design notes",
+        "assets/art" => "art and sprites",
+        "assets/audio" => "music and sounds",
+        "material" => "study material as it was given, never edited",
+        "notes" => "study notes",
+        "docs/study" => "study plans and their visual pages",
+        "pitch" => "the pitch and demo",
+        "dev" => "scratch work, ignored by git",
+        "docs/decisions" => "what was decided and why",
+        _ => "",
+    }
+}
+
+fn notes(title: &str, mode: &Mode) -> String {
+    let rows: String = mode.folders.iter().map(|f| format!("| `{f}/` | {} |
+", holds(f))).collect();
+    let mut rules = vec!["Read `dropoff.md` first when resuming; add a dated entry at the top on stop (Done, State, Next)"];
+    for (folder, rule) in [
+        ("docs/plans", "Plans go in `docs/plans/` as `date-topic.md`"),
+        ("brand", "Brand files live in `brand/`"),
+        ("Main Code", "Keep code in `Main Code/`"),
+        ("docs/sources", "Say which source every finding comes from"),
+        ("material", "Never change the files in `material/`, write in `notes/`"),
+        ("docs/decisions", "Write every big decision in `docs/decisions/` before building it"),
+    ] {
+        if mode.folders.contains(&folder) {
+            rules.push(rule);
+        }
+    }
+    let rules: String = rules.iter().enumerate().map(|(i, r)| format!("{}- {r}
+", i + 1)).collect();
+    format!(
+        "# {title}
+
+{} workspace made by Zwake.
+
+## Where things live
+
+| Folder / File | What it holds |
+|---|---|
+{rows}| `.zwake/saves/` | Zwake save points (hidden, never committed) |
+| `dropoff.md` | where work stopped, newest on top |
+
+## Rules
+
+{rules}",
+        mode.label
+    )
+}
 const IGNORE: [&str; 11] = ["CONNECTION.md", ".env", ".env.*", "!.env.example", ".zwake/", "saves/", "node_modules/", "target/", "build/", "dist/", "__pycache__/"];
 
 pub struct Plan {
+    pub mode: &'static Mode,
+    /// an AGENTS.md is there already, so the mode's notes are not written
+    pub notes_kept: bool,
     pub folders: Vec<&'static str>,
     pub create: Vec<(&'static str, String)>,
-    /// None when there is a repo already, then only what is missing gets added
+    /// None for a local mode, or when there is a repo already and only what is missing gets added
     pub repo: Option<String>,
     pub public: bool,
     /// everything that would be pushed
@@ -49,37 +157,21 @@ fn repo_name(folder: &Path) -> String {
     plain.trim_matches(['-', '.']).to_string()
 }
 
-pub fn plan(folder: &Path, scratch: &Path, hackathon: bool, public: bool) -> Result<Plan, String> {
+pub fn plan(folder: &Path, scratch: &Path, mode: &'static Mode, public: bool) -> Result<Plan, String> {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
     if folder.parent().is_none() || home.as_deref() == Some(folder) {
         return Err("not in a whole drive or your home folder".into());
     }
-    let folders: Vec<&str> = FOLDERS.iter().chain(HACKATHON.iter().filter(|_| hackathon)).copied().filter(|f| !folder.join(f).exists()).collect();
+    let folders: Vec<&str> = mode.folders.iter().copied().filter(|f| !folder.join(f).exists()).collect();
+    let hackathon = mode.folders.contains(&"dev");
     let title = folder.file_name().and_then(|n| n.to_str()).unwrap_or("Project");
     let mut ignore = IGNORE.join("\n") + "\n";
     if hackathon {
         ignore.push_str("dev/\n");
     }
-    let agents = format!(
-        "# {title}\n\n\
-         Project workspace following Zwake ICM layout.\n\n\
-         ## Where things live\n\n\
-         | Folder / File | What it holds |\n\
-         |---|---|\n\
-         | `Main Code/` | application source code |\n\
-         | `docs/plans/` | dated plans (`date-topic.md`) |\n\
-         | `brand/` | logos, palette, icons |\n\
-         | `.zwake/saves/` | Zwake save points (hidden, never committed) |\n\
-         | `dropoff.md` | where work stopped, newest on top |\n\n\
-         ## Rules\n\n\
-         1- Read `dropoff.md` first when resuming; add a dated entry at the top on stop (Done, State, Next)\n\
-         2- Plans go in `docs/plans/` as `date-topic.md`\n\
-         3- Brand files live in `brand/`\n\
-         4- Keep code in `Main Code/`\n"
-    );
     let create: Vec<(&str, String)> = [
         ("README.md", format!("# {title}\n")),
-        ("AGENTS.md", agents),
+        ("AGENTS.md", notes(title, mode)),
         ("CLAUDE.md", "@AGENTS.md\n".into()),
         ("GEMINI.md", "@./AGENTS.md\n".into()),
         ("dropoff.md", "# Dropoff\n\nWhere work stopped, newest on top. Done, State, Next\n".into()),
@@ -88,12 +180,17 @@ pub fn plan(folder: &Path, scratch: &Path, hackathon: bool, public: bool) -> Res
     .into_iter()
     .filter(|(name, _)| !folder.join(name).exists())
     .collect();
+    let notes_kept = folder.join("AGENTS.md").exists();
+    // before any git call, so these work without git installed
+    if !mode.github {
+        return Ok(Plan { mode, notes_kept, folders, create, repo: None, public, files: Vec::new() });
+    }
 
     // inside any repo already: leave its history and remote alone
     let inside = run_in(folder, "git", &["rev-parse", "--is-inside-work-tree"]).is_ok();
     let has_commit = inside && run_in(folder, "git", &["rev-parse", "HEAD"]).is_ok();
     if has_commit {
-        return Ok(Plan { folders, create, repo: None, public, files: Vec::new() });
+        return Ok(Plan { mode, notes_kept, folders, create, repo: None, public, files: Vec::new() });
     }
 
     // a throwaway git dir lets git itself say what would go up, without touching the folder
@@ -131,7 +228,7 @@ pub fn plan(folder: &Path, scratch: &Path, hackathon: bool, public: bool) -> Res
     files.extend(folders.iter().filter(|f| !matches!(**f, "saves" | "dev")).map(|f| format!("{f}/.gitkeep")));
     files.sort();
     files.dedup();
-    Ok(Plan { folders, create, repo: Some(repo_name(folder)), public, files })
+    Ok(Plan { mode, notes_kept, folders, create, repo: Some(repo_name(folder)), public, files })
 }
 
 /// The folders and files only
@@ -154,6 +251,22 @@ pub fn lay_out(folder: &Path, plan: &Plan) -> Result<(), String> {
 
 pub fn run(folder: &Path, plan: &Plan) -> Result<String, String> {
     lay_out(folder, plan)?;
+    // right after the folders, so a GitHub failure does not skip it
+    let saved = match plan.mode.word {
+        "important" => match save::save(folder, &chat::stamp(), "setup", false) {
+            Ok(name) => format!(". Saved in .zwake/saves/{name}"),
+            Err(e) => format!(". No save point: {e}"),
+        },
+        _ => String::new(),
+    };
+    publish(folder, plan).map(|said| said + &saved).map_err(|e| e + &saved)
+}
+
+fn publish(folder: &Path, plan: &Plan) -> Result<String, String> {
+    if !plan.mode.github {
+        let next = if plan.mode.word == "studying" { ". Put your material in material/, then /study" } else { "" };
+        return Ok(format!("ready, nothing goes to git or GitHub{next}"));
+    }
     let Some(repo) = &plan.repo else { return Ok("added what was missing, your repo is untouched".into()) };
     if run_in(folder, "git", &["rev-parse", "--is-inside-work-tree"]).is_err() {
         run_in(folder, "git", &["init", "-q", "-b", "main"])?;
@@ -188,7 +301,8 @@ mod tests {
         run_in(&folder, "git", &["init", "-q"]).unwrap();
         fs::write(folder.join("main.py"), "print('task-force')").unwrap();
         fs::write(folder.join(".env"), "KEY=1").unwrap();
-        let plan1 = plan(&folder, &root, true, false).unwrap();
+        let mode = |word: &str| MODES.iter().find(|m| m.word == word).unwrap();
+        let plan1 = plan(&folder, &root, mode("hackathon"), false).unwrap();
         assert_eq!(plan1.repo.as_deref(), Some("My-Project"));
         assert!(plan1.files.contains(&"main.py".into()) && plan1.files.contains(&"pitch/.gitkeep".into()) && !plan1.files.contains(&".env".into()));
         assert!(!folder.join("brand").exists(), "planning changes nothing");
@@ -201,14 +315,15 @@ mod tests {
         // existing AGENTS, CLAUDE or GEMINI files must never be overwritten
         fs::write(folder.join("CLAUDE.md"), "custom claude").unwrap();
         fs::write(folder.join("GEMINI.md"), "custom gemini").unwrap();
-        let plan_keep = plan(&folder, &root, false, false).unwrap();
+        let plan_keep = plan(&folder, &root, mode("extra"), false).unwrap();
+        assert!(plan_keep.notes_kept);
         assert!(!plan_keep.create.iter().any(|(name, _)| matches!(*name, "AGENTS.md" | "CLAUDE.md" | "GEMINI.md")));
         lay_out(&folder, &plan_keep).unwrap();
         assert_eq!(fs::read_to_string(folder.join("CLAUDE.md")).unwrap(), "custom claude");
         assert_eq!(fs::read_to_string(folder.join("GEMINI.md")).unwrap(), "custom gemini");
 
         fs::write(folder.join("config.py"), format!("TOKEN = 'ghp_{}'", "a1".repeat(18))).unwrap();
-        assert!(plan(&folder, &root, false, false).err().unwrap().contains("config.py"));
+        assert!(plan(&folder, &root, &PLAIN, false).err().unwrap().contains("config.py"));
         assert!(!looks_secret("a.rs", "let risk-assessment-of-the-whole = 1;"));
 
         // a remote that exists means commit only, so this never reaches GitHub
@@ -220,5 +335,61 @@ mod tests {
         let committed = run_in(&folder, "git", &["ls-files"]).unwrap();
         assert!(committed.contains("main.py") && committed.contains("Main Code/.gitkeep") && !committed.lines().any(|f| f == ".env"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn every_mode_lays_out_its_folders_twice_over_and_local_ones_never_touch_git() {
+        let root = scratch();
+        for mode in &MODES {
+            let folder = root.join(mode.word);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("README.md"), "mine").unwrap();
+            // a secret would stop a GitHub mode, a local one does not even look
+            if !mode.github {
+                fs::write(folder.join("id_rsa"), "x").unwrap();
+            }
+            let first = plan(&folder, &root, mode, false).unwrap();
+            lay_out(&folder, &first).unwrap();
+            assert!(mode.folders.iter().all(|f| folder.join(f).is_dir() && !holds(f).is_empty()), "{}", mode.word);
+            let agents = fs::read_to_string(folder.join("AGENTS.md")).unwrap();
+            assert!(mode.folders.iter().all(|f| agents.contains(&format!("`{f}/`"))), "{agents}");
+            assert_eq!(agents.contains("Main Code"), mode.folders.contains(&"Main Code"));
+            // an indented row drops out of the table
+            assert!(!agents.lines().any(|l| l.starts_with(' ')), "{agents}");
+            assert_eq!(fs::read_to_string(folder.join("README.md")).unwrap(), "mine");
+            if !mode.github {
+                assert!(first.repo.is_none() && first.files.is_empty());
+                for _ in 0..2 {
+                    assert!(run(&folder, &plan(&folder, &root, mode, false).unwrap()).unwrap().starts_with("ready, nothing goes to git"));
+                }
+                assert!(!folder.join(".git").exists(), "{}", mode.word);
+            }
+            let again = plan(&folder, &root, mode, false).unwrap();
+            assert!(again.folders.is_empty() && again.create.is_empty(), "{}", mode.word);
+        }
+
+        // a remote and no commit: the save point is taken and nothing reaches GitHub
+        let folder = root.join("important");
+        run_in(&folder, "git", &["init", "-q"]).unwrap();
+        run_in(&folder, "git", &["remote", "add", "origin", "https://example.invalid/x.git"]).unwrap();
+        let important = plan(&folder, &root, MODES.iter().find(|m| m.word == "important").unwrap(), false).unwrap();
+        let said = run(&folder, &important).unwrap();
+        assert!(said.starts_with("committed") && said.contains("Saved in .zwake/saves/"), "{said}");
+        assert_eq!(save::list(&folder).len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn words_pick_a_mode_and_clashes_are_refused() {
+        let got = |args: &[&str]| parse(args).map(|found| found.map(|(mode, public)| (mode.word, public)));
+        assert_eq!(got(&[]), Ok(None));
+        assert_eq!(got(&["hackathon"]), Ok(Some(("hackathon", false))));
+        assert_eq!(got(&["public"]), Ok(Some(("public", true))));
+        assert_eq!(got(&["hackathon", "public"]), Ok(Some(("hackathon", true))));
+        assert_eq!(got(&["private"]), Ok(Some(("private", false))));
+        assert_eq!(got(&["Studying"]), Ok(Some(("studying", false))));
+        for bad in [&["nope"][..], &["game", "research"], &["public", "private"], &["studying", "public"], &["extra", "private"]] {
+            assert!(got(bad).is_err(), "{bad:?}");
+        }
     }
 }

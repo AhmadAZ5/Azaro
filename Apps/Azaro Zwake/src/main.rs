@@ -1,43 +1,8 @@
 // Azaro Zwake: your AI team in the terminal you are in, nothing risky without a yes
 // zwake                     opens HQ here
-// zwake main                opens Rema's personal office desk
+// zwake main                opens the main office desk
 // zwake --folder <path>     the right click entry uses this
-mod app;
-mod chat;
-mod claude;
-mod clipboard;
-mod complete;
-mod doctor;
-mod edit;
-mod gemini;
-mod group;
-mod guard;
-mod hq;
-mod input;
-mod judge;
-mod limiter;
-mod limits;
-mod link;
-mod logo;
-mod memory;
-mod metrics;
-mod omni;
-mod options;
-mod pipeline;
-mod portrait;
-mod ram;
-mod rema;
-mod save;
-mod setup;
-mod skills;
-mod store;
-mod team;
-mod threats;
-mod wardrobe;
-mod web;
-mod worktree;
-
-use app::App;
+use azaro_zwake::{app::App, hq, link, rema, store, team};
 use link::Msg;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
@@ -47,12 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 fn trusted(folder: &std::path::Path, data: &std::path::Path) -> bool {
-    // headless AIs skip their own "do you trust this folder" question, so we ask it
-    let own = [".claude/settings.json", ".claude/settings.local.json", ".gemini/settings.json"].iter().any(|f| folder.join(f).exists());
-    let question = match (own, store::is_unknown(folder, data)) {
-        (false, false) => return true,
-        (true, _) => "This folder has its own AI settings, they can run commands or pre approve tools. Trust them? (y/n)",
-        (false, true) => "This folder has a .zwake that Zwake did not make here, its rules and skills steer the AIs. Trust it? (y/n)",
+    let Some(question) = store::trust_question(folder, data) else {
+        return true;
     };
     println!("{question}");
     let mut answer = String::new();
@@ -63,13 +24,13 @@ fn trusted(folder: &std::path::Path, data: &std::path::Path) -> bool {
 const RISE: Duration = Duration::from_secs(4);
 
 /// The title screen, waits for enter like a game. false means Ctrl+C
-fn intro(terminal: &mut DefaultTerminal, app: &App) -> Result<bool> {
+fn intro(terminal: &mut DefaultTerminal) -> Result<bool> {
     let started = Instant::now();
     let mut skipped = false;
     loop {
         let time = started.elapsed().as_secs_f32();
         let rise = if skipped { 1.0 } else { (time / RISE.as_secs_f32()).min(1.0) };
-        terminal.draw(|f| if app.main_mode { hq::rema_splash(f, rise, time, &app.desk.outfit, &app.rema_layers) } else { hq::splash(f, rise, time) })?;
+        terminal.draw(|f| hq::splash(f, rise, time))?;
         if !event::poll(Duration::from_millis(100))? {
             continue;
         }
@@ -138,7 +99,7 @@ fn mouse(on: bool) {
 }
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App, tx: Sender<Msg>, messages: &Receiver<Msg>) -> Result<()> {
-    if std::env::var_os("NO_COLOR").is_none() && !intro(terminal, app)? {
+    if !app.main_mode && std::env::var_os("NO_COLOR").is_none() && !intro(terminal)? {
         return Ok(());
     }
     mouse(true);
@@ -163,7 +124,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, tx: Sender<Msg>, messages:
                         Msg::Drag(column, row) => app.drag(column, row),
                         Msg::Wheel(up) => app.wheel(up),
                         Msg::From(who, event) => {
-                            let asked = matches!(event, link::Event::Ask { .. });
+                            let asked = matches!(event, link::Event::Ask { .. } | link::Event::Room { event: link::RoomEvent::AskApproval { .. }, .. });
                             app.event(&who, event);
                             // a request must be drawn before any waiting key can answer it
                             if asked {
@@ -196,7 +157,15 @@ fn main() {
         [] => {}
         // kept so older shortcuts still open
         [here] if here == "--here" => {}
-        [cmd] if cmd == "main" || cmd == "--main" => main_mode = true,
+        [cmd] if cmd == "main" || cmd == "--main" => {
+            if let Ok(msg) = rema::launch_main_app() {
+                println!("{msg}");
+                return;
+            }
+            main_mode = true;
+        }
+        [cmd, flag] if (cmd == "main" || cmd == "--main") && flag == "--tui" => main_mode = true,
+        [flag] if flag == "--main-tui" => main_mode = true,
         [flag, path] if flag == "--folder" => {
             if let Err(e) = std::env::set_current_dir(path) {
                 eprintln!("cannot open {path}: {e}");

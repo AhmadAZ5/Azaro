@@ -11,7 +11,7 @@ v0.1: autopilot, talk between AIs, hiring, `/metrics`, editor keys and mouse. Cl
 ```
 cd your-project
 zwake            opens HQ in the terminal you are in
-zwake main       opens Rema's personal office desk
+zwake main       opens Azaro Zwake Main (standalone operations room; --tui for terminal desk)
 ```
 
 Right click a folder and pick `Open in Zwake` (Windows 11: under `Show more options`). `.\install-menu.ps1` adds it, `.\install-menu.ps1 -Remove` takes it away
@@ -47,6 +47,12 @@ On by default. `/fullsecurity` turns it off and `go` works the way it did before
 5. You get a short report about the product. `/undo` takes the whole build back, `Esc` stops it
 6. With one AI on the team it reviews its own work in a separate memory, a second AI makes a better judge
 7. Risky commands still ask, and so does the test command when its writer would have had to ask. Reviewing and repairing cost more tokens than one plain turn
+
+### Final check
+
+A background room job from `/main` is reported done only after the real app was used. When the team's head says yes, the head writes a few steps, Zwake builds the app, copies the fresh exe into a new folder and runs it in Azaro Terminal's hidden script mode, then the head looks at the screenshots and answers pass or fail. A fail goes back to the team, within the same 3 repairs. A job with nothing to click, or an app with its own window, is reported as not checked, never as done. Screenshots stay in `checks/` in Rema's folder and Rema opens them before she tells you
+
+Rooms open in Azaro Terminal, and background programs get no window of their own. What the Azaro apps still lack is listed in each app's `docs/Missing features.md`
 
 ## Talking and hiring
 
@@ -139,17 +145,30 @@ Memory rules ported from [NousResearch/hermes-agent](https://github.com/NousRese
 ```
 /save [label]           copies the project to .zwake/saves/<date> label, a plain folder you can open
 /undo [n]               back to the newest save point, or the n-th. Shows the files first, y to do it
-/setup                  docs/plans, brand, Main Code, AGENTS.md (with CLAUDE.md and GEMINI.md pointing to it), README.md, dropoff.md, then git and a private GitHub repo
-/setup hackathon        the same plus docs/research, pitch and dev (dev is ignored by git)
-/setup public           a public repo instead
+/setup                  a menu of modes (below), pick one to prepare this folder
+/setup <mode>           the same without the menu: research, game, studying, hackathon, important, extra, public
+/setup private          the normal layout and a private GitHub repo (what /setup alone did before)
+/setup <mode> public    a public repo instead, for game, hackathon and important
 /worktree [cmd] [name]  isolated git worktree per chat/group (`new`, `list`, `use`, `merge`, `discard`, `off`)
 /diff [commit|pr]       scrollable diff review, approve and merge worktrees, local commit, or PR prep
 /remote [on|lan|off]    token-protected phone/browser bridge for live chat, diffs and approvals
 ```
 
+Every mode adds AGENTS.md (with CLAUDE.md and GEMINI.md pointing to it), README.md, dropoff.md and .gitignore. The normal layout is docs/plans, brand and Main Code
+
+| Mode | Folders | GitHub |
+|---|---|---|
+| Research | docs/research, docs/sources, docs/plans | none |
+| Game development | normal, docs/design, assets/art, assets/audio | private |
+| Studying | material, notes, docs/study | none |
+| Hackathons | normal, docs/research, pitch, dev (ignored by git) | private |
+| Important projects | normal, docs/decisions, and a save point | private |
+| Extra | normal | none |
+| Public | normal | public |
+
 1. A save point is also taken before every `go`. `/undo` saves the current files first, so an undo can be undone
 2. Save points skip `.env` files and, in a git project, whatever git ignores. Nothing outside the folder is saved, and a push can't be taken back. The newest 20 are kept
-3. `/setup` shows every file that would go up and waits for `y`. It refuses files that look like secrets, never overwrites a file, and leaves a folder that already has commits alone apart from adding what is missing. It needs `git` and a signed in `gh`
+3. `/setup` shows what it would make and every file that would go up, then waits for `y`. It never overwrites a file (an AGENTS.md you have stays, without the mode notes). For GitHub modes it refuses files that look like secrets, leaves a folder that already has commits alone apart from adding what is missing, and needs `git` and a signed in `gh`. Research, Studying and Extra never run either
 4. `/remote` is off until you start it. `/remote on` listens on `127.0.0.1` only; `/remote lan` uses plain HTTP so others on the same Wi-Fi could read the token, so use it only on a trusted network or over Tailscale. Phone approvals are tied to the active question, and phone merge or discard asks for confirmation and refuses if an AI is busy or the worktree changed since the diff you saw
 5. Isolated worktrees, diff review, and local remote bridge ideas are adapted under MIT from [pingdotgg/t3code](https://github.com/pingdotgg/t3code) ([license](docs/t3code-license.txt)); Azaro Zwake is unofficial and uses only Azaro branding
 
@@ -158,12 +177,13 @@ Memory rules ported from [NousResearch/hermes-agent](https://github.com/NousRese
 ```
 /simplify <something>   a file, an error or an idea, explained in plain words
 /visualise [part]       one page of diagrams of the code in docs/visuals/, opened in your browser
+/study [topic or date]  a study plan from the material in the folder, in docs/study/, with a page opened by whatever opens .html on your PC
 /brand [idea]           a logo and brand for the project, made in steps the way Azaro's was
 /skilladd [name|folder] [here]   gives every AI a skill (a copy), alone it lists them
 /skilldel <name> [here]          removes Zwake's copy, your original stays
 ```
 
-`/simplify`, `/visualise` and `/brand` are done by your right hand, or Claude, and use its limits
+`/simplify`, `/visualise`, `/study` and `/brand` are done by your right hand, or Claude, and use its limits. `/study` reads your material without changing it, writes a dated plan each time, and says so when there is nothing to study
 
 ## Other
 
@@ -175,14 +195,15 @@ Memory rules ported from [NousResearch/hermes-agent](https://github.com/NousRese
 /doctor [problem]       quick checks, then an agent that knows Zwake looks at it
 /copy [all]             the last reply, or the whole chat, to your clipboard
 /limits   /help
-/main                   open or leave Rema's personal office desk (calendar, timer, 4-state tasks, reminders, rooms)
+/main                   open or leave the main office desk (calendar, timer, 4-state tasks, reminders, rooms; drag panel borders to resize and save)
+/rema                   open or wake the Azaro Rema desktop window
 /drop <path>            copy a file into DropPoint and use it in chat
-/task /remind /timer /cal /room /open /quote   manage Rema's office desk items
-/wardrobe               edit Rema's hair, outfits, accessories and mood with live preview
+/task /remind /timer /cal /room /open   manage main desk items
 ```
 
 1. Rings: a yellow desk needs you, a green one is done and not read. With ping on, Zwake sends `OSC 9`, so Azaro Terminal rings the pane and flashes the taskbar when someone needs you or your right hand writes
 2. `/doctor` opens its own tab. The checks cost no model limits, the agent does (Sonnet by default). It asks before changing anything, `go` does not apply to it. Errors are kept in `.zwake/zwake.log`
+3. In `/main`, Rema delegates room work in the background with `RUN: room => goal`: the room's team resumes or initializes (asking first if the folder is untrusted), runs autopilot with Rema-only allow permissions while pausing in `/main` for risky commands (`guard::risky`, `guard::loosens`) or product choices, asks only the room head whether it does the job for Eng.Awni, and wakes Rema to update the desk and report back in plain words. `Esc`, `/kill`, or closing Zwake stops active room jobs cleanly
 
 ## What it keeps
 
@@ -215,7 +236,7 @@ Each AI has two memories per project, global and private. A `.zwake` that Zwake 
 
 Private is not locked: reading files does not ask, so an AI could open another one's `chat.md` if it went looking. It is told not to
 
-Build: `cargo test` then `cargo build --release`, copy `azaro-zwake.exe` to `dist/Azaro Zwake.exe`. `cargo test -- --ignored` runs real turns, set `ZWAKE_SANDBOX` to an empty folder first
+Build: `cargo test` then `cargo build --release`, copy `D:\Dev\cargo-target\release\azaro-zwake.exe` (not the one in this folder's `target`) to `dist/Azaro Zwake.exe`, renaming a running one first. `cargo test -- --ignored` runs real turns, set `ZWAKE_SANDBOX` to an empty folder first
 
 ## Principles
 

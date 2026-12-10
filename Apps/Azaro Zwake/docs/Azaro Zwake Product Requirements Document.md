@@ -97,7 +97,7 @@ Proposed, not approved yet: before starting, each AI repeats its task in one lin
 3- hiring names provider, model, job and reason
 4- the cheaper program builds and reports, Claude judges on low effort, repairs after two failures
 6- shared skills (`icm-architect`, `ponytail`, `prompt-master`, `i-have-adhd`, `unslop`, `copywriting`, `brag-slim`, `brag`, `mem-search`, `understand`) are tuned for Zwake and Azaro, seeded from `skills/` next to the app without overwriting user-edited skills or `rules.md`, and loaded only on demand; `mem-search` reads `STATUS.md` and `MEMORY.md` first before doing a three-step light search across archived logs, and `understand` maps layers and guided tours into `docs/` or standalone `docs/visuals/` HTML without external plugins
-7- `/main` and `zwake main` open Rema's personal office desk (`Apps/Azaro Rema` + private state in `azaro-zwake-data/main/`) with Rema's welcome splash, layered portrait and `/wardrobe` editor (`src/wardrobe.rs`, inspired by Maeve's Academy with thank-you credit; private local art stays outside git and is not MIT, falling back to the original MIT portrait), month calendar with read-only ICS feeds, 4-state task list with side notes, toggleable reminders, focus timer, daily quote, room launcher, Claude -> Gemini -> free OpenRouter fallback, and safe `DropPoint` file dropping across Zwake
+7- `/main` and `zwake main` launch the standalone `Azaro Zwake Main` app (`Apps/Azaro Zwake Main`, sharing `azaro-zwake-data/main/` with no project folder required; `--tui` or `/main tui` keeps the terminal desk fallback) with Rema chat (plus optional `Azaro Rema` UI launch when installed), day and week planner, month calendar and ICS feeds, 4-state task list, reminders, focus timer, study tracker, room delegation, and `DropPoint` file dropping
 
 ## 5c. Saving tokens (5 Dec 2026)
 
@@ -106,6 +106,13 @@ Proposed, not approved yet: before starting, each AI repeats its task in one lin
 3- `/compact` swaps a long conversation for a summary, suggested once past 100 thousand tokens a message
 4- `/settings` switch, off by default: opus and default Claude run on sonnet
 5- the test command's passing and progress lines are not sent back to the AIs
+
+## 5d. Final check (8 Dec 2026)
+
+1- after the head confirms a background room job, the real app is built, driven in Azaro Terminal script mode and photographed
+2- pass: Rema gets the note and screenshot paths. Fail: back to the team, same repair limit. Cannot be checked: reported as not checked, never done
+3- the app under test is a fresh copy in its own folder, signed out of GitHub
+4- rooms open in Azaro Terminal, background programs get no window, gaps go in each app's `docs/Missing features.md`
 
 ## 6. Screen
 
@@ -163,6 +170,14 @@ Checked from each program's help text on 3 Dec 2026, not yet run
    Not built: members working at the same time, claimed files, `/push`, Codex
 6. v4: visual view for beginners (files light up, each step in plain words), useful for TripleA
 7. Built 7 Dec 2026: isolated git worktrees (`/worktree`, auto-created per group when git has commits), `/diff` review overlay with shared checkout guard, in-progress merge refusal, and one-step local commit / PR prep, plus `/remote` token-protected phone/browser bridge (off by default, `127.0.0.1` only for `/remote on`, plain HTTP on `/remote lan` so use only on a trusted network or Tailscale; per-question Allow/Deny ids, busy rejection, confirm + diff fingerprint guard on phone merge/discard). Adapted under MIT from T3 Code, see `docs/t3code-license.txt`; Phase 2 desktop workspace handoff recorded in Azaro Code's PRD
+8. Built 8 Dec 2026: Rema chief-of-staff room delegation in `/main` (`RUN: room => goal`): Rema stays strictly a delegator in `/main` and spawns a headless background room runner inside the target room folder (asking Eng.Awni in `/main` before trusting untrusted folders, resuming `last` members or initializing a default team), enables autopilot and Rema-only allow permissions for non-risky reads/edits/builds/tests while pausing in `/main` for risky actions (`guard::risky`, `guard::loosens`) or `NEED ENG.AWNI` product choices, asks only the room head whether it does the job for Eng.Awni, and wakes Rema to update `desk.json` and report back (stopping cleanly on `Esc`, `/kill`, or Zwake exit)
+9. Built 8 Dec 2026: `Azaro Zwake Main` standalone desktop operations app (`Apps/Azaro Zwake Main/dist/Azaro Zwake Main.exe`), with Operations Compass pixel icon (`brand/logo/apps/zwake-main`), Pixel Splash confetti intro over an ocean gradient with time-of-day briefing, optional live animated `Azaro Rema` portrait beside chat when `Azaro Rema` is installed (chat-only otherwise), quick-action chips, day and week plans with progress bar, study space, focus timer, 4-state tasks, reminders, room delegation, DropPoint drag-and-drop, and slots for Azaroify and remote control later
+
+## 8a. Setup modes and study (8 Dec 2026)
+
+1. `/setup` alone opens a menu: Research, Game development, Studying, Hackathons, Important projects, Extra, Public. Picking one lists what it will do and waits for `y`
+2. Research, Studying and Extra stay on this PC, no git and no GitHub. Game development, Hackathons and Important projects get a private repo, Public a public one. Important projects also takes a save point
+3. `/study [topic or exam date]` reads the material in the folder without changing it and writes a dated plan and an offline visual page in `docs/study`, then opens the page. With no material it says so
 
 ## 9. Icon
 

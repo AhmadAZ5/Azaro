@@ -182,6 +182,12 @@ impl Pipeline {
         self.run(Stage::Build)
     }
 
+    /// The real app did not pass the final check: back to the team, within the same repair limit
+    pub fn failed(&mut self, why: &str) -> Next {
+        self.passed = false;
+        self.repair(why)
+    }
+
     /// The turn for the current stage ended with this reply
     pub fn replied(&mut self, reply: &str) -> Next {
         if self.stage != Stage::Report && reply.contains("NEED ENG.AWNI") {

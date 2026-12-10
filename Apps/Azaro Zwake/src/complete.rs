@@ -43,7 +43,7 @@ const SECTIONS: [(&str, &[Entry]); 8] = [
         &[
             ("/save", "[label]", "a copy of your files in .zwake/saves/"),
             ("/undo", "[n]", "back to the newest save point, or the n-th"),
-            ("/setup", "[hackathon] [public]", "folders, git and GitHub"),
+            ("/setup", "[mode] [public|private]", "a menu of modes that prepares this folder"),
             ("/worktree", "[new|list|use|merge|discard|off]", "give this chat its own safe git copy"),
             ("/diff", "[pr]", "review changes, approve, commit or prep a PR"),
         ],
@@ -53,6 +53,7 @@ const SECTIONS: [(&str, &[Entry]); 8] = [
         &[
             ("/simplify", "something", "explained in plain words"),
             ("/visualise", "[part]", "a diagram page of the code"),
+            ("/study", "[topic or exam date]", "a study plan from the material here, shown as a page"),
             ("/brand", "[idea]", "a logo and brand, the way Azaro's was made"),
         ],
     ),
@@ -71,16 +72,14 @@ const SECTIONS: [(&str, &[Entry]); 8] = [
             ("/compact", "[name]", "shorten a long conversation to a summary"),
             ("/metrics", "", "charts of tokens, time, RAM and builds"),
             ("/new", "", "fresh memory for this chat"),
-            ("/main", "", "open or leave Rema's personal office desk"),
+            ("/main", "", "open or leave the main office desk"),
             ("/rema", "", "open or wake the Azaro Rema desktop window"),
             ("/drop", "path", "copy a file into DropPoint and use it"),
-            ("/task", "add|state|note|del", "manage tasks on Rema's desk"),
+            ("/task", "add|state|note|del", "manage tasks on the main desk"),
             ("/remind", "toggle|add|done", "show, hide or update reminders"),
-            ("/timer", "[mins|pause|reset]", "focus timer on Rema's desk"),
+            ("/timer", "[mins|pause|reset]", "focus timer on the main desk"),
             ("/cal", "add|sync|list|clear", "read-only Outlook and Google calendar feeds"),
             ("/open", "room", "open a mapped room in Zwake"),
-            ("/quote", "[refresh]", "refresh today's quote on Rema's desk"),
-            ("/wardrobe", "", "edit Rema's hair, outfits and look"),
             ("/remote", "[on|lan|off|rotate|status]", "watch and approve from your phone or browser"),
             ("/help", "", "this list"),
             ("/stop", "", "close Zwake"),
@@ -177,7 +176,8 @@ pub fn suggest(input: &str, names: &Names) -> Vec<Suggestion> {
         ("/skilladd", 1) => plain(&names.addable, "skill"),
         ("/skilldel", 1) => plain(&names.skills, "skill"),
         ("/skilladd" | "/skilldel", 2) => fixed(&["here"], "only this project"),
-        ("/setup", 1 | 2) => fixed(&["hackathon", "public"], "option"),
+        ("/setup", 1) => fixed(&["research", "game", "studying", "hackathon", "important", "extra", "public", "private"], "mode"),
+        ("/setup", 2) => fixed(&["public", "private"], "GitHub repo"),
         ("/copy", 1) => fixed(&["all"], "the whole chat"),
         ("/apps", 1) => fixed(&["off"], "take the shortcuts away"),
         ("/omni", 1) => fixed(&["on", "off"], "OmniRoute"),
@@ -188,7 +188,6 @@ pub fn suggest(input: &str, names: &Names) -> Vec<Suggestion> {
         ("/remind", 1) => fixed(&["toggle", "add", "done"], "reminders"),
         ("/timer", 1) => fixed(&["25", "pause", "reset"], "focus timer"),
         ("/cal", 1) => fixed(&["add", "sync", "list", "clear"], "calendar feeds"),
-        ("/quote", 1) => fixed(&["refresh"], "new quote today"),
         ("/worktree", 1) => fixed(&["new", "list", "use", "merge", "discard", "off"], "isolated git copy"),
         ("/diff", 1) => fixed(&["pr"], "prepare a commit or PR"),
         ("/remote", 1) => fixed(&["on", "lan", "off", "rotate", "status"], "phone and browser bridge"),
@@ -234,5 +233,6 @@ mod tests {
         assert!(words("/worktree ").contains(&"merge".to_string()));
         assert!(words("/remote ").contains(&"lan".to_string()));
         assert_eq!(words("/diff "), ["pr"]);
+        assert_eq!((words("/setup stu"), words("/setup game pu"), words("/stu")), (vec!["studying".to_string()], vec!["public".to_string()], vec!["/study".to_string()]));
     }
 }

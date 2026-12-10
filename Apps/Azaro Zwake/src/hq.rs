@@ -1,13 +1,12 @@
 // How HQ looks: the sunrise, a desk per AI, the meeting room, your inbox
-use crate::app::{App, DeskFocus, Overlay};
+use crate::app::{App, DeskFocus, DeskGeom, Overlay};
 use crate::complete;
 use crate::input;
 use crate::limits::resets_in;
 use crate::logo;
 use crate::options;
-use crate::rema::{self, TaskState};
+use crate::rema::{self, DeskLayout, TaskState};
 use crate::team::{Kind, Member, display};
-use crate::wardrobe;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -182,7 +181,7 @@ pub fn sunrise(area: Rect, buffer: &mut Buffer, rise: f32, time: f32) {
 }
 
 pub const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"));
-pub const NEWS: &str = "worktrees (/worktree), /diff review, /remote phone, hidden .zwake";
+pub const NEWS: &str = "resizeable /main desk, /worktree, /diff review, /remote phone";
 
 /// Keyed on both the version and line so either a bump or a rewording shows once
 pub fn seen_key() -> String {
@@ -228,25 +227,6 @@ pub fn splash(frame: &mut Frame, rise: f32, time: f32) {
     if rise >= 1.0 && (time * 2.0) as u32 % 2 == 0 {
         frame.render_widget(Paragraph::new("▶ PRESS ENTER ◀").style(fg(YELLOW).bold()).centered(), press);
     }
-}
-
-/// Special Rema entry splash: faceless desk welcome + Zwake title (Rema has her own window now)
-pub fn rema_splash(frame: &mut Frame, rise: f32, time: f32, _outfit: &wardrobe::OutfitConfig, _layers: &wardrobe::LayerCache) {
-    let area = frame.area();
-    let colours = [YELLOW, (140, 244, 120), AQUA, (110, 160, 255), (190, 130, 255)];
-    let mut title_rows: Vec<Line> = (0..4)
-        .map(|r| Line::from(FONT.iter().zip(colours).map(|(letter, c)| Span::styled(format!("{}  ", letter[r]), fg(c))).collect::<Vec<_>>()))
-        .collect();
-    title_rows.push(Line::from(""));
-    title_rows.push(Line::from(Span::styled("welcome back, Eng.Awni · Rema is ready", fg(WHITE).bold())));
-    title_rows.push(Line::from(Span::styled(format!("Azaro Rema · Main Desk {VERSION}"), fg(AQUA))));
-    if rise >= 1.0 && (time * 2.0) as u32 % 2 == 0 {
-        title_rows.push(Line::from(""));
-        title_rows.push(Line::from(Span::styled("▶ PRESS ENTER ◀", fg(YELLOW).bold())));
-    }
-
-    let [_, text_area, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(title_rows.len() as u16), Constraint::Fill(1)]).areas(area);
-    frame.render_widget(Paragraph::new(title_rows).centered(), text_area);
 }
 
 fn state_of(member: &Member, app: &App, tick: usize) -> (String, Rgb) {
@@ -448,7 +428,7 @@ fn inbox_rows(app: &App, width: usize) -> Vec<String> {
 
 fn inbox(frame: &mut Frame, area: Rect, app: &mut App) {
     let rows = inbox_rows(app, area.width.saturating_sub(2) as usize);
-    let Some(kind) = app.ask.as_ref().and_then(|a| app.team.iter().find(|m| m.name == a.who)).map(|m| m.kind) else { return };
+    let kind = app.ask.as_ref().and_then(|a| app.team.iter().find(|m| m.name == a.who)).map_or(Kind::Claude, |m| m.kind);
     let Some(ask) = app.ask.as_mut() else { return };
     let block = panel("YOUR INBOX", YELLOW);
     let height = block.inner(area).height.saturating_sub(2) as usize;
@@ -526,7 +506,7 @@ fn diff_view(frame: &mut Frame, title: &str, lines_raw: &[String], worktree: Opt
     frame.render_widget(Paragraph::new(lines).block(panel(title, AQUA)), area);
 }
 
-fn overlay(frame: &mut Frame, app: &mut App, tick: usize) {
+fn overlay(frame: &mut Frame, app: &mut App) {
     if let Overlay::Confirm { title, lines, scroll, seen_end, .. } = &mut app.overlay {
         return confirm(frame, title, lines, scroll, seen_end);
     }
@@ -538,11 +518,8 @@ fn overlay(frame: &mut Frame, app: &mut App, tick: usize) {
         let rendered = report.render_lines();
         return diff_view(frame, &title, &rendered, worktree.as_deref(), scroll);
     }
-    if let Overlay::Wardrobe(editor) = &app.overlay {
-        return wardrobe::draw_editor(frame, editor, &app.rema_layers, tick);
-    }
     let (title, rows, selected, help): (String, Vec<(String, Rgb)>, usize, &str) = match &app.overlay {
-        Overlay::None | Overlay::Confirm { .. } | Overlay::Diff { .. } | Overlay::Wardrobe(_) => return,
+        Overlay::None | Overlay::Confirm { .. } | Overlay::Diff { .. } => return,
         Overlay::Team { row } => (
             "TEAM".into(),
             app.team
@@ -568,6 +545,12 @@ fn overlay(frame: &mut Frame, app: &mut App, tick: usize) {
             "space wake  m model  p ♛  u mute  b ban  a add  x remove  enter ok",
         ),
         Overlay::Settings { row } => ("SETTINGS".into(), (0..options::ROWS).map(|i| (app.options.label(i), WHITE)).collect(), *row, "↑↓ pick   space change   esc close"),
+        Overlay::Setup { row } => (
+            "SETUP".into(),
+            crate::setup::MODES.iter().map(|m| (format!("{:<20} {}", m.label, if m.word == "public" { "public GitHub repo" } else if m.github { "private GitHub repo" } else { "stays on this PC" }), WHITE)).collect(),
+            *row,
+            "↑↓ pick   enter see what it makes   esc close",
+        ),
         Overlay::Models { who, row, list } => {
             let name = app.team[*who].name.to_uppercase();
             let rows = match list {
@@ -625,7 +608,7 @@ fn suggestions(frame: &mut Frame, above: Rect, app: &App) {
 
 pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
     if app.main_mode {
-        return draw_main(frame, app, tick);
+        return draw_main(frame, app);
     }
     let area = frame.area();
     let wide = area.width >= 84 && area.height >= 24;
@@ -690,10 +673,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
     tabs(frame, tab_row, app);
     room(frame, middle, app);
     inbox(frame, bottom, app);
-    draw_input_and_overlays(frame, app, tick, middle, input, hint, if app.working() { " Esc or /kill stops them   tab chat   wheel scrolls" } else { " tab chat   @name   go   / commands   ctrl+o what they did   /stop" });
+    draw_input_and_overlays(frame, app, middle, input, hint, if app.working() { " Esc or /kill stops them   tab chat   wheel scrolls" } else { " tab chat   @name   go   / commands   ctrl+o what they did   /stop" });
 }
 
-fn draw_input_and_overlays(frame: &mut Frame, app: &mut App, tick: usize, middle: Rect, input: Rect, hint: Rect, hint_text: &str) {
+fn draw_input_and_overlays(frame: &mut Frame, app: &mut App, middle: Rect, input: Rect, hint: Rect, hint_text: &str) {
     let typed = input::rows(&app.input, app.input_width);
     let block = panel("Eng.Awni", YELLOW);
     let inner = block.inner(input);
@@ -722,7 +705,7 @@ fn draw_input_and_overlays(frame: &mut Frame, app: &mut App, tick: usize, middle
     suggestions(frame, middle, app);
     frame.render_widget(Paragraph::new(hint_text).style(fg(GREY)), hint);
     if app.ask.is_none() {
-        overlay(frame, app, tick);
+        overlay(frame, app);
     }
 }
 
@@ -803,9 +786,15 @@ fn draw_tasks(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines).block(panel("Tasks", colour)), area);
 }
 
-fn draw_rooms_and_reminders(frame: &mut Frame, area: Rect, app: &App) {
+fn draw_rooms_and_reminders(frame: &mut Frame, area: Rect, app: &App) -> Option<Rect> {
     let (r_area, rem_area) = if app.desk.reminders_open {
-        let [a, b] = Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)]).areas(area);
+        let [a, b] = match app.desk.layout.rooms_width {
+            Some(rw) => {
+                let w = DeskLayout::clamp_rooms_width(rw, area.width);
+                Layout::horizontal([Constraint::Length(w), Constraint::Min(0)]).areas(area)
+            }
+            None => Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)]).areas(area),
+        };
         (a, b)
     } else {
         let [a, b] = Layout::horizontal([Constraint::Min(10), Constraint::Length(26)]).areas(area);
@@ -837,7 +826,7 @@ fn draw_rooms_and_reminders(frame: &mut Frame, area: Rect, app: &App) {
         let open_count = app.desk.reminders.iter().filter(|r| !r.done).count();
         let bar = Line::from(Span::styled(format!(" {open_count} hidden (/remind)"), fg(GREY)));
         frame.render_widget(Paragraph::new(bar).block(panel("Reminders", rem_col)), rem_area);
-        return;
+        return None;
     }
     let mut rem_lines: Vec<Line> = app
         .desk
@@ -856,19 +845,31 @@ fn draw_rooms_and_reminders(frame: &mut Frame, area: Rect, app: &App) {
         rem_lines.push(Line::from(Span::styled("No reminders (/remind add)", fg(GREY))));
     }
     frame.render_widget(Paragraph::new(rem_lines).block(panel("Reminders", rem_col)), rem_area);
+    Some(r_area)
 }
 
-pub fn draw_main(frame: &mut Frame, app: &mut App, tick: usize) {
+pub fn draw_main(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
+    app.desk_geom = DeskGeom::default();
     app.input_width = (area.width as usize).saturating_sub(3).max(1);
     let typed = input::rows(&app.input, app.input_width);
     let input_height = typed.len().min(6) as u16 + 2;
     let wanted = inbox_rows(app, area.width.saturating_sub(2) as usize).len() as u16 + 4;
     let inbox_height = if app.ask.is_some() { wanted.min((area.height / 2).max(7)) } else { 0 };
-    let desk_height = if area.height >= 28 { 15 } else if area.height >= 18 { 8 } else { 0 };
+    let fixed_v = 1 + inbox_height + input_height + 1;
+    let max_desk_h = area.height.saturating_sub(fixed_v).saturating_sub(3);
+    let default_desk_h = if area.height >= 28 { 15 } else if area.height >= 18 { 8 } else { 0 };
+    let desk_height = if max_desk_h < 6 {
+        0
+    } else if let Some(h) = app.desk.layout.desk_height {
+        DeskLayout::clamp_desk_height(h, max_desk_h)
+    } else if default_desk_h == 0 {
+        0
+    } else {
+        DeskLayout::clamp_desk_height(default_desk_h, max_desk_h)
+    };
 
-    let [header, quote_row, desk_area, middle, bottom, input, hint] = Layout::vertical([
-        Constraint::Length(1),
+    let [header, desk_area, middle, bottom, input, hint] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(desk_height),
         Constraint::Min(3),
@@ -890,30 +891,51 @@ pub fn draw_main(frame: &mut Frame, app: &mut App, tick: usize) {
         tag(format!("TIMER {}", app.timer.display()), GREY)
     };
     let mut title = vec![
-        tag("AZARO REMA", YELLOW),
-        Span::raw(" "),
         tag("MAIN DESK", AQUA),
         Span::styled(format!("  {rema_model}  "), fg(WHITE)),
         timer_tag,
         Span::raw(" "),
     ];
+    if app.ask.is_some() || app.room_question.is_some() || app.rooms.get(app.chat).is_some_and(|r| r.needs_you) {
+        title.push(tag("NEED ENG.AWNI", RED));
+        title.push(Span::raw(" "));
+    }
+    for (room, stage) in app.room_job_badges() {
+        title.push(tag(format!("{}: {stage}", room.to_uppercase()), AQUA));
+        title.push(Span::raw(" "));
+    }
     if app.cal_syncing {
         title.push(Span::styled("syncing cal...", fg(AQUA)));
     }
     frame.render_widget(Paragraph::new(Line::from(title)), header);
-    let quote = app.desk.active_quote(&rema::today_ymd());
-    frame.render_widget(Paragraph::new(Line::from(vec![Span::styled(" Quote: ", fg(YELLOW)), Span::styled(quote, fg(WHITE))])).style(fg(WHITE)), quote_row);
 
-    if desk_height >= 14 && area.width >= 96 {
-        let [cal_box, right_col] = Layout::horizontal([Constraint::Length(27), Constraint::Min(30)]).areas(desk_area);
-        draw_calendar(frame, cal_box, app);
-        let [tasks_area, low_area] = Layout::vertical([Constraint::Length(8), Constraint::Min(4)]).areas(right_col);
-        draw_tasks(frame, tasks_area, app);
-        draw_rooms_and_reminders(frame, low_area, app);
-    } else if desk_height > 0 {
-        let [tasks_area, low_area] = Layout::vertical([Constraint::Length(desk_height / 2), Constraint::Min(3)]).areas(desk_area);
-        draw_tasks(frame, tasks_area, app);
-        draw_rooms_and_reminders(frame, low_area, app);
+    app.desk_geom.desk_area = desk_area;
+    app.desk_geom.max_desk_h = max_desk_h;
+    if desk_height > 0 {
+        app.desk_geom.chat_top_y = Some(middle.y);
+        if desk_height >= 10 && area.width >= 96 {
+            let cal_w = DeskLayout::clamp_cal_width(app.desk.layout.cal_width.unwrap_or(27), desk_area.width);
+            let [cal_box, right_col] = Layout::horizontal([Constraint::Length(cal_w), Constraint::Min(30)]).areas(desk_area);
+            draw_calendar(frame, cal_box, app);
+            let tasks_h = DeskLayout::clamp_tasks_height(app.desk.layout.tasks_height.unwrap_or(8), right_col.height);
+            let [tasks_area, low_area] = Layout::vertical([Constraint::Length(tasks_h), Constraint::Min(3)]).areas(right_col);
+            draw_tasks(frame, tasks_area, app);
+            let rooms_area = draw_rooms_and_reminders(frame, low_area, app);
+            app.desk_geom.cal_box = Some(cal_box);
+            app.desk_geom.right_col = right_col;
+            app.desk_geom.tasks_area = tasks_area;
+            app.desk_geom.low_area = low_area;
+            app.desk_geom.rooms_area = rooms_area;
+        } else {
+            let tasks_h = DeskLayout::clamp_tasks_height(app.desk.layout.tasks_height.unwrap_or(desk_height / 2), desk_area.height);
+            let [tasks_area, low_area] = Layout::vertical([Constraint::Length(tasks_h), Constraint::Min(3)]).areas(desk_area);
+            draw_tasks(frame, tasks_area, app);
+            let rooms_area = draw_rooms_and_reminders(frame, low_area, app);
+            app.desk_geom.right_col = desk_area;
+            app.desk_geom.tasks_area = tasks_area;
+            app.desk_geom.low_area = low_area;
+            app.desk_geom.rooms_area = rooms_area;
+        }
     }
 
     room(frame, middle, app);
@@ -921,11 +943,10 @@ pub fn draw_main(frame: &mut Frame, app: &mut App, tick: usize) {
     draw_input_and_overlays(
         frame,
         app,
-        tick,
         middle,
         input,
         hint,
-        " F3 desk focus   w wardrobe   r reminders   t timer   /drop file   /open room   /main exit",
+        " F3 desk focus   r reminders   t timer   /drop file   /open room   /main exit",
     );
 }
 
@@ -1109,24 +1130,28 @@ mod tests {
     }
 
     #[test]
-    fn rema_splash_and_main_desk_draw_at_wide_and_narrow_sizes() {
-        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
-        let def = wardrobe::OutfitConfig::default();
-        let cache = wardrobe::LayerCache::default();
-        terminal.draw(|f| rema_splash(f, 1.0, 2.0, &def, &cache)).unwrap();
-        let splash_text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
-        assert!(splash_text.contains("Rema") && splash_text.contains("Eng.Awni") && splash_text.contains("PRESS ENTER"));
-
+    fn main_desk_draws_at_wide_and_narrow_sizes_and_clamps_oversized_layout() {
         let (mut app, _rx) = App::for_test(&scratch());
         app.enter_main();
         app.desk.tasks.push(crate::rema::TaskItem { text: "Finish lab".into(), note: "due Mon".into(), state: TaskState::Half });
         app.desk.reminders_open = false;
         let wide = screen(120, 34, &mut app);
-        assert!(wide.contains("AZARO REMA") && wide.contains("MAIN DESK") && wide.contains("[/] Finish lab") && wide.contains("hidden"));
-        app.input = "/wardrobe".into();
-        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        let ward = screen(120, 34, &mut app);
-        assert!(ward.contains("Rema Wardrobe") && ward.contains("Hair Style") && ward.contains("Preview"));
-        screen(40, 12, &mut app);
+        assert!(wide.contains("MAIN DESK") && !wide.contains("AZARO REMA") && !wide.contains("Quote:") && wide.contains("[/] Finish lab") && wide.contains("hidden"));
+        assert!(!wide.contains("w wardrobe"));
+
+        app.desk.layout = DeskLayout {
+            desk_height: Some(500),
+            cal_width: Some(500),
+            tasks_height: Some(500),
+            rooms_width: Some(500),
+        };
+        app.desk.reminders_open = true;
+        let clamped = screen(100, 28, &mut app);
+        assert!(clamped.contains("PRIVATE WITH REMA") && clamped.contains("Eng.Awni"));
+        // Temporary small window must clamp without overwriting saved layout
+        let tiny = screen(40, 12, &mut app);
+        assert!(tiny.contains("Eng.Awni"));
+        assert_eq!(app.desk.layout.desk_height, Some(500));
+        assert_eq!(app.desk.layout.cal_width, Some(500));
     }
 }
