@@ -16,6 +16,10 @@ Build: `cargo build --release` (Rust 2024 edition). The exe lands in your cargo 
 
 Run: `azaro-terminal` opens PowerShell on Windows, `azaro-terminal <program> [args]` runs something else in the first pane
 
+## Script mode
+
+`Azaro Terminal.exe --script <steps file> <out folder> <program> [args]` runs one program in a hidden window, follows the steps and closes. Your settings and clipboard are not touched. Each step is a line: `timeout <seconds>`, `wait <text>`, `type <text>`, `key enter|esc|tab|backspace|up|down|left|right|pageup|pagedown`, `click <column> <row>` or `click <text>`, `shot <name>`. A shot saves `<name>.png` and `<name>.txt`. At the end `result.txt` says `pass` or `fail: why`, and the exit code is 0 only on a pass. Azaro Zwake uses it for its final check
+
 ## Keys
 
 Ctrl+Shift stands in for cmux's Cmd
@@ -37,10 +41,10 @@ Ctrl+Shift stands in for cmux's Cmd
 | Ctrl+Shift+U | jump to the newest unread notification |
 | Ctrl+Shift+I | notification panel (click one to jump, Esc closes) |
 | Ctrl+Shift+S | show or hide PC stats |
-| Ctrl+C, Ctrl+Shift+C | copy (Ctrl+C only when text is selected) |
-| Ctrl+V, Ctrl+Shift+V, Shift+Insert | paste |
+| Ctrl+C, Ctrl+Shift+C | copy (Ctrl+C only when text is selected; strips trailing spaces, big screen gaps and broken line wraps while keeping code indentation) |
+| Ctrl+V, Ctrl+Shift+V, Shift+Insert | paste (trims stray leading and trailing blank lines) |
 | right click | copy a selection, or paste |
-| left click | goes to the app when it asks for the mouse (Zwake does), Shift + drag still selects |
+| left click | goes to the app when it asks for the mouse (Zwake does), Shift + drag selects, Shift + click extends selection; dragging past the top or bottom edge or scrolling with the wheel while dragging extends selection across scrollback |
 | Ctrl+= Ctrl+- Ctrl+0 | zoom |
 | Shift+PageUp and PageDown | scroll |
 

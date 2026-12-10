@@ -136,6 +136,9 @@ impl Pane {
             shell: Some(shell.unwrap_or_else(default_shell)),
             working_directory: cwd.map(PathBuf::from),
             drain_on_exit: true,
+            // so a folder with spaces stays one argument
+            #[cfg(windows)]
+            escape_args: true,
             ..Default::default()
         };
         let pty = tty::new(&opts, ws, id as u64).map_err(|e| format!("cannot start the shell: {e}"))?;
