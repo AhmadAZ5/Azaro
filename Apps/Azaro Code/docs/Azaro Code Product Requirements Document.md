@@ -124,6 +124,7 @@ Each row is one entry in `languages.toml` built into the exe: file endings, gram
 | v0.1 | editor, sidebar, tabs, palette, colours for all 18, LSP basics, notebook view and edit | Azaro repo open with 20 files under 40 MB, rust-analyzer works on Azaro Terminal, a uni notebook saves with no diff when untouched |
 | v0.2 | terminal panel (Azaro Terminal's engine), run notebook cells with a Python kernel, multi cursor, find in folder, split view, markdown preview, git changes in the gutter | Python notebook runs end to end, terminal panel costs about 3 MB |
 | v0.3 | run and debug (DAP) for Rust, Python, C and C++, rename and code actions, Linux build tried for real | breakpoint hit in a Rust and a Python program |
+| Phase 2 AI Workspace (planned 7 Dec 2026) | desktop GUI workspace reusing Zwake's `worktree.rs` (isolated worktrees, diff review, merge/PR prep) and `web.rs` state/phone bridge alongside the editor tabs | open any Zwake worktree, inspect inline diffs, approve/merge or steer chats from one sub-40 MB window |
 
 ## 8. Colour engine spike (30 Nov 2026)
 
@@ -158,3 +159,20 @@ giallo was dropped: all 220 built in grammars load at once (30 MB before any fil
 4- notebook outputs with HTML or widgets (pandas tables, plots in plotly) show as text, matplotlib PNGs show fine
 
 **Publishing:** same as the other apps, MIT, README with the RAM numbers, exe copied into `dist/Azaro Code.exe` by hand
+
+## 10. Phase 2 AI Workspace handoff (7 Dec 2026)
+
+How Azaro Code picks up Phase 2 from Zwake's Phase 1 modules without adding Node, Electron, or WebView2, keeping the window under 40 MB private RAM:
+
+1- **Reusable Zwake modules in `Apps/Azaro Zwake/src/`:**
+   - `worktree.rs`: `list`, `create`, `discard`, `diff_report` (with `DiffReport.fingerprint` over HEAD, base ref, full diff, and untracked files), `commit_dir` (blocks `.env` / secrets), `approve_and_merge` (refuses when `MERGE_HEAD`/`REBASE_HEAD`/`CHERRY_PICK_HEAD` exists, enforces shared checkout dirty-file guard, aborts only a merge it started), and `pr_prep`. Worktrees live under `<repo>/.zwake/worktrees/<name>` on branches `zwake/<name>`
+   - `web.rs`: localhost/LAN HTTP + JSON bridge (`Bridge`, `RemoteSnapshot`, `RemoteAction`, `RemoteAsk`, `RemoteRoom`, `RemoteMember`). Endpoints: `GET /api/state`, `POST /api/send`, `POST /api/ask` (requires `id` and `allow`), `POST /api/diff` (`refresh`, `merge` with `confirm` and `fingerprint`, `discard` with `confirm`). Auth via `?token=`, `Authorization: Bearer`, `X-Zwake-Token`, or `zwake_tok` `HttpOnly` cookie
+   - `docs/t3code-license.txt`: MIT credit notice for T3 Code workflow concepts; keep all UI and branding Azaro only
+2- **Integration path in `Apps/Azaro Code/src/`:**
+   - First slice: share `worktree.rs` (via a shared local crate or file) and add a worktree sidebar + inline diff tab rendered directly with Azaro Code's existing `winit` + `softbuffer` + `tiny-skia` + `ropey` + `syntax.rs` stack so any `.zwake/worktrees/<name>` folder opens and edits with zero extra process RAM
+   - Second slice: add an optional localhost client against Zwake's `/remote on` bridge (`127.0.0.1:<port>`) using the token so the editor shows live rooms, busy status, `RemoteAsk` approvals (`id`-bound), and merge/discard buttons
+3- **Safety invariants to keep in Phase 2:**
+   - Tie every Allow/Deny action to `ask.id` and reject stale or repeated answers
+   - Never merge or discard while Zwake reports `busy`, without explicit user confirmation, when the diff `fingerprint` changed since viewed, or when the main checkout already has a merge/rebase/cherry-pick or dirty-file collision
+   - Keep the remote bridge off by default, localhost-only by default, and warn that LAN mode uses plain HTTP (trusted network or Tailscale only)
+4- **Done when:** open any Zwake worktree from Azaro Code's sidebar, inspect syntax-coloured inline diffs, approve/merge safely or steer a running Zwake chat, with total editor private RAM still under 40 MB
