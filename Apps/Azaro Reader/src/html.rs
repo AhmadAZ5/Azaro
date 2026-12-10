@@ -5,7 +5,7 @@
 use crate::platform;
 use crate::text::{Glyph, LinkTarget, PageLink};
 use std::collections::HashMap;
-use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, Pixmap, Rect as SkRect, Stroke, Transform};
+use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, Pixmap, Rect as SkRect, Stroke, StrokeDash, Transform};
 use ttf_parser::{Face, OutlineBuilder};
 
 pub const PAGE_W: f64 = 640.0;
@@ -60,7 +60,7 @@ impl Default for Style {
 #[derive(Clone)]
 enum Item {
     Rect { r: [f32; 4], color: u32 },
-    Path { path: Path, bounds: [f32; 4], fill: Option<u32>, stroke: Option<(u32, f32)> },
+    Path { path: Path, bounds: [f32; 4], fill: Option<u32>, stroke: Option<(u32, f32, Option<(Vec<f32>, f32)>)> },
     Text { x: f32, baseline: f32, top: f32, bottom: f32, width: f32, text: String, style: Style },
 }
 
@@ -143,8 +143,12 @@ impl HtmlDoc {
                     if let Some(c) = fill {
                         pm.fill_path(path, &paint(*c), FillRule::Winding, xf, None);
                     }
-                    if let Some((c, sw)) = stroke {
-                        let st = Stroke { width: (*sw * sc).max(0.75), ..Default::default() };
+                    if let Some((c, sw, dash)) = stroke {
+                        // `xf` already scales path and stroke width by `sc`, so keep `sw` unscaled here.
+                        let mut st = Stroke { width: (*sw).max(0.75 / sc.max(0.01)), ..Default::default() };
+                        if let Some((arr, off)) = dash {
+                            st.dash = StrokeDash::new(arr.clone(), *off);
+                        }
                         pm.stroke_path(path, &paint(*c), &st, xf, None);
                     }
                 }
@@ -230,10 +234,182 @@ enum Align {
     Right,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Display {
+    Block,
+    InlineBlock,
+    Flex,
+    Grid,
+}
+
+#[derive(Clone, Copy)]
+enum CssLen {
+    Px(f32),
+    Pct(f32),
+}
+
+#[derive(Clone, Default)]
+struct CssDecl {
+    color: Option<u32>,
+    bg: Option<u32>,
+    font_size_pt: Option<f32>,
+    font_size_raw: Option<f32>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    underline: Option<bool>,
+    strike: Option<bool>,
+    align: Option<Align>,
+    display: Option<Display>,
+    list_none: Option<bool>,
+    nowrap: Option<bool>,
+    border: Option<(u32, f32)>,
+    radii: Option<[f32; 4]>,
+    pad: [Option<f32>; 4],
+    margin: [Option<f32>; 4],
+    width: Option<CssLen>,
+    height: Option<f32>,
+    gap: Option<f32>,
+    grid_min_col: Option<f32>,
+}
+
+impl CssDecl {
+    fn is_empty(&self) -> bool {
+        self.color.is_none()
+            && self.bg.is_none()
+            && self.font_size_pt.is_none()
+            && self.font_size_raw.is_none()
+            && self.bold.is_none()
+            && self.italic.is_none()
+            && self.underline.is_none()
+            && self.strike.is_none()
+            && self.align.is_none()
+            && self.display.is_none()
+            && self.list_none.is_none()
+            && self.nowrap.is_none()
+            && self.border.is_none()
+            && self.radii.is_none()
+            && self.pad.iter().all(Option::is_none)
+            && self.margin.iter().all(Option::is_none)
+            && self.width.is_none()
+            && self.height.is_none()
+            && self.gap.is_none()
+            && self.grid_min_col.is_none()
+    }
+
+    fn merge(&mut self, o: &CssDecl) {
+        if o.color.is_some() { self.color = o.color; }
+        if o.bg.is_some() { self.bg = o.bg; }
+        if o.font_size_pt.is_some() { self.font_size_pt = o.font_size_pt; }
+        if o.font_size_raw.is_some() { self.font_size_raw = o.font_size_raw; }
+        if o.bold.is_some() { self.bold = o.bold; }
+        if o.italic.is_some() { self.italic = o.italic; }
+        if o.underline.is_some() { self.underline = o.underline; }
+        if o.strike.is_some() { self.strike = o.strike; }
+        if o.align.is_some() { self.align = o.align; }
+        if o.display.is_some() { self.display = o.display; }
+        if o.list_none.is_some() { self.list_none = o.list_none; }
+        if o.nowrap.is_some() { self.nowrap = o.nowrap; }
+        if o.border.is_some() { self.border = o.border; }
+        if o.radii.is_some() { self.radii = o.radii; }
+        for i in 0..4 {
+            if o.pad[i].is_some() { self.pad[i] = o.pad[i]; }
+            if o.margin[i].is_some() { self.margin[i] = o.margin[i]; }
+        }
+        if o.width.is_some() { self.width = o.width; }
+        if o.height.is_some() { self.height = o.height; }
+        if o.gap.is_some() { self.gap = o.gap; }
+        if o.grid_min_col.is_some() { self.grid_min_col = o.grid_min_col; }
+    }
+}
+
+#[derive(Clone)]
+enum SelPart {
+    Tag(String),
+    Class(String),
+}
+
+#[derive(Clone)]
+struct CssRule {
+    parts: Vec<SelPart>,
+    spec: (u16, u16),
+    decl: CssDecl,
+}
+
+#[derive(Clone)]
+struct InlineBox {
+    w: f32,
+    h: f32,
+    bg: Option<u32>,
+    border: Option<(u32, f32)>,
+    radii: [f32; 4],
+    margin_r: f32,
+}
+
 #[derive(Clone)]
 struct Span {
     text: String,
     style: Style,
+    inline_box: Option<InlineBox>,
+}
+
+struct Buffered {
+    pages: Vec<HtmlPage>,
+    end_y: f32,
+    anchors: Vec<(String, usize, f32)>,
+}
+
+struct BufState {
+    pages: Vec<HtmlPage>,
+    y: f32,
+    anchors: Vec<(String, usize, f32)>,
+    max_x_override: Option<f32>,
+    indent: f32,
+    pending_heading: Option<(Buffered, f32, f32)>,
+}
+
+struct TableCell {
+    width_pct: Option<f32>,
+    pad: [f32; 4],
+    align: Align,
+    spans: Vec<Span>,
+    bar: Option<(f32, f32, u32, [f32; 4])>,
+}
+
+struct TableState {
+    rows: Vec<Vec<TableCell>>,
+    cur_cell: Option<TableCell>,
+}
+
+struct GridCell {
+    buf: Buffered,
+    bg: Option<u32>,
+    border: Option<(u32, f32)>,
+    radii: [f32; 4],
+    pad: [f32; 4],
+}
+
+enum FrameKind {
+    Normal,
+    Heading { saved: BufState, margin_bottom: f32 },
+    HeadingFollow { saved: BufState, heading: Buffered, gap: f32, margin_bottom: f32 },
+    Card { saved: BufState, box_w: f32, bg: Option<u32>, border: Option<(u32, f32)>, radii: [f32; 4], pad: [f32; 4] },
+    Grid { cols: usize, gap: f32, col_w: f32, items: Vec<GridCell> },
+    GridItem { saved: BufState, bg: Option<u32>, border: Option<(u32, f32)>, radii: [f32; 4], pad: [f32; 4] },
+    Flex { gap: f32, avail_w: f32, items: Vec<(Buffered, f32)> },
+    FlexItem { saved: BufState, width: f32 },
+    Table,
+}
+
+struct TagFrame {
+    name: String,
+    classes: Vec<String>,
+    is_block: bool,
+    prev_indent: f32,
+    prev_align: Align,
+    has_content: bool,
+    inline_box: Option<InlineBox>,
+    margin_bottom: Option<f32>,
+    kind: FrameKind,
 }
 
 struct Layout {
@@ -241,16 +417,25 @@ struct Layout {
     adv_cache: HashMap<(FaceKind, char), f32>,
     pages: Vec<HtmlPage>,
     anchors: HashMap<String, (usize, f64)>,
+    buf_anchors: Vec<(String, usize, f32)>,
+    buffering: usize,
+    max_x_override: Option<f32>,
+    css_rules: Vec<CssRule>,
+    // Page styles and boxed layout are only for the Zwake metrics page: applied to any
+    // other file they squeeze text, overlap table cells and hide code.
+    dashboard: bool,
     title: String,
     y: f32,
     indent: f32,
     pre_depth: usize,
     quote_depth: usize,
-    list_stack: Vec<(bool, usize)>,
+    list_stack: Vec<(bool, usize, bool)>,
     align: Align,
     line: Vec<Span>,
     styles: Vec<Style>,
-    tag_stack: Vec<(String, f32, Align)>,
+    tag_stack: Vec<TagFrame>,
+    pending_heading: Option<(Buffered, f32, f32)>,
+    table: Option<TableState>,
 }
 
 impl Layout {
@@ -260,6 +445,11 @@ impl Layout {
             adv_cache: HashMap::new(),
             pages: vec![HtmlPage::default()],
             anchors: HashMap::new(),
+            buf_anchors: Vec::new(),
+            buffering: 0,
+            max_x_override: None,
+            css_rules: Vec::new(),
+            dashboard: false,
             title: String::new(),
             y: MARGIN_Y,
             indent: 0.0,
@@ -270,11 +460,17 @@ impl Layout {
             line: Vec::new(),
             styles: vec![Style::default()],
             tag_stack: Vec::new(),
+            pending_heading: None,
+            table: None,
         }
     }
 
     fn finish(mut self) -> HtmlDoc {
         self.flush_line(false);
+        if let Some(tbl) = self.table.take() {
+            self.render_table(tbl);
+        }
+        self.flush_pending_heading();
         HtmlDoc { title: self.title, pages: self.pages, anchors: self.anchors, fonts: self.fonts }
     }
 
@@ -306,11 +502,15 @@ impl Layout {
     }
 
     fn max_x(&self) -> f32 {
-        PAGE_W as f32 - MARGIN_X
+        self.max_x_override.unwrap_or(PAGE_W as f32 - MARGIN_X)
     }
 
     fn start_x(&self) -> f32 {
         (MARGIN_X + self.indent).min(self.max_x() - 40.0)
+    }
+
+    fn avail_w(&self) -> f32 {
+        (self.max_x() - self.start_x()).max(40.0)
     }
 
     fn ensure_page(&mut self, needed_h: f32) {
@@ -321,7 +521,7 @@ impl Layout {
     }
 
     fn add_gap(&mut self, gap: f32) {
-        if self.y > MARGIN_Y + 1.0 {
+        if gap > 0.0 && self.y > MARGIN_Y + 1.0 {
             self.y += gap;
             if self.y > PAGE_H as f32 - MARGIN_Y {
                 self.pages.push(HtmlPage::default());
@@ -332,10 +532,147 @@ impl Layout {
 
     fn record_anchor(&mut self, id: &str) {
         let id = id.trim();
-        if !id.is_empty() && !self.anchors.contains_key(id) {
-            let page = self.pages.len().saturating_sub(1);
+        if id.is_empty() {
+            return;
+        }
+        let page = self.pages.len().saturating_sub(1);
+        if self.buffering > 0 {
+            self.buf_anchors.push((id.to_string(), page, self.y));
+        } else if !self.anchors.contains_key(id) {
             let frac = (self.y / PAGE_H as f32).clamp(0.0, 0.999) as f64;
             self.anchors.insert(id.to_string(), (page, frac));
+        }
+    }
+
+    fn begin_buf(&mut self, width: f32) -> BufState {
+        let saved = BufState {
+            pages: std::mem::replace(&mut self.pages, vec![HtmlPage::default()]),
+            y: std::mem::replace(&mut self.y, MARGIN_Y),
+            anchors: std::mem::take(&mut self.buf_anchors),
+            max_x_override: self.max_x_override.replace(MARGIN_X + width.max(40.0)),
+            indent: std::mem::replace(&mut self.indent, 0.0),
+            pending_heading: self.pending_heading.take(),
+        };
+        self.buffering += 1;
+        saved
+    }
+
+    fn end_buf(&mut self, saved: BufState) -> Buffered {
+        self.flush_line(false);
+        self.flush_pending_heading();
+        self.buffering = self.buffering.saturating_sub(1);
+        let buf = Buffered {
+            pages: std::mem::replace(&mut self.pages, saved.pages),
+            end_y: std::mem::replace(&mut self.y, saved.y),
+            anchors: std::mem::replace(&mut self.buf_anchors, saved.anchors),
+        };
+        self.max_x_override = saved.max_x_override;
+        self.indent = saved.indent;
+        self.pending_heading = saved.pending_heading;
+        buf
+    }
+
+    fn buf_height(buf: &Buffered) -> f32 {
+        if buf.pages.len() == 1 {
+            (buf.end_y - MARGIN_Y).max(0.0)
+        } else {
+            (buf.pages.len() as f32 - 1.0) * (PAGE_H as f32 - 2.0 * MARGIN_Y) + (buf.end_y - MARGIN_Y).max(0.0)
+        }
+    }
+
+    fn commit_buffered(
+        &mut self,
+        mut buf: Buffered,
+        dx: f32,
+        dy_extra: f32,
+        card: Option<(f32, Option<f32>, Option<u32>, Option<(u32, f32)>, [f32; 4])>,
+        pad: [f32; 4],
+    ) {
+        if buf.pages.is_empty() {
+            return;
+        }
+        if buf.pages.len() == 1 {
+            let content_h = (buf.end_y - MARGIN_Y).max(0.0);
+            let natural_h = pad[0] + content_h + pad[2];
+            let box_h = card.as_ref().and_then(|c| c.1).unwrap_or(natural_h).max(natural_h);
+            if dy_extra == 0.0 {
+                self.ensure_page(box_h);
+            }
+            let top_y = self.y + dy_extra.max(0.0);
+            let base_x = self.start_x() + dx;
+            if let Some((box_w, _, bg, border, radii)) = card {
+                if let Some(path) = rounded_rect_path(base_x, top_y, box_w, box_h, radii) {
+                    let b = path.bounds();
+                    let pad_b = border.map(|(_, w)| w).unwrap_or(0.0);
+                    let bounds = [b.left() - pad_b, b.top() - pad_b, b.right() + pad_b, b.bottom() + pad_b];
+                    let stroke = border.map(|(c, w)| (c, w, None));
+                    self.pages.last_mut().unwrap().items.push(Item::Path { path, bounds, fill: bg, stroke });
+                }
+            }
+            let shift_x = base_x + pad[3] - MARGIN_X;
+            let shift_y = top_y + pad[0] - MARGIN_Y;
+            let target_pg = self.pages.len().saturating_sub(1);
+            let mut src_pg = buf.pages.pop().unwrap();
+            shift_page_items(&mut src_pg, shift_x, shift_y);
+            let dst = self.pages.last_mut().unwrap();
+            dst.items.extend(src_pg.items);
+            dst.glyphs.extend(src_pg.glyphs);
+            dst.links.extend(src_pg.links);
+            for (id, pg_i, ay) in buf.anchors {
+                if pg_i == 0 {
+                    self.record_anchor_at(&id, target_pg, ay + shift_y);
+                }
+            }
+            if dy_extra < 0.0 {
+                // Caller manages `self.y` (e.g. Flex row).
+            } else if dy_extra == 0.0 {
+                self.y += box_h;
+            }
+            return;
+        }
+        // Multi-page block (> 1 page tall): start on a clean page only if current page has content,
+        // and split across pages without ever looping or leaving blank pages.
+        if self.y > MARGIN_Y + 4.0 {
+            self.pages.push(HtmlPage::default());
+            self.y = MARGIN_Y;
+        }
+        let base_pg = self.pages.len().saturating_sub(1);
+        let shift_x = self.start_x() + dx - MARGIN_X;
+        for (pi, mut pg) in buf.pages.into_iter().enumerate() {
+            shift_page_items(&mut pg, shift_x, 0.0);
+            if pi == 0 {
+                let dst = self.pages.last_mut().unwrap();
+                dst.items.extend(pg.items);
+                dst.glyphs.extend(pg.glyphs);
+                dst.links.extend(pg.links);
+            } else {
+                self.pages.push(pg);
+            }
+        }
+        for (id, pg_i, ay) in buf.anchors {
+            self.record_anchor_at(&id, base_pg + pg_i, ay);
+        }
+        self.y = buf.end_y;
+    }
+
+    fn record_anchor_at(&mut self, id: &str, page: usize, y: f32) {
+        if self.buffering > 0 {
+            self.buf_anchors.push((id.to_string(), page, y));
+        } else if !self.anchors.contains_key(id) {
+            let frac = (y / PAGE_H as f32).clamp(0.0, 0.999) as f64;
+            self.anchors.insert(id.to_string(), (page, frac));
+        }
+    }
+
+    fn flush_pending_heading(&mut self) {
+        if let Some((h_buf, mt, mb)) = self.pending_heading.take() {
+            let h_h = Self::buf_height(&h_buf);
+            if h_h > 0.0 {
+                self.add_gap(mt);
+                self.ensure_page(h_h + 36.0);
+                self.commit_buffered(h_buf, 0.0, 0.0, None, [0.0; 4]);
+                self.add_gap(mb);
+            }
         }
     }
 
@@ -369,36 +706,69 @@ impl Layout {
             return;
         }
         if !s.is_empty() {
+            if !s.trim().is_empty() {
+                self.abort_direct_flex();
+                if self.table.is_none() && self.pending_heading.is_some() {
+                    self.flush_pending_heading();
+                }
+            }
             self.push_inline(&s);
         }
     }
 
+    fn abort_direct_flex(&mut self) {
+        if let Some(frame) = self.tag_stack.last_mut() {
+            if let FrameKind::Flex { items, .. } = &mut frame.kind {
+                let drained = std::mem::take(items);
+                frame.kind = FrameKind::Normal;
+                for (buf, _) in drained {
+                    self.commit_buffered(buf, 0.0, 0.0, None, [0.0; 4]);
+                }
+            }
+        }
+    }
+
     fn push_inline(&mut self, s: &str) {
+        if !s.trim().is_empty() {
+            for f in &mut self.tag_stack {
+                f.has_content = true;
+            }
+        }
         let style = self.cur_style();
         if let Some(last) = self.line.last_mut() {
-            if last.style.same(&style) {
+            if last.inline_box.is_none() && last.style.same(&style) {
                 last.text.push_str(s);
                 return;
             }
         }
-        self.line.push(Span { text: s.to_string(), style });
+        self.line.push(Span { text: s.to_string(), style, inline_box: None });
     }
 
     fn flush_line(&mut self, keep_empty: bool) {
         let spans = std::mem::take(&mut self.line);
-        let has_content = spans.iter().any(|s| !s.text.trim().is_empty());
+        let has_content = spans.iter().any(|s| s.inline_box.is_some() || !s.text.trim().is_empty());
         if !has_content && !keep_empty {
             return;
         }
         let x0 = self.start_x();
         let avail = (self.max_x() - x0).max(40.0);
         // Split spans into wrapped visual lines.
-        let mut wrapped: Vec<Vec<(String, Style, f32)>> = vec![Vec::new()];
+        let mut wrapped: Vec<Vec<(String, Style, f32, Option<InlineBox>)>> = vec![Vec::new()];
         let mut cur_w = 0.0f32;
         for sp in spans {
+            if let Some(ib) = sp.inline_box {
+                let tw = ib.w + ib.margin_r;
+                if cur_w > 0.0 && cur_w + tw > avail {
+                    wrapped.push(Vec::new());
+                    cur_w = 0.0;
+                }
+                wrapped.last_mut().unwrap().push((String::new(), sp.style, tw, Some(ib)));
+                cur_w += tw;
+                continue;
+            }
             if self.pre_depth > 0 {
                 let w = self.text_width(sp.style.kind, &sp.text, sp.style.size);
-                wrapped.last_mut().unwrap().push((sp.text, sp.style, w));
+                wrapped.last_mut().unwrap().push((sp.text, sp.style, w, None));
                 continue;
             }
             for tok in split_words(&sp.text) {
@@ -409,7 +779,7 @@ impl Layout {
                     let trimmed = tok.trim_start();
                     if !trimmed.is_empty() {
                         let w = self.text_width(sp.style.kind, trimmed, sp.style.size);
-                        wrapped.last_mut().unwrap().push((trimmed.to_string(), sp.style.clone(), w));
+                        wrapped.last_mut().unwrap().push((trimmed.to_string(), sp.style.clone(), w, None));
                         cur_w += w;
                     }
                     continue;
@@ -417,7 +787,7 @@ impl Layout {
                 if cur_w == 0.0 && tok.trim().is_empty() {
                     continue;
                 }
-                wrapped.last_mut().unwrap().push((tok, sp.style.clone(), tw));
+                wrapped.last_mut().unwrap().push((tok, sp.style.clone(), tw, None));
                 cur_w += tw;
             }
         }
@@ -431,10 +801,11 @@ impl Layout {
             if line.is_empty() {
                 continue;
             }
-            let max_sz = line.iter().map(|(_, s, _)| s.size).fold(BODY_SIZE, f32::max);
-            let line_h = max_sz * 1.42;
+            let max_sz = line.iter().map(|(_, s, _, _)| s.size).fold(BODY_SIZE, f32::max);
+            let max_box_h = line.iter().filter_map(|(_, _, _, ib)| ib.as_ref().map(|b| b.h)).fold(0.0f32, f32::max);
+            let line_h = (max_sz * 1.42).max(max_box_h + 2.0);
             self.ensure_page(line_h);
-            let total_w: f32 = line.iter().map(|(_, _, w)| *w).sum();
+            let total_w: f32 = line.iter().map(|(_, _, w, _)| *w).sum();
             let mut x = match self.align {
                 Align::Left => x0,
                 Align::Center => x0 + ((avail - total_w) * 0.5).max(0.0),
@@ -451,16 +822,30 @@ impl Layout {
                 let rx = self.max_x() + 4.0;
                 self.pages.last_mut().unwrap().items.push(Item::Rect { r: [x0 - 4.0, top, rx, top + line_h], color: CODE_BG });
             }
-            let mut merged: Vec<(String, Style, f32)> = Vec::new();
-            for (text, style, w) in line {
-                if let Some(last) = merged.last_mut().filter(|(_, s, _)| s.same(&style)) {
-                    last.0.push_str(&text);
-                    last.2 += w;
-                } else {
-                    merged.push((text, style, w));
+            let mut merged: Vec<(String, Style, f32, Option<InlineBox>)> = Vec::new();
+            for (text, style, w, ib) in line {
+                if ib.is_none() {
+                    if let Some(last) = merged.last_mut().filter(|(_, s, _, lib)| lib.is_none() && s.same(&style)) {
+                        last.0.push_str(&text);
+                        last.2 += w;
+                        continue;
+                    }
                 }
+                merged.push((text, style, w, ib));
             }
-            for (text, style, w) in merged {
+            for (text, style, w, ib) in merged {
+                if let Some(b) = ib {
+                    let by = top + ((line_h - b.h) * 0.5).max(0.0);
+                    if let Some(path) = rounded_rect_path(x, by, b.w, b.h, b.radii) {
+                        let pb = path.bounds();
+                        let pad = b.border.map(|(_, bw)| bw).unwrap_or(0.0);
+                        let bounds = [pb.left() - pad, pb.top() - pad, pb.right() + pad, pb.bottom() + pad];
+                        let stroke = b.border.map(|(c, bw)| (c, bw, None));
+                        self.pages.last_mut().unwrap().items.push(Item::Path { path, bounds, fill: b.bg, stroke });
+                    }
+                    x += w;
+                    continue;
+                }
                 let mut cx = x;
                 let mut glyphs = Vec::with_capacity(text.len());
                 for ch in text.chars() {
@@ -487,12 +872,19 @@ impl Layout {
         let mut i = 0;
         let mut skip_until: Option<&str> = None;
         let mut in_title = false;
+        let mut in_style = false;
         while i < b.len() {
             if let Some(end_tag) = skip_until {
                 if let Some(pos) = find_ci(&src[i..], end_tag) {
                     if in_title {
                         self.title = decode_entities(&src[i..i + pos]).trim().to_string();
+                        self.dashboard = self.title == "Zwake metrics";
                         in_title = false;
+                    } else if in_style {
+                        if self.dashboard {
+                            self.css_rules.extend(parse_stylesheet(&src[i..i + pos]));
+                        }
+                        in_style = false;
                     }
                     i += pos + end_tag.len();
                     skip_until = None;
@@ -523,11 +915,11 @@ impl Layout {
                 if !closing {
                     match name.as_str() {
                         "script" => { skip_until = Some("</script>"); continue; }
-                        "style" => { skip_until = Some("</style>"); continue; }
+                        "style" => { in_style = true; skip_until = Some("</style>"); continue; }
                         "svg" => {
                             if !self_closing {
                                 if let Some(end_svg) = find_ci(&src[i..], "</svg>") {
-                                    self.render_svg(attrs, &src[i..i + end_svg]);
+                                    self.handle_svg(attrs, &src[i..i + end_svg]);
                                     i += end_svg + 6;
                                 } else {
                                     break;
@@ -557,37 +949,179 @@ impl Layout {
         }
     }
 
+    fn handle_svg(&mut self, attrs: &str, body: &str) {
+        let parsed = parse_attrs(attrs);
+        let svg_classes: Vec<String> = parsed
+            .iter()
+            .find(|(k, _)| k == "class")
+            .map(|(_, v)| v.split_whitespace().map(|s| s.to_ascii_lowercase()).collect())
+            .unwrap_or_default();
+        let css = self.resolve_css("svg", &svg_classes, None);
+        let css_w = match css.width {
+            Some(CssLen::Px(w)) => Some(w),
+            _ => None,
+        };
+        if matches!(self.tag_stack.last().map(|f| &f.kind), Some(FrameKind::Flex { .. })) {
+            let w_hint = css_w.unwrap_or_else(|| self.avail_w());
+            let saved = self.begin_buf(w_hint);
+            let used_w = self.render_svg(attrs, &svg_classes, css_w, body);
+            let buf = self.end_buf(saved);
+            if let Some(FrameKind::Flex { items, .. }) = self.tag_stack.last_mut().map(|f| &mut f.kind) {
+                items.push((buf, used_w));
+            }
+            return;
+        }
+        if let Some((h_buf, mt, mb)) = self.pending_heading.take() {
+            let h_h = Self::buf_height(&h_buf);
+            let saved = self.begin_buf(self.avail_w());
+            self.render_svg(attrs, &svg_classes, css_w, body);
+            let svg_buf = self.end_buf(saved);
+            let svg_h = Self::buf_height(&svg_buf);
+            self.add_gap(mt);
+            let combined = h_h + mb + svg_h;
+            if combined <= PAGE_H as f32 - 2.0 * MARGIN_Y {
+                self.ensure_page(combined);
+            } else {
+                self.ensure_page(h_h + 36.0);
+            }
+            self.commit_buffered(h_buf, 0.0, 0.0, None, [0.0; 4]);
+            self.add_gap(mb);
+            self.commit_buffered(svg_buf, 0.0, 0.0, None, [0.0; 4]);
+            return;
+        }
+        self.render_svg(attrs, &svg_classes, css_w, body);
+    }
+
     fn open_tag(&mut self, name: &str, attrs: &str, self_closing: bool) {
         let mut id_val = None;
         let mut href_val = None;
         let mut style_val = None;
         let mut alt_val = None;
+        let mut class_val = None;
         for (k, v) in parse_attrs(attrs) {
             match k.as_str() {
                 "id" | "name" if id_val.is_none() => id_val = Some(v),
                 "href" => href_val = Some(v),
                 "style" => style_val = Some(v),
                 "alt" => alt_val = Some(v),
+                "class" => class_val = Some(v),
                 _ => {}
             }
         }
+        let classes: Vec<String> = class_val
+            .map(|c| c.split_whitespace().map(|s| s.to_ascii_lowercase()).collect())
+            .unwrap_or_default();
+        let inline_css = style_val.as_deref().filter(|_| self.dashboard).map(parse_css_decls).unwrap_or_default();
+        let mut css = self.resolve_css(name, &classes, None);
+        css.merge(&inline_css);
+
         let is_block = matches!(
             name,
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "div" | "section" | "article" | "header" | "footer" | "main"
                 | "nav" | "blockquote" | "pre" | "ul" | "ol" | "li" | "hr" | "table" | "tr" | "figure" | "figcaption"
-        );
+        ) || matches!(css.display, Some(Display::Block | Display::Flex | Display::Grid));
+
         if is_block {
             self.flush_line(false);
         }
+
+        // Inside an HTML table, capture rows/cells/bars cleanly without emitting lines directly.
+        if let Some(tbl) = self.table.as_mut() {
+            match name {
+                "tr" => {
+                    if let Some(mut cell) = tbl.cur_cell.take() {
+                        cell.spans = std::mem::take(&mut self.line);
+                        if let Some(row) = tbl.rows.last_mut() {
+                            row.push(cell);
+                        }
+                    }
+                    tbl.rows.push(Vec::new());
+                }
+                "th" | "td" => {
+                    if let Some(mut cell) = tbl.cur_cell.take() {
+                        cell.spans = std::mem::take(&mut self.line);
+                        if let Some(row) = tbl.rows.last_mut() {
+                            row.push(cell);
+                        }
+                    }
+                    if tbl.rows.is_empty() {
+                        tbl.rows.push(Vec::new());
+                    }
+                    let width_pct = match css.width {
+                        Some(CssLen::Pct(p)) => Some(p),
+                        _ => None,
+                    };
+                    let pad = [
+                        css.pad[0].unwrap_or(2.0).min(16.0),
+                        css.pad[1].unwrap_or(4.0).min(16.0),
+                        css.pad[2].unwrap_or(2.0).min(16.0),
+                        css.pad[3].unwrap_or(4.0).min(16.0),
+                    ];
+                    tbl.cur_cell = Some(TableCell {
+                        width_pct,
+                        pad,
+                        align: css.align.unwrap_or(Align::Left),
+                        spans: Vec::new(),
+                        bar: None,
+                    });
+                }
+                _ => {}
+            }
+            if self_closing || matches!(name, "meta" | "link" | "input" | "area" | "base" | "col" | "embed" | "param" | "source" | "track" | "wbr") {
+                return;
+            }
+            let mut st = self.cur_style();
+            let prev_indent = self.indent;
+            let prev_align = self.align;
+            if name == "th" || name == "b" || name == "strong" {
+                st.kind = FaceKind::Bold;
+            } else if name == "i" || name == "em" {
+                if st.kind != FaceKind::Bold { st.kind = FaceKind::Italic; }
+            }
+            if let Some(href) = href_val {
+                st.color = LINK_COLOR;
+                st.href = Some(href);
+            }
+            apply_css_to_style(&css, &mut st, &mut self.align, !is_block, inline_css.align.is_some() || matches!(name, "th" | "td"));
+            let mut bar_pct_box = None;
+            if css.display == Some(Display::Block) {
+                if let (Some(CssLen::Pct(pct)), Some(h), Some(bg)) = (css.width, css.height, css.bg) {
+                    bar_pct_box = Some(InlineBox {
+                        w: pct,
+                        h,
+                        bg: Some(bg),
+                        border: css.border,
+                        radii: css.radii.unwrap_or([0.0; 4]),
+                        margin_r: 0.0,
+                    });
+                }
+            }
+            self.styles.push(st);
+            self.tag_stack.push(TagFrame {
+                name: name.to_string(),
+                classes,
+                is_block,
+                prev_indent,
+                prev_align,
+                has_content: false,
+                inline_box: bar_pct_box,
+                margin_bottom: None,
+                kind: FrameKind::Normal,
+            });
+            return;
+        }
+
         if let Some(id) = &id_val {
             self.record_anchor(id);
         }
+
         match name {
             "br" => {
                 self.flush_line(true);
                 return;
             }
             "hr" => {
+                self.flush_pending_heading();
                 self.add_gap(6.0);
                 self.ensure_page(6.0);
                 let y = self.y;
@@ -607,40 +1141,164 @@ impl Layout {
                 }
                 return;
             }
-            "ul" => {
-                self.add_gap(4.0);
-                self.list_stack.push((false, 0));
-            }
-            "ol" => {
-                self.add_gap(4.0);
-                self.list_stack.push((true, 0));
-            }
-            "li" => {
-                let marker = match self.list_stack.last_mut() {
-                    Some((true, n)) => {
-                        *n += 1;
-                        format!("{}. ", *n)
-                    }
-                    Some((false, _)) => "\u{2022} ".to_string(),
-                    None => "\u{2022} ".to_string(),
-                };
-                self.push_inline(&marker);
-            }
-            "tr" => {
-                self.add_gap(2.0);
-            }
-            "td" | "th" => {
-                if !self.line.is_empty() {
-                    self.push_inline("   |   ");
-                }
-            }
-            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => self.add_gap(10.0),
-            "p" | "blockquote" | "pre" | "table" => self.add_gap(6.0),
             _ => {}
         }
+
+        if !is_block {
+            self.abort_direct_flex();
+            if self.pending_heading.is_some() && !self_closing {
+                // Inline elements outside a block shouldn't stay behind an orphaned heading.
+                if name != "a" && name != "span" {
+                    self.flush_pending_heading();
+                }
+            }
+        }
+
         if self_closing || matches!(name, "meta" | "link" | "input" | "area" | "base" | "col" | "embed" | "param" | "source" | "track" | "wbr") {
             return;
         }
+
+        // Keep heading with its following <p> only when short (e.g. "nothing yet"), so lecture paragraphs flow normally.
+        let is_heading = matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
+        let is_p_follow = name == "p" && self.pending_heading.is_some()
+            && !matches!(self.tag_stack.last().map(|f| &f.kind), Some(FrameKind::Grid { .. } | FrameKind::Flex { .. }));
+        if !is_heading && !is_p_follow && is_block {
+            self.flush_pending_heading();
+        }
+
+        let mut kind = FrameKind::Normal;
+        let mut margin_bottom = None;
+        let in_grid = match self.tag_stack.last().map(|f| &f.kind) {
+            Some(FrameKind::Grid { cols, col_w, .. }) => Some((*cols, *col_w)),
+            _ => None,
+        };
+        let in_flex = match self.tag_stack.last().map(|f| &f.kind) {
+            Some(FrameKind::Flex { gap, avail_w, items }) => {
+                let used: f32 = items.iter().map(|(_, w)| *w + *gap).sum();
+                Some((*avail_w - used).max(60.0))
+            }
+            _ => None,
+        };
+
+        if let Some((cols, col_w)) = in_grid {
+            if cols > 1 && is_block && css.border.is_some() {
+                let pad = [
+                    css.pad[0].unwrap_or(0.0).min(24.0),
+                    css.pad[1].unwrap_or(0.0).min(24.0),
+                    css.pad[2].unwrap_or(0.0).min(24.0),
+                    css.pad[3].unwrap_or(0.0).min(24.0),
+                ];
+                let saved = self.begin_buf((col_w - pad[1] - pad[3]).max(40.0));
+                kind = FrameKind::GridItem { saved, bg: css.bg, border: css.border, radii: css.radii.unwrap_or([0.0; 4]), pad };
+            } else if cols == 1 && is_block && css.border.is_some() {
+                let mut add_g = 0.0f32;
+                if let Some(FrameKind::Grid { gap, items, .. }) = self.tag_stack.last_mut().map(|f| &mut f.kind) {
+                    if !items.is_empty() {
+                        add_g = *gap;
+                    }
+                    // Track item count in `items` for 1-col spacing without buffering the card here.
+                    items.push(GridCell { buf: Buffered { pages: Vec::new(), end_y: 0.0, anchors: Vec::new() }, bg: None, border: None, radii: [0.0; 4], pad: [0.0; 4] });
+                }
+                if add_g > 0.0 {
+                    self.add_gap(add_g);
+                }
+            }
+        } else if let Some(rem_w) = in_flex {
+            if is_block {
+                let saved = self.begin_buf(rem_w);
+                kind = FrameKind::FlexItem { saved, width: rem_w };
+            }
+        }
+
+        if matches!(kind, FrameKind::Normal) {
+            if is_heading && self.dashboard {
+                let mt = if css.font_size_pt.is_some() { css.margin[0].unwrap_or(10.0).min(32.0) } else { 10.0 };
+                let mb = if css.font_size_pt.is_some() { css.margin[2].unwrap_or(4.0).min(24.0) } else { 4.0 };
+                self.add_gap(mt);
+                let saved = self.begin_buf(self.avail_w());
+                kind = FrameKind::Heading { saved, margin_bottom: mb };
+            } else if is_p_follow {
+                let (h_buf, mt, mb) = self.pending_heading.take().unwrap();
+                let p_mt = 6.0;
+                let p_mb = 6.0;
+                self.add_gap(mt);
+                let saved = self.begin_buf(self.avail_w());
+                kind = FrameKind::HeadingFollow { saved, heading: h_buf, gap: mb.max(p_mt), margin_bottom: p_mb };
+            } else if name == "table" && self.dashboard {
+                self.add_gap(6.0);
+                self.table = Some(TableState { rows: Vec::new(), cur_cell: None });
+                kind = FrameKind::Table;
+                margin_bottom = Some(6.0);
+            } else if css.display == Some(Display::Grid) && css.grid_min_col.is_some() {
+                if let Some(mt) = css.margin[0] {
+                    self.add_gap(mt.min(32.0));
+                }
+                let gap = css.gap.unwrap_or(0.0).min(32.0);
+                let min_col = css.grid_min_col.unwrap();
+                let avail = self.avail_w();
+                let cols = ((avail + gap) / (min_col + gap)).floor().max(1.0) as usize;
+                let col_w = (avail - gap * (cols as f32 - 1.0)) / cols as f32;
+                kind = FrameKind::Grid { cols, gap, col_w, items: Vec::new() };
+                margin_bottom = None;
+            } else if css.display == Some(Display::Flex) && classes.iter().any(|c| c == "pie") {
+                let gap = css.gap.unwrap_or(0.0).min(32.0);
+                kind = FrameKind::Flex { gap, avail_w: self.avail_w(), items: Vec::new() };
+            } else if name == "section" && css.border.is_some() {
+                let box_w = self.avail_w();
+                let pad = [
+                    css.pad[0].unwrap_or(0.0).min(24.0),
+                    css.pad[1].unwrap_or(0.0).min(24.0),
+                    css.pad[2].unwrap_or(0.0).min(24.0),
+                    css.pad[3].unwrap_or(0.0).min(24.0),
+                ];
+                let saved = self.begin_buf((box_w - pad[1] - pad[3]).max(40.0));
+                kind = FrameKind::Card { saved, box_w, bg: css.bg, border: css.border, radii: css.radii.unwrap_or([0.0; 4]), pad };
+            } else {
+                match name {
+                    "ul" => {
+                        self.add_gap(4.0);
+                        self.list_stack.push((false, 0, css.list_none.unwrap_or(false)));
+                        margin_bottom = Some(4.0);
+                    }
+                    "ol" => {
+                        self.add_gap(4.0);
+                        self.list_stack.push((true, 0, css.list_none.unwrap_or(false)));
+                        margin_bottom = Some(4.0);
+                    }
+                    "li" => {
+                        let marker = match self.list_stack.last_mut() {
+                            Some((_, _, true)) => String::new(),
+                            Some((true, n, false)) => {
+                                *n += 1;
+                                format!("{}. ", *n)
+                            }
+                            _ => "\u{2022} ".to_string(),
+                        };
+                        if !marker.is_empty() {
+                            self.push_inline(&marker);
+                        }
+                    }
+                    "p" | "blockquote" | "pre" | "table" => {
+                        self.add_gap(6.0);
+                        margin_bottom = Some(6.0);
+                    }
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        self.add_gap(10.0);
+                        margin_bottom = Some(4.0);
+                    }
+                    "tr" => self.add_gap(2.0),
+                    "td" | "th" => {
+                        if !self.line.is_empty() {
+                            self.push_inline("   |   ");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if matches!(name, "ul" | "ol") {
+            self.list_stack.push((name == "ol", 0, css.list_none.unwrap_or(false)));
+        }
+
         let mut st = self.cur_style();
         let prev_indent = self.indent;
         let prev_align = self.align;
@@ -657,7 +1315,11 @@ impl Layout {
             "code" | "kbd" | "tt" => { st.kind = FaceKind::Mono; st.size = (st.size * 0.92).max(10.0); st.bg = Some(CODE_BG); }
             "pre" => { st.kind = FaceKind::Mono; st.size = 10.8; self.pre_depth += 1; self.indent += 10.0; }
             "blockquote" => { st.color = MUTED_COLOR; self.quote_depth += 1; self.indent += 18.0; }
-            "ul" | "ol" => { self.indent += 18.0; }
+            "ul" | "ol" => {
+                if css.pad[3] != Some(0.0) {
+                    self.indent += 18.0;
+                }
+            }
             "a" => {
                 if let Some(href) = href_val {
                     st.color = LINK_COLOR;
@@ -666,52 +1328,349 @@ impl Layout {
             }
             _ => {}
         }
-        if let Some(css) = style_val {
-            apply_inline_css(&css, &mut st, &mut self.align);
+        if self.dashboard {
+            apply_css_to_style(&css, &mut st, &mut self.align, !is_block, inline_css.align.is_some());
+        } else if let Some(inline) = &style_val {
+            apply_inline_css(inline, &mut st, &mut self.align);
         }
         if st.href.is_some() {
             st.color = LINK_COLOR;
         }
+        // Empty inline elements with explicit dimensions (e.g. legend swatch `<i>`) render as boxes on close.
+        let inline_box = if !is_block {
+            if let (Some(CssLen::Px(w)), Some(h)) = (css.width, css.height) {
+                if w > 0.0 && h > 0.0 && (css.bg.is_some() || css.border.is_some()) {
+                    Some(InlineBox {
+                        w: w.min(48.0),
+                        h: h.min(48.0),
+                        bg: css.bg,
+                        border: css.border,
+                        radii: css.radii.unwrap_or([0.0; 4]),
+                        margin_r: css.margin[1].unwrap_or(0.0).min(24.0),
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         self.styles.push(st);
-        self.tag_stack.push((name.to_string(), prev_indent, prev_align));
+        self.tag_stack.push(TagFrame {
+            name: name.to_string(),
+            classes,
+            is_block,
+            prev_indent,
+            prev_align,
+            has_content: false,
+            inline_box,
+            margin_bottom,
+            kind,
+        });
     }
 
     fn close_tag(&mut self, name: &str) {
-        let Some(pos) = self.tag_stack.iter().rposition(|(t, _, _)| t == name) else { return };
+        let Some(pos) = self.tag_stack.iter().rposition(|f| f.name == name) else { return };
         while self.tag_stack.len() > pos {
-            let (t, prev_indent, prev_align) = self.tag_stack.pop().unwrap();
-            let is_block = matches!(
-                t.as_str(),
-                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "div" | "section" | "article" | "header" | "footer" | "main"
-                    | "nav" | "blockquote" | "pre" | "ul" | "ol" | "li" | "table" | "tr" | "figure" | "figcaption"
-            );
-            if is_block {
+            let frame = self.tag_stack.pop().unwrap();
+            if self.table.is_some() {
+                if !frame.has_content {
+                    if let Some(ib) = frame.inline_box {
+                        if let Some(tbl) = &mut self.table {
+                            if let Some(cell) = &mut tbl.cur_cell {
+                                if let Some(bg) = ib.bg {
+                                    cell.bar = Some((ib.w, ib.h, bg, ib.radii));
+                                }
+                            }
+                        }
+                    }
+                }
+                if frame.name == "th" || frame.name == "td" {
+                    if let Some(tbl) = &mut self.table {
+                        if let Some(mut cell) = tbl.cur_cell.take() {
+                            cell.spans = std::mem::take(&mut self.line);
+                            if let Some(row) = tbl.rows.last_mut() {
+                                row.push(cell);
+                            }
+                        }
+                    }
+                } else if frame.name == "table" {
+                    if let Some(mut tbl) = self.table.take() {
+                        if let Some(mut cell) = tbl.cur_cell.take() {
+                            cell.spans = std::mem::take(&mut self.line);
+                            if let Some(row) = tbl.rows.last_mut() {
+                                row.push(cell);
+                            }
+                        }
+                        self.render_table(tbl);
+                    }
+                }
+                self.indent = frame.prev_indent;
+                self.align = frame.prev_align;
+                if self.styles.len() > 1 {
+                    self.styles.pop();
+                }
+                continue;
+            }
+
+            if !frame.has_content {
+                if let Some(ib) = frame.inline_box {
+                    let style = self.cur_style();
+                    self.line.push(Span { text: String::new(), style, inline_box: Some(ib) });
+                    for f in &mut self.tag_stack {
+                        f.has_content = true;
+                    }
+                }
+            }
+            if frame.is_block {
                 self.flush_line(false);
             }
-            match t.as_str() {
-                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => self.add_gap(4.0),
-                "p" | "blockquote" | "pre" | "table" => self.add_gap(6.0),
-                "ul" | "ol" => {
-                    self.list_stack.pop();
-                    self.add_gap(4.0);
-                }
-                _ => {}
+            if frame.name == "ul" || frame.name == "ol" {
+                self.list_stack.pop();
             }
-            if t == "pre" {
+            if frame.name == "pre" {
                 self.pre_depth = self.pre_depth.saturating_sub(1);
             }
-            if t == "blockquote" {
+            if frame.name == "blockquote" {
                 self.quote_depth = self.quote_depth.saturating_sub(1);
             }
-            self.indent = prev_indent;
-            self.align = prev_align;
+            self.indent = frame.prev_indent;
+            self.align = frame.prev_align;
             if self.styles.len() > 1 {
                 self.styles.pop();
+            }
+
+            match frame.kind {
+                FrameKind::Normal => {
+                    if frame.is_block {
+                        self.flush_pending_heading();
+                    }
+                    if let Some(mb) = frame.margin_bottom {
+                        self.add_gap(mb);
+                    }
+                }
+                FrameKind::Heading { saved, margin_bottom } => {
+                    let buf = self.end_buf(saved);
+                    if Self::buf_height(&buf) > 0.0 || !buf.anchors.is_empty() {
+                        self.pending_heading = Some((buf, 0.0, margin_bottom));
+                    }
+                }
+                FrameKind::HeadingFollow { saved, heading, gap, margin_bottom } => {
+                    let p_buf = self.end_buf(saved);
+                    let h_h = Self::buf_height(&heading);
+                    let p_h = Self::buf_height(&p_buf);
+                    if p_buf.pages.len() == 1 && p_h <= 42.0 && h_h + gap + p_h <= PAGE_H as f32 - 2.0 * MARGIN_Y {
+                        self.ensure_page(h_h + gap + p_h);
+                    } else {
+                        self.ensure_page(h_h + 36.0);
+                    }
+                    self.commit_buffered(heading, 0.0, 0.0, None, [0.0; 4]);
+                    self.add_gap(gap);
+                    self.commit_buffered(p_buf, 0.0, 0.0, None, [0.0; 4]);
+                    self.add_gap(margin_bottom);
+                }
+                FrameKind::Card { saved, box_w, bg, border, radii, pad } => {
+                    let buf = self.end_buf(saved);
+                    self.commit_buffered(buf, 0.0, 0.0, Some((box_w, None, bg, border, radii)), pad);
+                    if let Some(mb) = frame.margin_bottom {
+                        self.add_gap(mb);
+                    }
+                }
+                FrameKind::Grid { cols, gap, col_w, items } => {
+                    if cols > 1 {
+                        let mut iter = items.into_iter();
+                        loop {
+                            let row: Vec<GridCell> = iter.by_ref().take(cols).collect();
+                            if row.is_empty() {
+                                break;
+                            }
+                            let row_h = row
+                                .iter()
+                                .map(|c| c.pad[0] + Self::buf_height(&c.buf) + c.pad[2])
+                                .fold(0.0f32, f32::max);
+                            self.ensure_page(row_h);
+                            let row_y = self.y;
+                            for (ci, c) in row.into_iter().enumerate() {
+                                let dx = ci as f32 * (col_w + gap);
+                                self.y = row_y;
+                                self.commit_buffered(c.buf, dx, 0.0, Some((col_w, Some(row_h), c.bg, c.border, c.radii)), c.pad);
+                            }
+                            self.y = row_y + row_h + gap;
+                        }
+                        if self.y > MARGIN_Y + gap {
+                            self.y -= gap;
+                        }
+                    }
+                    if let Some(mb) = frame.margin_bottom {
+                        self.add_gap(mb);
+                    }
+                }
+                FrameKind::GridItem { saved, bg, border, radii, pad } => {
+                    let buf = self.end_buf(saved);
+                    if let Some(FrameKind::Grid { items, .. }) = self.tag_stack.last_mut().map(|f| &mut f.kind) {
+                        items.push(GridCell { buf, bg, border, radii, pad });
+                    }
+                }
+                FrameKind::Flex { gap, avail_w, items } => {
+                    let total_w: f32 = items.iter().map(|(_, w)| *w).sum::<f32>() + gap * items.len().saturating_sub(1) as f32;
+                    let all_one_page = items.iter().all(|(b, _)| b.pages.len() == 1);
+                    if items.len() >= 2 && all_one_page && total_w <= avail_w + 1.0 {
+                        let max_h = items.iter().map(|(b, _)| Self::buf_height(b)).fold(0.0f32, f32::max);
+                        self.ensure_page(max_h);
+                        let row_y = self.y;
+                        let mut dx = 0.0;
+                        for (b, w) in items {
+                            let h = Self::buf_height(&b);
+                            self.y = row_y + (max_h - h) * 0.5;
+                            self.commit_buffered(b, dx, -1.0, None, [0.0; 4]);
+                            dx += w + gap;
+                        }
+                        self.y = row_y + max_h;
+                    } else {
+                        for (b, _) in items {
+                            self.commit_buffered(b, 0.0, 0.0, None, [0.0; 4]);
+                        }
+                    }
+                    if let Some(mb) = frame.margin_bottom {
+                        self.add_gap(mb);
+                    }
+                }
+                FrameKind::FlexItem { saved, width } => {
+                    let buf = self.end_buf(saved);
+                    if let Some(FrameKind::Flex { items, .. }) = self.tag_stack.last_mut().map(|f| &mut f.kind) {
+                        items.push((buf, width));
+                    }
+                }
+                FrameKind::Table => {
+                    if let Some(mb) = frame.margin_bottom {
+                        self.add_gap(mb);
+                    }
+                }
             }
         }
     }
 
-    fn render_svg(&mut self, svg_attrs: &str, body: &str) {
+    fn render_table(&mut self, tbl: TableState) {
+        let rows: Vec<Vec<TableCell>> = tbl.rows.into_iter().filter(|r| !r.is_empty()).collect();
+        let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+        if ncols == 0 {
+            return;
+        }
+        let avail = self.avail_w();
+        let mut nat_w = vec![0.0f32; ncols];
+        let mut is_pct100 = vec![false; ncols];
+        for row in &rows {
+            for (ci, cell) in row.iter().enumerate() {
+                if cell.width_pct.is_some_and(|p| p >= 99.0) {
+                    is_pct100[ci] = true;
+                }
+                let text_w: f32 = cell.spans.iter().map(|sp| self.text_width(sp.style.kind, &sp.text, sp.style.size)).sum();
+                let w = text_w + cell.pad[1] + cell.pad[3];
+                if w > nat_w[ci] {
+                    nat_w[ci] = w;
+                }
+            }
+        }
+        let fixed_sum: f32 = (0..ncols).filter(|&c| !is_pct100[c]).map(|c| nat_w[c]).sum();
+        let pct_count = is_pct100.iter().filter(|&&b| b).count();
+        let mut col_w = vec![0.0f32; ncols];
+        if pct_count > 0 {
+            let scale = if fixed_sum + 60.0 * pct_count as f32 > avail {
+                ((avail - 60.0 * pct_count as f32) / fixed_sum.max(1.0)).clamp(0.25, 1.0)
+            } else {
+                1.0
+            };
+            let used_fixed = fixed_sum * scale;
+            let bar_w = ((avail - used_fixed) / pct_count as f32).max(40.0);
+            for c in 0..ncols {
+                col_w[c] = if is_pct100[c] { bar_w } else { nat_w[c] * scale };
+            }
+        } else if fixed_sum > avail && fixed_sum > 0.0 {
+            let scale = avail / fixed_sum;
+            for c in 0..ncols {
+                col_w[c] = (nat_w[c] * scale).max(24.0);
+            }
+        } else {
+            col_w = nat_w;
+        }
+
+        for row in rows {
+            let mut row_h = 0.0f32;
+            let mut row_texts: Vec<(Vec<Span>, f32, f32)> = Vec::with_capacity(row.len());
+            for (ci, cell) in row.iter().enumerate() {
+                let max_sz = cell.spans.iter().map(|s| s.style.size).fold(BODY_SIZE, f32::max);
+                let text_h = if cell.spans.iter().any(|s| !s.text.trim().is_empty()) { max_sz * 1.35 } else { 0.0 };
+                let bar_h = cell.bar.as_ref().map(|b| b.1).unwrap_or(0.0);
+                let ch = cell.pad[0] + text_h.max(bar_h) + cell.pad[2];
+                if ch > row_h {
+                    row_h = ch;
+                }
+                let tw: f32 = cell.spans.iter().map(|sp| self.text_width(sp.style.kind, &sp.text, sp.style.size)).sum();
+                row_texts.push((cell.spans.clone(), tw, max_sz));
+                let _ = ci;
+            }
+            row_h = row_h.max(14.0);
+            self.ensure_page(row_h);
+            let top = self.y;
+            let mut cx = self.start_x();
+            for (ci, cell) in row.into_iter().enumerate() {
+                let cw = col_w[ci];
+                let inner_w = (cw - cell.pad[1] - cell.pad[3]).max(4.0);
+                if let Some((pct, bh, bg, radii)) = cell.bar {
+                    if pct > 0.0 {
+                        let bw = (inner_w * (pct.clamp(0.0, 100.0) / 100.0)).max(1.5);
+                        let by = top + ((row_h - bh) * 0.5).max(0.0);
+                        if let Some(path) = rounded_rect_path(cx + cell.pad[3], by, bw, bh, radii) {
+                            let b = path.bounds();
+                            self.pages.last_mut().unwrap().items.push(Item::Path {
+                                path,
+                                bounds: [b.left(), b.top(), b.right(), b.bottom()],
+                                fill: Some(bg),
+                                stroke: None,
+                            });
+                        }
+                    }
+                }
+                let (spans, tw, max_sz) = &row_texts[ci];
+                let mut tx = match cell.align {
+                    Align::Left => cx + cell.pad[3],
+                    Align::Center => cx + cell.pad[3] + ((inner_w - *tw) * 0.5).max(0.0),
+                    Align::Right => cx + cell.pad[3] + (inner_w - *tw).max(0.0),
+                };
+                let baseline = top + cell.pad[0] + max_sz * 1.02;
+                let text_top = top + cell.pad[0];
+                let text_bot = text_top + max_sz * 1.24;
+                for sp in spans {
+                    if sp.text.is_empty() {
+                        continue;
+                    }
+                    let sw = self.text_width(sp.style.kind, &sp.text, sp.style.size);
+                    let mut gx = tx;
+                    let mut glyphs = Vec::with_capacity(sp.text.len());
+                    for ch in sp.text.chars() {
+                        let adv = self.char_adv(sp.style.kind, ch, sp.style.size);
+                        glyphs.push(Glyph { ch, r: [gx, baseline - sp.style.size * 0.85, gx + adv, baseline + sp.style.size * 0.25] });
+                        gx += adv;
+                    }
+                    let pg = self.pages.last_mut().unwrap();
+                    pg.glyphs.extend(glyphs);
+                    if let Some(href) = &sp.style.href {
+                        if let Some(target) = parse_href(href) {
+                            pg.links.push(PageLink { rect: [tx, text_top, tx + sw, text_bot], target });
+                        }
+                    }
+                    pg.items.push(Item::Text { x: tx, baseline, top: text_top, bottom: text_bot, width: sw, text: sp.text.clone(), style: sp.style.clone() });
+                    tx += sw;
+                }
+                cx += cw;
+            }
+            self.y += row_h;
+        }
+    }
+
+    fn render_svg(&mut self, svg_attrs: &str, svg_classes: &[String], css_w: Option<f32>, body: &str) -> f32 {
         self.flush_line(false);
         self.add_gap(6.0);
         let attrs = parse_attrs(svg_attrs);
@@ -724,7 +1683,7 @@ impl Layout {
             let nums: Vec<f32> = v.split(|c: char| c.is_whitespace() || c == ',').filter_map(|x| x.parse::<f32>().ok()).collect();
             (nums.len() >= 4 && nums[2] > 0.0 && nums[3] > 0.0).then(|| (nums[0], nums[1], nums[2], nums[3]))
         });
-        let w_attr = attr("width").and_then(parse_len);
+        let w_attr = attr("width").and_then(parse_len).or(css_w);
         let h_attr = attr("height").and_then(parse_len);
         let (vb_x, vb_y, vb_w, vb_h) = vb.unwrap_or((0.0, 0.0, w_attr.unwrap_or(300.0).max(1.0), h_attr.unwrap_or(160.0).max(1.0)));
         let avail_w = (self.max_x() - self.start_x()).max(60.0);
@@ -736,14 +1695,28 @@ impl Layout {
         let oy = self.y - vb_y * sc;
         let xf = Transform::from_row(sc, 0.0, 0.0, sc, ox, oy);
 
+        let text_css = self.resolve_css("text", &[], Some(("svg", svg_classes)));
+        let base_font_sz = text_css.font_size_raw.unwrap_or(12.0).clamp(4.0, 72.0);
+
         #[derive(Clone)]
         struct SvgPaint {
             fill: Option<u32>,
             stroke: Option<u32>,
             sw: f32,
             font_sz: f32,
+            xf: Transform,
+            dash: Option<Vec<f32>>,
+            dash_off: f32,
         }
-        let mut stack = vec![SvgPaint { fill: Some(0x000000), stroke: None, sw: 1.0, font_sz: 12.0 }];
+        let mut stack = vec![SvgPaint {
+            fill: Some(0x000000),
+            stroke: None,
+            sw: 1.0,
+            font_sz: base_font_sz,
+            xf: Transform::identity(),
+            dash: None,
+            dash_off: 0.0,
+        }];
         let mut items_out: Vec<Item> = Vec::new();
         let mut glyphs_out: Vec<Glyph> = Vec::new();
         let mut i = 0;
@@ -781,6 +1754,15 @@ impl Layout {
             }
             if let Some(sw) = ea_get("stroke-width").and_then(parse_len) {
                 st.sw = sw.max(0.25);
+            }
+            if let Some(da) = ea_get("stroke-dasharray") {
+                st.dash = parse_svg_dasharray(da);
+            }
+            if let Some(off) = ea_get("stroke-dashoffset").and_then(parse_len) {
+                st.dash_off = off;
+            }
+            if let Some(tr) = ea_get("transform") {
+                st.xf = st.xf.pre_concat(parse_svg_transform(tr));
             }
             if let Some(fs) = ea_get("font-size").and_then(parse_len) {
                 st.font_sz = fs.clamp(4.0, 72.0);
@@ -881,12 +1863,14 @@ impl Layout {
                 }
                 _ => {}
             }
-            if let Some(path) = pb.finish().and_then(|p| p.transform(xf)) {
+            let full_xf = xf.pre_concat(st.xf);
+            if let Some(path) = pb.finish().and_then(|p| p.transform(full_xf)) {
                 let b = path.bounds();
                 let pad = st.sw * sc;
                 let bounds = [b.left() - pad, b.top() - pad, b.right() + pad, b.bottom() + pad];
                 let fill = if tag == "line" || tag == "polyline" { None } else { st.fill };
-                let stroke = st.stroke.map(|c| (c, st.sw * sc));
+                let dash = st.dash.as_ref().map(|arr| (arr.iter().map(|&v| v * sc).collect(), st.dash_off * sc));
+                let stroke = st.stroke.map(|c| (c, st.sw * sc, dash));
                 if fill.is_some() || stroke.is_some() {
                     items_out.push(Item::Path { path, bounds, fill, stroke });
                 }
@@ -896,7 +1880,161 @@ impl Layout {
         pg.items.extend(items_out);
         pg.glyphs.extend(glyphs_out);
         self.y += target_h + 6.0;
+        target_w
     }
+
+    fn resolve_css(&self, tag: &str, classes: &[String], extra_parent: Option<(&str, &[String])>) -> CssDecl {
+        let mut matched: Vec<((u16, u16), usize, &CssDecl)> = Vec::new();
+        for (idx, rule) in self.css_rules.iter().enumerate() {
+            if matches_rule(&rule.parts, tag, classes, &self.tag_stack, extra_parent) {
+                matched.push((rule.spec, idx, &rule.decl));
+            }
+        }
+        matched.sort_by_key(|&(spec, idx, _)| (spec, idx));
+        let mut out = CssDecl::default();
+        for (_, _, decl) in matched {
+            out.merge(decl);
+        }
+        out
+    }
+}
+
+fn matches_part(part: &SelPart, tag: &str, classes: &[String]) -> bool {
+    match part {
+        SelPart::Tag(t) => t == tag,
+        SelPart::Class(c) => classes.iter().any(|x| x == c),
+    }
+}
+
+fn matches_rule(parts: &[SelPart], tag: &str, classes: &[String], stack: &[TagFrame], extra_parent: Option<(&str, &[String])>) -> bool {
+    let Some(last) = parts.last() else { return false };
+    if !matches_part(last, tag, classes) {
+        return false;
+    }
+    let mut pi = parts.len() - 1;
+    if pi == 0 {
+        return true;
+    }
+    if let Some((pt, pc)) = extra_parent {
+        if matches_part(&parts[pi - 1], pt, pc) {
+            pi -= 1;
+            if pi == 0 {
+                return true;
+            }
+        }
+    }
+    for frame in stack.iter().rev() {
+        if matches_part(&parts[pi - 1], &frame.name, &frame.classes) {
+            pi -= 1;
+            if pi == 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) -> Option<Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let max_r = (w * 0.5).min(h * 0.5);
+    let [tl, tr, br, bl] = radii.map(|r| r.clamp(0.0, max_r));
+    let mut pb = PathBuilder::new();
+    if tl <= 0.1 && tr <= 0.1 && br <= 0.1 && bl <= 0.1 {
+        if let Some(r) = SkRect::from_xywh(x, y, w, h) {
+            pb.push_rect(r);
+        }
+        return pb.finish();
+    }
+    pb.move_to(x + tl, y);
+    pb.line_to(x + w - tr, y);
+    if tr > 0.1 { pb.quad_to(x + w, y, x + w, y + tr); }
+    pb.line_to(x + w, y + h - br);
+    if br > 0.1 { pb.quad_to(x + w, y + h, x + w - br, y + h); }
+    pb.line_to(x + bl, y + h);
+    if bl > 0.1 { pb.quad_to(x, y + h, x, y + h - bl); }
+    pb.line_to(x, y + tl);
+    if tl > 0.1 { pb.quad_to(x, y, x + tl, y); }
+    pb.close();
+    pb.finish()
+}
+
+fn shift_page_items(pg: &mut HtmlPage, dx: f32, dy: f32) {
+    if dx == 0.0 && dy == 0.0 {
+        return;
+    }
+    let xf = Transform::from_translate(dx, dy);
+    for item in &mut pg.items {
+        match item {
+            Item::Rect { r, .. } => {
+                r[0] += dx; r[1] += dy; r[2] += dx; r[3] += dy;
+            }
+            Item::Path { path, bounds, .. } => {
+                if let Some(p) = path.clone().transform(xf) {
+                    *path = p;
+                }
+                bounds[0] += dx; bounds[1] += dy; bounds[2] += dx; bounds[3] += dy;
+            }
+            Item::Text { x, baseline, top, bottom, .. } => {
+                *x += dx; *baseline += dy; *top += dy; *bottom += dy;
+            }
+        }
+    }
+    for g in &mut pg.glyphs {
+        g.r[0] += dx; g.r[1] += dy; g.r[2] += dx; g.r[3] += dy;
+    }
+    for l in &mut pg.links {
+        l.rect[0] += dx; l.rect[1] += dy; l.rect[2] += dx; l.rect[3] += dy;
+    }
+}
+
+fn parse_svg_transform(s: &str) -> Transform {
+    let mut xf = Transform::identity();
+    let mut rest = s.trim();
+    while !rest.is_empty() {
+        let Some(lp) = rest.find('(') else { break };
+        let Some(rp) = rest[lp + 1..].find(')') else { break };
+        let op = rest[..lp].trim().to_ascii_lowercase();
+        let args: Vec<f32> = rest[lp + 1..lp + 1 + rp]
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter_map(|x| x.parse::<f32>().ok())
+            .collect();
+        let t = match (op.as_str(), args.as_slice()) {
+            ("rotate", [deg]) => Transform::from_rotate(*deg),
+            ("rotate", [deg, cx, cy, ..]) => Transform::from_rotate_at(*deg, *cx, *cy),
+            ("translate", [tx]) => Transform::from_translate(*tx, 0.0),
+            ("translate", [tx, ty, ..]) => Transform::from_translate(*tx, *ty),
+            ("scale", [sx]) => Transform::from_scale(*sx, *sx),
+            ("scale", [sx, sy, ..]) => Transform::from_scale(*sx, *sy),
+            _ => Transform::identity(),
+        };
+        xf = xf.pre_concat(t);
+        rest = rest[lp + 1 + rp + 1..].trim_start();
+    }
+    xf
+}
+
+fn parse_svg_dasharray(s: &str) -> Option<Vec<f32>> {
+    if s.trim().eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let mut nums: Vec<f32> = s
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter_map(|x| x.parse::<f32>().ok())
+        .filter(|x| x.is_finite() && *x >= 0.0)
+        .collect();
+    if nums.is_empty() {
+        return None;
+    }
+    if nums.len() % 2 == 1 {
+        let copy = nums.clone();
+        nums.extend(copy);
+    }
+    if nums.iter().all(|&v| v == 0.0) {
+        return None;
+    }
+    Some(nums)
 }
 
 fn strip_tags(s: &str) -> String {
@@ -1082,6 +2220,281 @@ fn parse_attrs(mut s: &str) -> Vec<(String, String)> {
     out
 }
 
+fn parse_stylesheet(css: &str) -> Vec<CssRule> {
+    // Strip /* ... */ comments safely before scanning rules.
+    let mut clean = String::with_capacity(css.len());
+    let mut i = 0;
+    while i < css.len() {
+        if css[i..].starts_with("/*") {
+            match css[i + 2..].find("*/") {
+                Some(end) => {
+                    i += 2 + end + 2;
+                    clean.push(' ');
+                }
+                None => break,
+            }
+        } else {
+            let ch = css[i..].chars().next().unwrap();
+            clean.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    let mut rules = Vec::new();
+    let b = clean.as_bytes();
+    let mut p = 0;
+    while p < b.len() {
+        while p < b.len() && (b[p].is_ascii_whitespace() || b[p] == b';' || b[p] == b'}') {
+            p += 1;
+        }
+        if p >= b.len() {
+            break;
+        }
+        if b[p] == b'@' {
+            // Skip @media/@keyframes/@import safely by balancing braces or stopping at `;`.
+            let mut depth = 0usize;
+            let mut quote: Option<u8> = None;
+            while p < b.len() {
+                let c = b[p];
+                p += 1;
+                match quote {
+                    Some(q) if c == q => quote = None,
+                    Some(_) => {}
+                    None if c == b'"' || c == b'\'' => quote = Some(c),
+                    None if c == b'{' => depth += 1,
+                    None if c == b'}' => {
+                        if depth <= 1 {
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    None if c == b';' && depth == 0 => break,
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        let sel_start = p;
+        let mut quote: Option<u8> = None;
+        while p < b.len() {
+            let c = b[p];
+            match quote {
+                Some(q) if c == q => quote = None,
+                Some(_) => {}
+                None if c == b'"' || c == b'\'' => quote = Some(c),
+                None if c == b'{' => break,
+                _ => {}
+            }
+            p += 1;
+        }
+        if p >= b.len() {
+            break;
+        }
+        let sel_str = &clean[sel_start..p];
+        p += 1; // skip '{'
+        let decl_start = p;
+        let mut depth = 1usize;
+        let mut quote: Option<u8> = None;
+        while p < b.len() && depth > 0 {
+            let c = b[p];
+            match quote {
+                Some(q) if c == q => quote = None,
+                Some(_) => {}
+                None if c == b'"' || c == b'\'' => quote = Some(c),
+                None if c == b'{' => depth += 1,
+                None if c == b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            p += 1;
+        }
+        let decl_str = &clean[decl_start..p];
+        if p < b.len() && b[p] == b'}' {
+            p += 1;
+        }
+        let decl = parse_css_decls(decl_str);
+        if decl.is_empty() {
+            continue;
+        }
+        for alt in sel_str.split(',') {
+            if let Some((parts, spec)) = parse_simple_selector(alt) {
+                rules.push(CssRule { parts, spec, decl: decl.clone() });
+            }
+        }
+    }
+    rules
+}
+
+fn parse_simple_selector(sel: &str) -> Option<(Vec<SelPart>, (u16, u16))> {
+    let mut parts = Vec::new();
+    let mut classes = 0u16;
+    let mut tags = 0u16;
+    for tok in sel.split_whitespace() {
+        let valid_ident = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
+        if let Some(cls) = tok.strip_prefix('.') {
+            if !valid_ident(cls) {
+                return None;
+            }
+            parts.push(SelPart::Class(cls.to_ascii_lowercase()));
+            classes = classes.saturating_add(1);
+        } else {
+            if !valid_ident(tok) {
+                return None;
+            }
+            parts.push(SelPart::Tag(tok.to_ascii_lowercase()));
+            tags = tags.saturating_add(1);
+        }
+    }
+    if parts.is_empty() { None } else { Some((parts, (classes, tags))) }
+}
+
+fn parse_css_len(s: &str) -> Option<f32> {
+    let t = s.trim().to_ascii_lowercase();
+    if t == "0" {
+        return Some(0.0);
+    }
+    if let Some(n) = t.strip_suffix("px").and_then(|x| x.trim().parse::<f32>().ok()) {
+        return Some(n);
+    }
+    if let Some(n) = t.strip_suffix("pt").and_then(|x| x.trim().parse::<f32>().ok()) {
+        return Some(n);
+    }
+    None
+}
+
+fn parse_four_lens(v: &str) -> Option<[f32; 4]> {
+    let vals: Vec<f32> = v.split_whitespace().filter_map(parse_css_len).collect();
+    match vals.as_slice() {
+        [a] => Some([*a, *a, *a, *a]),
+        [a, b] => Some([*a, *b, *a, *b]),
+        [a, b, c] => Some([*a, *b, *c, *b]),
+        [a, b, c, d, ..] => Some([*a, *b, *c, *d]),
+        _ => None,
+    }
+}
+
+fn parse_css_decls(css: &str) -> CssDecl {
+    let mut d = CssDecl::default();
+    for decl in css.split(';') {
+        let Some((k, v)) = decl.split_once(':') else { continue };
+        let k = k.trim().to_ascii_lowercase();
+        let v = v.trim();
+        match k.as_str() {
+            "color" => if let Some(c) = parse_css_color(v) { d.color = Some(c); }
+            "background" | "background-color" => if let Some(c) = parse_css_color(v) { d.bg = Some(c); }
+            "font-weight" => {
+                if v.eq_ignore_ascii_case("bold") || v.parse::<u32>().is_ok_and(|w| w >= 600) {
+                    d.bold = Some(true);
+                } else if v.eq_ignore_ascii_case("normal") || v.parse::<u32>().is_ok_and(|w| w < 600) {
+                    d.bold = Some(false);
+                }
+            }
+            "font-style" => if v.eq_ignore_ascii_case("italic") { d.italic = Some(true); }
+            "text-decoration" => {
+                let vl = v.to_ascii_lowercase();
+                if vl.contains("underline") { d.underline = Some(true); }
+                if vl.contains("line-through") { d.strike = Some(true); }
+            }
+            "font-size" => {
+                let vl = v.to_ascii_lowercase();
+                if let Some(px) = vl.strip_suffix("px").and_then(|n| n.trim().parse::<f32>().ok()) {
+                    d.font_size_pt = Some((px * 0.75).clamp(7.0, 48.0));
+                    d.font_size_raw = Some(px.clamp(4.0, 72.0));
+                } else if let Some(pt) = vl.strip_suffix("pt").and_then(|n| n.trim().parse::<f32>().ok()) {
+                    d.font_size_pt = Some(pt.clamp(7.0, 48.0));
+                    d.font_size_raw = Some(pt.clamp(4.0, 72.0));
+                }
+            }
+            "text-align" => match v.to_ascii_lowercase().as_str() {
+                "center" => d.align = Some(Align::Center),
+                "right" => d.align = Some(Align::Right),
+                "left" => d.align = Some(Align::Left),
+                _ => {}
+            },
+            "display" => match v.to_ascii_lowercase().as_str() {
+                "block" => d.display = Some(Display::Block),
+                "inline-block" => d.display = Some(Display::InlineBlock),
+                "flex" => d.display = Some(Display::Flex),
+                "grid" => d.display = Some(Display::Grid),
+                _ => {}
+            },
+            "list-style" | "list-style-type" => if v.eq_ignore_ascii_case("none") { d.list_none = Some(true); }
+            "white-space" => if v.eq_ignore_ascii_case("nowrap") { d.nowrap = Some(true); }
+            "border" => {
+                let parts: Vec<&str> = v.split_whitespace().collect();
+                if parts.iter().any(|p| p.eq_ignore_ascii_case("solid")) {
+                    let w = parts.iter().find_map(|p| parse_css_len(p)).unwrap_or(1.0).max(0.5);
+                    if let Some(c) = parts.iter().rev().find_map(|p| parse_css_color(p)) {
+                        d.border = Some((c, w));
+                    }
+                }
+            }
+            "border-radius" => if let Some(r) = parse_four_lens(v) { d.radii = Some(r); }
+            "padding" => if let Some(p) = parse_four_lens(v) { d.pad = p.map(Some); }
+            "padding-top" => if let Some(n) = parse_css_len(v) { d.pad[0] = Some(n); }
+            "padding-right" => if let Some(n) = parse_css_len(v) { d.pad[1] = Some(n); }
+            "padding-bottom" => if let Some(n) = parse_css_len(v) { d.pad[2] = Some(n); }
+            "padding-left" => if let Some(n) = parse_css_len(v) { d.pad[3] = Some(n); }
+            "margin" => if let Some(m) = parse_four_lens(v) { d.margin = m.map(Some); }
+            "margin-top" => if let Some(n) = parse_css_len(v) { d.margin[0] = Some(n); }
+            "margin-right" => if let Some(n) = parse_css_len(v) { d.margin[1] = Some(n); }
+            "margin-bottom" => if let Some(n) = parse_css_len(v) { d.margin[2] = Some(n); }
+            "margin-left" => if let Some(n) = parse_css_len(v) { d.margin[3] = Some(n); }
+            "width" => {
+                let vl = v.to_ascii_lowercase();
+                if let Some(pct) = vl.strip_suffix('%').and_then(|n| n.trim().parse::<f32>().ok()) {
+                    d.width = Some(CssLen::Pct(pct));
+                } else if let Some(px) = parse_css_len(v) {
+                    d.width = Some(CssLen::Px(px));
+                }
+            }
+            "height" => if let Some(h) = parse_css_len(v) { d.height = Some(h); }
+            "gap" => if let Some(g) = parse_css_len(v) { d.gap = Some(g); }
+            "grid-template-columns" => {
+                let vl = v.to_ascii_lowercase();
+                if vl.starts_with("repeat(auto-fit") || vl.starts_with("repeat(auto-fill") {
+                    if let Some(idx) = vl.find("minmax(") {
+                        let rest = &vl[idx + 7..];
+                        let end = rest.find(|c: char| c == ',' || c == ')').unwrap_or(rest.len());
+                        if let Some(n) = parse_css_len(&rest[..end]).filter(|&n| n >= 60.0) {
+                            d.grid_min_col = Some(n);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    d
+}
+
+fn apply_css_to_style(d: &CssDecl, st: &mut Style, align: &mut Align, allow_bg: bool, allow_align: bool) {
+    if let Some(c) = d.color {
+        let sum = ((c >> 16) & 0xFF) + ((c >> 8) & 0xFF) + (c & 0xFF);
+        // Ignore very light text colors (intended for dark backgrounds we don't paint) on a white page.
+        if !(sum > 540 && st.bg.is_none() && d.bg.is_none()) {
+            st.color = c;
+        }
+    }
+    if allow_bg {
+        if let Some(bg) = d.bg { st.bg = Some(bg); }
+    }
+    if let Some(b) = d.bold {
+        st.kind = if b { FaceKind::Bold } else if st.kind == FaceKind::Bold { FaceKind::Reg } else { st.kind };
+    }
+    if d.italic == Some(true) && st.kind != FaceKind::Bold { st.kind = FaceKind::Italic; }
+    if d.underline == Some(true) { st.underline = true; }
+    if d.strike == Some(true) { st.strike = true; }
+    if let Some(sz) = d.font_size_pt { st.size = sz; }
+    if allow_align {
+        if let Some(al) = d.align { *align = al; }
+    }
+}
+
 fn apply_inline_css(css: &str, st: &mut Style, align: &mut Align) {
     for decl in css.split(';') {
         let Some((k, v)) = decl.split_once(':') else { continue };
@@ -1258,5 +2671,145 @@ mod tests {
         let red_px = pm.pixels().iter().filter(|p| p.red() > 180 && p.blue() < 80).count();
         assert!(blue_px > 50 && red_px > 10, "expected svg rect & polyline pixels, got blue={blue_px}, red={red_px}");
         assert!(!text::find(&doc.extract_text(0), "sales").is_empty());
+    }
+
+    #[test]
+    fn rotated_dashed_pie_slices_start_at_twelve_and_scale_once_at_two_zooms() {
+        // 25% black slice from 12 to 3 o'clock, 75% light-grey slice from 3 to 12 o'clock.
+        let circ = 2.0 * std::f32::consts::PI * 25.0;
+        let q1 = circ * 0.25;
+        let q3 = circ * 0.75;
+        let html = format!(
+            r#"<title>Zwake metrics</title><style>.pie{{display:flex;gap:16px;align-items:center}}.pie svg{{width:160px}}</style>
+            <div class='pie'>
+                <svg viewBox='0 0 100 100'>
+                    <g transform='rotate(-90 50 50)'>
+                        <circle r='25' cx='50' cy='50' fill='none' stroke='#000000' stroke-width='50' stroke-dasharray='{q1:.3} {circ:.3}' stroke-dashoffset='0'/>
+                        <circle r='25' cx='50' cy='50' fill='none' stroke='#cccccc' stroke-width='50' stroke-dasharray='{q3:.3} {circ:.3}' stroke-dashoffset='-{q1:.3}'/>
+                    </g>
+                </svg>
+                <ul><li>Legend</li></ul>
+            </div>"#
+        );
+        let doc = HtmlDoc::from_str(&html);
+        for zoom in [1.0f64, 2.0f64] {
+            let w = (PAGE_W * zoom).ceil() as u32;
+            let h = (400.0 * zoom).ceil() as u32;
+            let pm = doc.render_region(0, zoom, 0, 0, w, h).unwrap();
+            let px = |x_pt: f32, y_pt: f32| {
+                let x = (x_pt * zoom as f32).round() as u32;
+                let y = (y_pt * zoom as f32).round() as u32;
+                pm.pixel(x, y).unwrap()
+            };
+            // SVG starts at (44, 42), 160x160 pt -> center at (124, 122).
+            let center = px(124.0, 122.0);
+            assert!(center.red() < 230, "center should not have a white hole at zoom {zoom}");
+            // Top-right quadrant (1:30 o'clock): black slice.
+            let tr = px(152.0, 94.0);
+            assert!(tr.red() < 30 && tr.green() < 30 && tr.blue() < 30, "top-right should be black at zoom {zoom}, got {tr:?}");
+            // Top-left quadrant (10:30 o'clock): light-grey slice, not black.
+            let tl = px(96.0, 94.0);
+            assert!(tl.red() > 160 && tl.red() < 230, "top-left should be grey at zoom {zoom}, got {tl:?}");
+            // Gap to the right of the 160px pie (at x=212, y=122) must stay white (no spillover).
+            let gap = px(212.0, 122.0);
+            assert_eq!((gap.red(), gap.green(), gap.blue()), (255, 255, 255), "pie spilled at zoom {zoom}");
+        }
+    }
+
+    #[test]
+    fn stylesheet_handles_broken_css_at_rules_and_metrics_widgets() {
+        let html = r#"<title>Zwake metrics</title><style>
+            /* unclosed comment? no, closed */
+            @media (max-width: 800px) { .tiles { display: block; } }
+            .tiles { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }
+            .tiles div, section { border: 1px solid #ccc; border-radius: 8px; padding: 12px; }
+            strong { display: block; font-size: 26px; }
+            ul { list-style: none; padding: 0; }
+            i { display: inline-block; width: 12px; height: 12px; border: 1px solid #000; margin-right: 6px; }
+            .bar { width: 100%; }
+            .bar b { display: block; height: 12px; background: #000; border-radius: 0 4px 4px 0; }
+            svg text { font-size: 11px; }
+            a:hover { color: red; }
+            input[type=range] { width: 999px; }
+            .broken { color: #123456;
+        </style>
+        <div class='tiles'>
+            <div><strong>42</strong>turns</div>
+            <div><strong>$1.00</strong>cost</div>
+            <div><strong>3</strong>users</div>
+        </div>
+        <section>
+            <h2>Bars</h2>
+            <ul><li><i style='background:#0000ff'></i>blue item</li></ul>
+            <table><tr><th>alpha</th><td class='bar'><b style='width:50%'></b></td><td>10 s</td></tr></table>
+        </section>"#;
+        let doc = HtmlDoc::from_str(html);
+        let g = doc.extract_text(0);
+        // `list-style: none` removes the bullet character.
+        assert!(!g.iter().any(|gl| gl.ch == '\u{2022}'), "bullet should be suppressed by list-style:none");
+        let pm = doc.render_region(0, 1.0, 0, 0, 640, 450).unwrap();
+        // Blue legend square `<i>` should render blue pixels.
+        let blue = pm.pixels().iter().filter(|p| p.blue() > 200 && p.red() < 40).count();
+        assert!(blue > 50, "expected blue swatch pixels, got {blue}");
+        // Tiles should be laid out across columns (3 tiles on same row -> "turns" and "cost" share y).
+        let turns_y = text::find(&g, "turns")[0][0][1];
+        let cost_y = text::find(&g, "cost")[0][0][1];
+        assert!((turns_y - cost_y).abs() < 2.0, "tiles should sit in the same row");
+
+        // Unclosed comment / broken CSS must not hang or panic.
+        let broken = HtmlDoc::from_str("<style>/* unterminated comment body{color:red}</style><p>Safe</p>");
+        assert!(!text::find(&broken.extract_text(0), "safe").is_empty());
+    }
+
+    #[test]
+    fn other_pages_ignore_page_styles_and_keep_code_readable() {
+        let html = r##"<title>Lecture</title>
+            <style>.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}.two div{border:1px solid #ccc}p{color:#ffffff}</style>
+            <div class="two"><div>left</div><div>right</div></div>
+            <table><tr><th>name</th><td>a very long cell that has to wrap inside the page and never run off its right edge, however many words the lecture puts into this one single table cell</td></tr></table>
+            <pre style="background:#111111;color:#ffffff">let x = 1;</pre>"##;
+        let doc = HtmlDoc::from_str(html);
+        let g = doc.extract_text(0);
+        assert!(text::find(&g, "right")[0][0][1] > text::find(&g, "left")[0][0][1], "no columns from page styles");
+        assert!(g.iter().all(|gl| gl.r[2] <= PAGE_W as f32 - MARGIN_X + 8.0), "table text stays on the page");
+        let code = text::find(&g, "let x")[0][0];
+        let pm = doc.render_region(0, 1.0, 0, 0, 640, 842).unwrap();
+        let behind = pm.pixel(code[2] as u32 + 120, (code[1] + code[3]) as u32 / 2).unwrap();
+        assert!(behind.red() < 60 || pm.pixels().iter().any(|p| p.red() == 0x11 && p.green() == 0x11), "white code keeps its dark background");
+    }
+
+    #[test]
+    fn keeps_chart_titles_with_charts_and_splits_tall_blocks() {
+        let mut filler = String::new();
+        for i in 0..38 {
+            filler.push_str(&format!("<p>Filler line {i} pushing down toward page bottom.</p>"));
+        }
+        // Bare h2 + svg (new format) and section-wrapped h2 + svg (old format) near page boundary.
+        let html = format!(
+            "<title>Zwake metrics</title>{filler}
+            <h2 id='c1'>Chart One</h2>
+            <svg width='400' viewBox='0 0 400 180'><rect x='0' y='0' width='400' height='180' fill='#000'/></svg>
+            <section><h2 id='c2'>Chart Two</h2><p><a href='#c1'>Back</a></p><svg width='400' viewBox='0 0 400 180'><rect x='0' y='0' width='400' height='180' fill='#555'/></svg></section>"
+        );
+        let doc = HtmlDoc::from_str(&html);
+        let (p1, _) = doc.anchor("c1").expect("anchor c1");
+        let g_p1 = doc.extract_text(p1);
+        assert!(!text::find(&g_p1, "chart one").is_empty(), "heading c1 must be on its anchor page");
+        // Verify SVG rect is on the SAME page as "Chart One" (not orphaned on p1 - 1).
+        let pm = doc.render_region(p1, 1.0, 0, 0, 640, 842).unwrap();
+        let black_rect_px = pm.pixels().iter().filter(|p| p.red() == 0 && p.green() == 0 && p.blue() == 0).count();
+        assert!(black_rect_px > 5000, "chart one svg must move onto page {p1} with its heading");
+
+        // Block taller than a single page must split across pages without looping or blank pages.
+        let mut tall = String::from("<title>Zwake metrics</title><section style='border:1px solid #ccc;padding:12px'><h2>Tall Section</h2>");
+        for i in 0..70 {
+            tall.push_str(&format!("<p>Tall paragraph line {i} inside a multi-page section.</p>"));
+        }
+        tall.push_str("</section>");
+        let tall_doc = HtmlDoc::from_str(&tall);
+        assert!(tall_doc.page_count() >= 2);
+        for p in 0..tall_doc.page_count() {
+            assert!(!tall_doc.extract_text(p).is_empty(), "page {p} must not be blank");
+        }
     }
 }
