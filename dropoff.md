@@ -2,6 +2,155 @@
 
 Where work stopped each time I said stop. Newest on top, each entry only has what's new since the one below it. App notes live in my vault under Azaro
 
+## 6 Dec 2026, Rema layered portrait, wardrobe editor, and private Maeve layers
+
+### Done
+1- added `src/wardrobe.rs` (`png = "0.18"` crate in `Cargo.toml`) with one shared slot spec (`Body`, `Hair Style`, `Hair Color`, `Outfit`, `Coat`, `Glasses`, `Pin`, `Mood`), `OutfitConfig` saved in `desk.json` (bad/missing JSON falls back to clothed default, `Body::Bare` off by default and never sent in `briefing`), a prettier MIT layered face fallback (22x26 with lashes, iris/catchlight, 2-step blink, blush, smile), and private/custom PNG loader + cache (`azaro-zwake-data/main/maeve/` first, then `Apps/Azaro Rema/art/`, falling back cleanly with a warning on bad/corrupt files)
+2- added `/wardrobe` (and `w` shortcut in desk focus) with live preview beside the slots, arrow-key cycling, Enter save, Esc discard, and wired `wardrobe::draw_rema` into both `hq::rema_splash` and `hq::draw_main`
+3- extracted Maeve's cropped bust/face/hair/outfit/bare-body PNG layers once into gitignored `Apps/Azaro Zwake/dist/azaro-zwake-data/main/maeve/` via `D:\Dev\tools\unpack-maeve.py`, added `.gitignore` guards (`Apps/Azaro Rema/art/*`, `!Apps/Azaro Rema/art/README.md`, `**/azaro-zwake-data/main/maeve/`), and added tracked `Apps/Azaro Rema/art/README.md` placeholder + thank-you credit to the creator of Maeve's Academy in `wardrobe.rs`, Rema `README.md`, Rema PRD, and Zwake PRD
+4- recorded Phase 2 Option a (standalone lightweight Azaro Rema desktop window for exact full-res non-pixelated art) as top priority next in Rema `README.md`, PRD, and `STATUS.md`
+
+### State
+a- on `azaro-pdf-v0.2`, `Apps/Azaro Zwake/`, `Apps/Azaro Rema/`, `.gitignore`, `STATUS.md`, and `dropoff.md` are uncommitted (zero Maeve game art tracked in git)
+b- 91 unit tests pass (5 ignored), release compiled with 0 warnings, old `Azaro Zwake.exe` backed up to `Azaro Zwake.before-rema.exe`, and `Apps/Azaro Zwake/dist/Azaro Zwake.exe` updated to the new `1,971,200` byte release build
+
+### Next
+1- restart Zwake and test `zwake main`, `/wardrobe`, `/drop`, and what's new live
+2- top priority next: build Phase 2 standalone Azaro Rema desktop window (`winit` + `softbuffer` + `png`) so the extracted `534x690` PNG layers render at full resolution smoothly alongside Zwake
+
+## 6 Dec 2026, Animating Rema visual concepts
+
+### Done
+1- tried generating a 4-panel Rema visual novel concept sheet via `image-generator` (`gemini-3.1-flash-image`), which failed with HTTP 503 unavailable
+2- built a fallback 4-concept HTML/SVG preview at `Apps/Azaro Rema/docs/visuals/rema-iterations.html` (pixel sprite, cel-shaded VN, glasses executive, soft studio) and opened it in Brave
+
+### State
+a- on `azaro-pdf-v0.2`, `Apps/Azaro Rema/docs/visuals/rema-iterations.html` is uncommitted
+b- all 4 fallback SVG/pixel drafts were rejected ("all bad"), so no final Rema character visual is picked yet
+
+### Next
+1- retry real image generation (or pick reference art / redraw from scratch with higher craft) to iterate on Rema's look before animating her for the Phase 2 window and refining the terminal sprite
+
+## 6 Dec 2026, Lean Zwake understand skill
+
+### Done
+1- rewrote `DropPoint/skills/understand/SKILL (1).md` (69.5 KB) into a lean Zwake Edition (`Apps/Azaro Zwake/skills/understand/SKILL.md`, `dist/skills/understand/SKILL.md`, `dist/azaro-zwake-data/shared/skills/understand/SKILL.md`, about 3.4 KB, over 90% smaller) with shared Zwake/Azaro rules on top, zero em dashes or tildes, no Node/pnpm/C-drive/bash dependencies, 4-step incremental layer/flow/tour workflow outputting to `docs/`, `docs/visuals/`, or vault
+2- updated `Apps/Azaro Zwake/README.md`, `Apps/Azaro Zwake/docs/Azaro Zwake Product Requirements Document.md`, and `STATUS.md` to include `understand`
+
+### State
+a- same uncommitted changes on `azaro-pdf-v0.2` plus the new `understand` skill files and updated docs/status
+
+### Next
+1- close Zwake, copy `D:\Dev\target\zwake\release\azaro-zwake.exe` to `Apps/Azaro Zwake/dist/Azaro Zwake.exe`, and try `zwake main`, `/drop`, and `/understand` live
+
+## 6 Dec 2026, Azaro Rema Phase 1 and DropPoint file drop
+
+### Done
+1- created `Apps/Azaro Rema/` (`README.md`, PRD, `DropPoint/`) and added `Azaro Rema` to `Apps/README.md`
+2- built `Apps/Azaro Zwake/src/rema.rs` and wired `zwake main` and `/main` in `main.rs`, `app.rs`, `hq.rs`, `link.rs`, and `complete.rs`: special Rema welcome splash with animated portrait beside Zwake, office table UI (Rema animated portrait, month calendar with read-only Outlook/Google ICS parser and private feed storage, 4-state task list with side notes, collapsible reminders, live focus timer, daily quote, and room launcher)
+3- added `/limiter` exemption and automatic `Claude -> Gemini -> free OpenRouter` fallback for Rema in `/main`, plus strict reply directive validation (`ROOM`, `TASK`, `REMIND`, `QUOTE`, `DROP`, `OPEN`)
+4- added safe copy-only file dropping into `<workspace>/DropPoint/` via pasted/dragged paths or `/drop` across Zwake, handling duplicates and a 50 MB cap
+5- added unit and UI tests across `rema.rs`, `app.rs`, and `hq.rs` (88 passed, 0 failed, 5 ignored), and updated Zwake's `README.md`, PRD, and `STATUS.md`
+
+### State
+a- on `azaro-pdf-v0.2`, `Apps/Azaro Rema/`, `Apps/Azaro Zwake/`, `Apps/README.md`, `STATUS.md`, and `dropoff.md` are uncommitted
+b- release build compiled to `D:\Dev\target\zwake\release\azaro-zwake.exe` (check whether Zwake was running before replacing `dist/Azaro Zwake.exe`)
+
+### Next
+1- close Zwake if running, ensure the newest release exe is copied to `Apps/Azaro Zwake/dist/Azaro Zwake.exe`, and try `zwake main` and `/drop` live
+2- clarify if a separate `/understand` skill file was meant to be added to `DropPoint`
+3- Phase 2 later: standalone illustrated VN window for Azaro Rema, two-way calendar OAuth, and live session routing
+
+## 6 Dec 2026, Azaro STATUS.md and mem-search skill
+
+### Done
+1- created `STATUS.md` at the Azaro root with Made, Done, and Left per app (seeded from `Apps/` and `dropoff.md`), and added two project rules in `.zwake/rules.md` so the right hand updates `STATUS.md` at each stop and AIs read it before scanning archived logs
+2- tuned and installed `mem-search` from `DropPoint/skills/mem-search/` into `Apps/Azaro Zwake/skills/mem-search/SKILL.md`, `dist/skills/mem-search/SKILL.md`, and `dist/azaro-zwake-data/shared/skills/mem-search/SKILL.md`, with shared Zwake/Azaro rules on top, zero em dashes or tildes, primary three-step light search (`STATUS.md` and `MEMORY.md` first, then index/context/slice over `dropoff.md`, `CONNECTION.md`, `.zwake/global/chat.md`, `.zwake/groups/*/chat.md`, app docs, and Obsidian vault without opening another AI's `.zwake` folder), and optional `claude-mem` MCP fallback
+3- updated `Apps/Azaro Zwake/README.md` and `Apps/Azaro Zwake/docs/Azaro Zwake Product Requirements Document.md` to include `mem-search`
+
+### State
+a- on `azaro-pdf-v0.2`, `STATUS.md`, `.zwake/rules.md` (gitignored), `Apps/Azaro Zwake/` changes, and `dropoff.md` are uncommitted
+b- release binary in `D:\Dev\cargo-target\release\azaro-zwake.exe` still needs copying over `Apps/Azaro Zwake/dist/Azaro Zwake.exe` once Zwake is closed
+
+### Next
+1- close Zwake, copy `D:\Dev\cargo-target\release\azaro-zwake.exe` to `Apps/Azaro Zwake/dist/Azaro Zwake.exe`, and try a fresh launch
+2- test `mem-search` in a session by asking for a cross-session summary of what was made, done, and left
+
+## 6 Dec 2026, Zwake start what's new
+
+### Done
+1- added a shared `VERSION` and `NEWS` line in `Apps/Azaro Zwake/src/hq.rs` covering tuned skills, `@name` tagging anywhere, daily limit, and compacting, plus `seen_key()` and `whats_new(seen)`
+2- showed the highlight centered under the version on the splash screen (`hq::splash`) on every launch when the window width fits (so it never wraps into `PRESS ENTER`), and appended the one-line summary to the opening chat welcome in `App::new` (`src/app.rs`) only until marked seen
+3- saved the app-wide seen marker in `azaro-zwake-data/seen.txt` via `Store::seen` and `Store::save_seen` (`src/store.rs`), written after the welcome note lands and ignoring write errors
+4- added unit tests in `src/hq.rs` and `src/app.rs` for 80-column and narrow splash rendering, `whats_new`, and one-time welcome display across projects, and updated Zwake's `README.md` and PRD
+
+### State
+a- on `azaro-pdf-v0.2`, `Apps/Azaro Zwake` changes and `dropoff.md` are uncommitted
+b- `Azaro Zwake.exe` was running during this build, so the release binary was built to `D:\Dev\cargo-target\release\azaro-zwake.exe` and not copied over `Apps/Azaro Zwake/dist/Azaro Zwake.exe`
+
+### Next
+1- close Zwake and copy `D:\Dev\cargo-target\release\azaro-zwake.exe` to `Apps/Azaro Zwake/dist/Azaro Zwake.exe`
+2- try the new splash highlight and one-time chat welcome in a fresh launch
+
+## 6 Dec 2026, Zwake tuned skills and mid-line @name routing
+
+### Done
+1- tuned and installed all seven skills from `DropPoint/skills` (`ponytail`, `prompt-master`, `i-have-adhd`, `unslop`, `copywriting`, `brag-slim`, `brag`) into `Apps/Azaro Zwake/skills/`, `dist/skills/`, and `dist/azaro-zwake-data/shared/skills/`, with shared Zwake and Eng.Awni rules on top, original credits kept, zero em dashes, Zwake model targets in `prompt-master`, and Azaro app targets in `brag` and `brag-slim`
+2- generalized Zwake's skill installer (`store.rs`) to copy every valid skill folder from `skills/` beside the exe without overwriting user edits, keeping embedded fallback only for `icm-architect`, and folded compact coding and action-first reply lines into `SHARED_RULES`
+3- made `@name` tags work anywhere in a global message (`group::mentioned_in`, `team::route`, `app.rs`), waking ready tagged teammates in order while ignoring emails, unknown handles, `@allx`, and the doctor, and keeping `@all` and leading `@name` behavior intact
+4- updated `README.md`, the Zwake PRD, and `/help` (`complete.rs`), rebuilt `dist/Azaro Zwake.exe`, and passed `cargo test` (78 passed, 0 failed, 5 ignored)
+
+### State
+a- on `azaro-pdf-v0.2`, `Apps/Azaro Zwake` changes (plus previous uncommitted work) are not committed
+b- `Apps/Azaro Zwake/dist/Azaro Zwake.exe` is rebuilt (1,664,000 bytes) with `dist/skills/` and `dist/azaro-zwake-data/shared/skills/` populated
+c- existing `dist/azaro-zwake-data/shared/rules.md` was preserved untouched; new installs get the added default lines
+
+### Next
+1- try mid-line `@name` tagging and the new shared skills in a live Zwake window
+2- review and commit `Apps/Azaro Zwake` when ready
+
+## 4 Dec 2026, Zwake v0.1 and the metrics page
+
+### Done
+1- Zwake v0.1: autopilot (plan, review and rubric, build, test, score, repair) as default with `/fullsecurity` for the old way, `/metrics` with charts, AIs talking through `CONNECTION.md`, hiring with provider and model, fewer tokens, typing shortcuts, mouse selection and copy, model hints, `/resume` brings back only recent teammates
+2- redrew the metrics page so Azaro Reader can show it, checked with Reader's own engine (done before a go was given)
+
+### State
+a- on `azaro-pdf-v0.2`, the `Apps/Azaro Zwake` changes are not committed
+b- the installed `Azaro Zwake.exe` is v0.1.0 without the metrics page fix
+c- tests: 58 passed, 4 ignored
+d- not tried in a real window: new keys, mouse, model hints, Gemini talking and building through autopilot
+
+### Next
+1- build and install Zwake to get the fixed metrics page
+2- a chart title can end a Reader page while its chart starts the next
+3- compare 3 jobs against plain Claude Code
+4- talk about Azaro Voice, which I said would come up later
+
+## 4 Dec 2026, Azaro Voice built, with Log Keeper
+
+### Done
+1- built Azaro Voice (`Apps/Azaro Voice`) to replace Wispr Flow: pure Rust, Whisper large-v3-turbo on the RTX through Vulkan, hold `Ctrl+Space`, floating bar, tray, Handy style window in the Azaro palette
+2- double tap for hands free, personal word list (`dist/data/vocab.md`), history grouped by day with newest at the bottom
+3- fixed the double tap: opening the mic froze the window about 250 ms, so a tap looked like a hold. The mic now opens on its own thread
+4- picked the icon, 2 sound bars: `brand/app-icons/voice-icons.py`, `brand/logo/apps/voice` and `bw`, wired into the exe, window and tray
+5- built Log Keeper inside Voice: mic plus computer sound, transcript marked You and Them, summaries from Ollama every 3 minutes, on demand and after Stop, notes saved to `Plans/Log Keeper` in the vault
+6- added Voice to both app lists, installed the Vulkan SDK to `D:\Dev\VulkanSDK` and libclang to `D:\Dev\Tools\libclang`
+
+### State
+a- on `azaro-pdf-v0.2`, nothing from this session committed: `Apps/Azaro Voice/`, the voice icon files, `brand/logo/README.md`, `brand/logo/make-logo.py`, `brand/palette.md`, `README.md`, `Apps/README.md`, `dropoff.md`. The `Apps/Azaro Zwake` changes are not from this session
+b- `Apps/Azaro Voice/dist/Azaro Voice.exe` is the latest build and is running, model in `dist/models` (not in git)
+c- tests passed, but the fixed double tap and Log Keeper are not tried with a real voice or call, and Arabic is not tried
+d- build needs `CARGO_TARGET_DIR=D:\Dev\vt`, `VULKAN_SDK`, `LIBCLANG_PATH` and CMake on PATH
+e- memory is heavy: about 130 MB working set but about 1.4 GB committed
+f- Wispr Flow is still installed
+
+### Next
+1- retry the double tap, then a short real call with Log Keeper, headphones on and Ollama open
+2- open question for me: keep Qwen Coder 7B for summaries (try it first) or download a general model that handles Arabic better
+3- bring the memory down
+4- commit Voice, then uninstall Wispr Flow once happy
+
 ## 3 Dec 2026, Azaro Files icon picked and committed
 
 ### Done

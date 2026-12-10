@@ -14,6 +14,7 @@ Website: azaro.org (coming soon)
 | [Azaro Code](Apps/Azaro%20Code) | Light code editor | Idea |
 | [Azaro Terminal](Apps/Azaro%20Terminal) | Light terminal emulator | Idea |
 | [Azaro Files](Apps/Azaro%20Files) | Light file explorer | Planning |
+| [Azaro Voice](Apps/Azaro%20Voice) | Offline voice typing | Early development |
 | [Azaro Repo](Apps/Azaro%20Repo) | Light Git repository manager | Idea |
 | [Azaro Media](Apps/Azaro%20Media) | Light audio and video player | Idea |
 | [Azaro Video Editor](Apps/Azaro%20Video%20Editor) | Light video editor | Idea |
