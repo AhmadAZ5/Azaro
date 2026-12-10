@@ -16,6 +16,8 @@ Pixel art, italic woven AZ with a red dissolve (italic 4 in `brand/logo-drafts/c
 | Azaro Terminal exe and window | `apps/terminal/azaro-terminal.ico`, Linux `apps/terminal/hicolor/<size>/apps/azaro-terminal.png` |
 | Azaro Code exe and window | `apps/code/azaro-code.ico`, Linux `apps/code/hicolor/<size>/apps/azaro-code.png` |
 | Azaro Files exe and window | `apps/files/azaro-files.ico`, Linux `apps/files/hicolor/<size>/apps/azaro-files.png` |
+| Azaro Voice exe, window and tray | `apps/voice/azaro-voice.ico`, Linux `apps/voice/hicolor/<size>/apps/azaro-voice.png` |
+| Azaro Zwake Main exe and window | `apps/zwake-main/azaro-zwake-main.ico`, Linux `apps/zwake-main/hicolor/<size>/apps/azaro-zwake-main.png` |
 | Linux app | `app/hicolor/<size>/apps/azaro.png`, copy into `~/.local/share/icons/hicolor` |
 | Windows folder | copy `folder/folder.ico` and `folder/desktop.ini` into the folder, then run `attrib +s "<folder>"` and `attrib +h +s "<folder>\desktop.ini"` |
 | Social | `social/` avatar 400, X banner, GitHub social preview, LinkedIn banner |
@@ -29,4 +31,4 @@ Rules
 
 3- 16 px is hand placed in `fav16.txt`, 22 to 48 px are redrawn at their size, 64 px and up are the 96 px logo scaled. The folder icon has no box and a black outline, its 64 px and up are a 64 px AZ scaled so it fills the width
 
-4- app icons are shaped, no box behind them: grids on a clear background, one per size Windows asks for (`pdf16.txt` to `pdf48.txt` drawn flat by `brand/pdf-icon/pdf-icon.py` then shaded by `brand/pdf-icon/pdf-depth.py`, which also writes the file icon grids `pdffile16.txt` to `pdffile48.txt`, `term16.txt` to `term48.txt` and `code16.txt` to `code48.txt` drawn by `brand/app-icons/app-icons.py`, `apps/files/files16.txt` to `files48.txt` by `brand/app-icons/files-icons.py`), bigger sizes are scaled by whole numbers
+4- app icons are shaped, no box behind them: grids on a clear background, one per size Windows asks for (`pdf16.txt` to `pdf48.txt` drawn flat by `brand/pdf-icon/pdf-icon.py` then shaded by `brand/pdf-icon/pdf-depth.py`, which also writes the file icon grids `pdffile16.txt` to `pdffile48.txt`, `term16.txt` to `term48.txt` and `code16.txt` to `code48.txt` drawn by `brand/app-icons/app-icons.py`, `apps/files/files16.txt` to `files48.txt` by `brand/app-icons/files-icons.py`, `apps/voice/voice16.txt` to `voice48.txt` by `brand/app-icons/voice-icons.py`, `apps/zwake-main/zwake-main16.txt` to `zwake-main48.txt` by `brand/app-icons/zwake-main-icons.py`), bigger sizes are scaled by whole numbers

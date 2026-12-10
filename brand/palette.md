@@ -13,7 +13,7 @@ Logo status: the logo is pixel art made from k3 kufi: italic AZ, kufi aro, red d
 
 Red `#FF4D5E` is used in the logo only for the dissolve pixels
 
-Shaped app icons also use two shades for edges and shadows: dark aqua `#00A8A2` and dark yellow `#D9A400`. Icons only, never text. The Files icon bevel adds light yellow `#FFFB8F` and darker yellow `#A87B00`. The Reader icon uses those two plus light aqua `#A0FFF9` and darker aqua `#00706C`
+Shaped app icons also use two shades for edges and shadows: dark aqua `#00A8A2` and dark yellow `#D9A400`. Icons only, never text. The Files icon bevel adds light yellow `#FFFB8F` and darker yellow `#A87B00`. The Reader icon uses those two plus light aqua `#A0FFF9` and darker aqua `#00706C`. The Voice bars use the yellow bevel shades with light and dark aqua
 
 ## App and terminal palette
 

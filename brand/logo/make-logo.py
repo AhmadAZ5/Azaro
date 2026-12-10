@@ -40,7 +40,7 @@ FAV16 = grid("fav16.txt")  # hand placed 16 px AZ, auto drawing is mush at this 
 # Azaro Reader, shaped with no box around it so it has a silhouette like other apps (row 1 in brand/pdf-icon/compare-pdf-icon-shape.png).
 # Brand spots (folder, favicon, social) stay on black
 APPS = {app: {int(p.stem[len(app):]): grid(p.relative_to(HERE), CLEAR) for p in (HERE / where).glob(f"{app}[0-9]*.txt")}  # <app><size>.txt
-        for app, where in (("pdf", "."), ("term", "."), ("code", "."), ("files", "apps/files"))}  # pdf drawn by brand/pdf-icon/pdf-icon.py, term and code by brand/app-icons/app-icons.py, files by files-icons.py
+        for app, where in (("pdf", "."), ("term", "."), ("code", "."), ("files", "apps/files"), ("voice", "apps/voice"), ("zwake-main", "apps/zwake-main"))}  # pdf drawn by brand/pdf-icon/pdf-icon.py, term and code by brand/app-icons/app-icons.py, files by files-icons.py, voice by voice-icons.py, zwake-main by zwake-main-icons.py
 
 
 def scale(img, k):
@@ -198,7 +198,7 @@ for S in (16, 22, 24, 32, 48, 64, 128, 256, 512):
     save(icon(S), f"app/hicolor/{S}x{S}/apps/azaro.png")
 
 # App icons, each in apps/<folder>/azaro-<folder>.ico
-for app, folder in (("pdf", "pdf"), ("term", "terminal"), ("code", "code"), ("files", "files")):
+for app, folder in (("pdf", "pdf"), ("term", "terminal"), ("code", "code"), ("files", "files"), ("voice", "voice"), ("zwake-main", "zwake-main")):
     save_ico(f"apps/{folder}/azaro-{folder}.ico", [16, 20, 24, 30, 32, 36, 40, 48, 64, 128, 256], draw=lambda S: app_icon(app, S))
     for S in (16, 22, 24, 32, 48, 64, 128, 256, 512):
         save(app_icon(app, S), f"apps/{folder}/hicolor/{S}x{S}/apps/azaro-{folder}.png")
@@ -215,6 +215,19 @@ def flat_pdf(S):
 save_ico("bw/apps/pdf/azaro-pdf.ico", [16, 20, 24, 30, 32, 36, 40, 48, 64, 128, 256], True, draw=flat_pdf)
 for S in (16, 22, 24, 32, 48, 64, 128, 256, 512):
     save(bw(flat_pdf(S)), f"bw/apps/pdf/hicolor/{S}x{S}/apps/azaro-pdf.png")
+
+
+
+# The Voice bars have no cut-outs, so their twin is solid. The usual swap would turn the yellow bars white on white
+def solid(img):
+    out = Image.new("RGBA", img.size)
+    out.putdata([CLEAR if c == CLEAR else (BLUE if c == RED + (255,) else BLACK) + (255,) for c in img.get_flattened_data()])
+    return out
+
+
+save_ico("bw/apps/voice/azaro-voice.ico", [16, 20, 24, 30, 32, 36, 40, 48, 64, 128, 256], True, draw=lambda S: app_icon("voice", S), twin=solid)
+for S in (16, 22, 24, 32, 48, 64, 128, 256, 512):
+    save(solid(app_icon("voice", S)), f"bw/apps/voice/hicolor/{S}x{S}/apps/azaro-voice.png")
 
 # The icon of .pdf files opened by Reader: the same page with text lines instead of the A. Resource 2 in the exe
 def by_size(grids, S):
