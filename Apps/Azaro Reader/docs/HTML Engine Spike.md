@@ -5,7 +5,7 @@ Can Azaro Reader run interactive HTML with our own engine instead of WebView2. S
 ## Why
 1- opening an interactive lecture shows only the text, every chart, button and slider is missing
 2- the reader has no JavaScript, all 9 lectures have a `<script>`, 6 of them draw on `<canvas>`
-3- WebView2 would fix it but costs 80 to 150 MB per HTML tab, against the 20 MB budget
+3- WebView2 would fix it but costs 80 to 150 MB per HTML tab, against the 50 MB limit
 
 ## Setup
 1- two JS engines: Boa 0.21 (pure Rust) and QuickJS-NG through rquickjs 0.10 (C, MIT), throwaway crate in `D:\Dev\scratch\js-spike`

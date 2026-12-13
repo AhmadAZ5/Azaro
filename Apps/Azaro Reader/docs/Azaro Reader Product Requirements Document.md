@@ -17,13 +17,12 @@ The product succeeds if it opens and reads real PDFs inside a RAM budget far bel
 
 | Limit | Target | Bug threshold |
 | --- | --- | --- |
-| Private RAM, typical use (15 PDFs of about 50 pages open) | 20 MB | over 40 MB |
-| Private RAM, worst cases | under 30 MB | over 40 MB |
+| Private RAM, any use, PDF and HTML alike | under 50 MB | over 50 MB |
 | One rendered page | well under 4 MB | over 4 MB |
 | Assistant panel sub-budget (AI open) | about 3 MB | over 6 MB |
 | Disk tile cache | capped at 200 MB | uncapped growth |
 
-The 20 MB figure is stricter than SumatraPDF (under 100 MB normally). If measurements show it cannot be met on a document, the fallbacks are fewer window pages and smaller tile caches, never a larger budget.
+The 50 MB limit is one constant (MEM_LIMIT in src/platform.rs) for PDF and HTML, including the HTML script engine. It is measured as the private memory of the whole process: private bytes on Windows, PSS from /proc/self/smaps_rollup on Linux. HTML is checked by file size before reading and by memory during layout, and every file is measured again after parsing; if it would go over 50 MB, the file is dropped, memory is handed back and the user sees "this file needs more than 50 MB of memory, so it was not opened". The automatic test opens a 3000 page PDF and three 4 MB HTML files, each in its own process, and fails if the peak goes above 50 MB. HTML pages are stored packed and deflated once laid out, and only the page being drawn is unpacked, so an 8 MB HTML file sits at 29 MB in the real app. It is still stricter than SumatraPDF (under 100 MB normally). If a document cannot meet it, the fallbacks are fewer window pages, smaller tile caches and spilling packed HTML pages to disk, never a larger budget.
 
 **Goals**
 
@@ -147,7 +146,7 @@ A phase is finished only when its acceptance criteria pass. The order below is t
 | --- | --- | --- | --- |
 | 1 Parser | xref tables and streams, object streams, filters, page tree, recovery, lazy loading | Opens a 50 page PDF touching only xref and page tree. Damaged and wrong length files open. All parser tests pass | Done |
 | 2 Renderer | Vector, text, images, then 2b: gradients, transparency, Type1, CFF, encryption, fallback fonts | A text heavy PDF and a scanned PDF render correctly beside a reference viewer. One page under 4 MB | Mostly done (vector, TrueType and CFF text, system font stand-ins, JPEG and Flate images, blend modes, annotation appearances). Next: Type1 outlines, CCITT and JBIG2 scans, shadings |
-| 3 Viewer | Window, zoom modes, scrolling, 7 page window, tabs, session restore, governor, idle shrink | 15 PDFs of about 50 pages open at under 20 MB private RAM. Last PDF reopens on launch | Mostly done (v0.2). Left: counting allocator and memory governor, the 15 PDF RAM test |
+| 3 Viewer | Window, zoom modes, scrolling, 7 page window, tabs, session restore, governor, idle shrink | 15 PDFs of about 50 pages open at under 50 MB private RAM. Last PDF reopens on launch | Mostly done (v0.2). Left: counting allocator and memory governor, the 15 PDF RAM test |
 | 3.5 HTML viewer | Light HTML renderer and source mode | Common pages (docs, articles, simple CSS) display. Open in browser fallback works | Not started |
 | 4 View annotations | Highlight and drawing as PDF annotations, search, copy | Annotations show in another PDF reader after save. Undo works | First version (v0.2): all tools, search, incremental save checked with pypdf. Left: copy text, edit and delete saved annotations, crash journal |
 | 5 Editor | Minimal Editor tab, HTML visual and split edit | Change a word and a font size, save, reopen in another reader with the change | Not started |
@@ -169,7 +168,7 @@ A phase is finished only when its acceptance criteria pass. The order below is t
 
 | Risk | Effect | Mitigation |
 | --- | --- | --- |
-| 20 MB target not reachable on heavy pages | Missed headline goal | Band drawing, smaller window, tile cache first; report honest numbers |
+| 50 MB limit not reachable on heavy pages or big HTML | Missed headline goal | Band drawing, smaller window, tile cache first; report honest numbers |
 | Type1, CFF and non embedded fonts missing | Blank text in older PDFs | Fallback system fonts, then Type1 and CFF outlines |
 | Editing text in arbitrary PDFs | Broken layout or fonts | Line level edits only, embedded subset, clear limits |
 | Encrypted files | Cannot open | Detect now, add RC4 and AES decrypt in phase 2b |

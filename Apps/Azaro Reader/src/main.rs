@@ -35,7 +35,7 @@ fn main() {
     };
     let page: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1);
     if path.to_ascii_lowercase().ends_with(".html") || path.to_ascii_lowercase().ends_with(".htm") {
-        match html::HtmlDoc::open(path) {
+        match html::HtmlDoc::open(path, platform::MEM_LIMIT) {
             Ok(h) => {
                 if let Some(out) = args.get(3) {
                     let p = page.saturating_sub(1);

@@ -20,6 +20,7 @@ use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
 use winit::application::ApplicationHandler;
@@ -45,7 +46,7 @@ struct Band {
 
 enum DocData {
     Pdf(Document),
-    Html(HtmlDoc),
+    Html(Arc<HtmlDoc>),
 }
 
 struct Doc {
@@ -427,13 +428,18 @@ pub fn run(path: Option<String>) {
 }
 
 fn open_doc(path: &str) -> Result<Doc, String> {
+    open_doc_within(path, platform::MEM_LIMIT)
+}
+
+/// `limit` is only lowered by tests, to check refusal without building a huge file.
+fn open_doc_within(path: &str, limit: u64) -> Result<Doc, String> {
     if !std::path::Path::new(path).exists() {
         return Err("file not found, it may have been moved or deleted".into());
     }
     let (data, sizes) = if is_html_path(path) {
-        let h = catch_unwind(|| HtmlDoc::open(path)).map_err(|_| "the HTML file could not be read".to_string())??;
+        let h = catch_unwind(|| HtmlDoc::open(path, limit)).map_err(|_| "the HTML file could not be read".to_string())??;
         let n = h.page_count();
-        (DocData::Html(h), vec![(html::PAGE_W, html::PAGE_H); n])
+        (DocData::Html(Arc::new(h)), vec![(html::PAGE_W, html::PAGE_H); n])
     } else {
         // the engine is young: a panic on a strange file must not close the reader
         let doc = catch_unwind(|| Document::open(path)).map_err(|_| "the file could not be read".to_string())??;
@@ -454,6 +460,13 @@ fn open_doc(path: &str) -> Result<Doc, String> {
         }
         (DocData::Pdf(doc), sizes)
     };
+    // measured after parsing, the biggest step of opening; drop the file and give memory back
+    // rather than let one document push the reader past the limit
+    if let Err(e) = platform::check_memory(platform::private_bytes(), limit) {
+        drop(data);
+        platform::trim_memory();
+        return Err(e);
+    }
     let mut tops = Vec::with_capacity(sizes.len() + 1);
     let mut acc = 0.0;
     for s in &sizes {
@@ -3160,7 +3173,11 @@ impl App {
     fn send_job(&mut self, page: usize, scale: f64, x0: i32, y0: i32, w: u32, h: u32, thumb: bool) {
         let Some(t) = self.tabs.get(self.active) else { return };
         let annots = self.edits.annots.iter().filter(|a| a.page == page).cloned().collect();
-        let job = Job { load: self.load, generation: self.generation, path: t.path.clone(), page, scale, x0, y0, w, h, annots, thumb };
+        let html = match self.doc.as_ref().map(|d| &d.data) {
+            Some(DocData::Html(h)) => Some(h.clone()),
+            _ => None,
+        };
+        let job = Job { html, load: self.load, generation: self.generation, path: t.path.clone(), page, scale, x0, y0, w, h, annots, thumb };
         if let Some(wk) = self.worker.as_mut() {
             wk.send(job);
         }
@@ -3876,5 +3893,157 @@ impl ApplicationHandler<AppEvent> for App {
 impl Drop for App {
     fn drop(&mut self) {
         self.set_hi_timer(false);
+    }
+}
+
+#[cfg(test)]
+mod mem_tests {
+    use super::*;
+
+    fn tmp(name: &str, data: &[u8]) -> String {
+        let p = std::env::temp_dir().join(format!("azaro_mem_{}_{}", std::process::id(), name));
+        std::fs::write(&p, data).unwrap();
+        p.to_string_lossy().into_owned()
+    }
+
+    /// A plain PDF with `n` text pages, one content stream each.
+    fn big_pdf(n: usize) -> Vec<u8> {
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offs = vec![];
+        let mut add = |out: &mut Vec<u8>, body: String| {
+            offs.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", offs.len(), body).as_bytes());
+        };
+        add(&mut out, "<< /Type /Catalog /Pages 2 0 R >>".into());
+        let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 3 + i * 2)).collect();
+        add(&mut out, format!("<< /Type /Pages /Kids [{}] /Count {} /MediaBox [0 0 612 792] /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>", kids.join(" "), n));
+        for i in 0..n {
+            add(&mut out, format!("<< /Type /Page /Parent 2 0 R /Contents {} 0 R >>", 4 + i * 2));
+            let c = format!("BT /F1 12 Tf 72 720 Td (page {i} of a long memory test document) Tj ET");
+            add(&mut out, format!("<< /Length {} >>\nstream\n{}\nendstream", c.len(), c));
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offs.len() + 1).as_bytes());
+        for o in &offs {
+            out.extend_from_slice(format!("{:010} 00000 n \n", o).as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", offs.len() + 1, xref).as_bytes());
+        out
+    }
+
+    /// HTML of at least `mb` MB. Words are pseudo random, since repeated text would deflate
+    /// far better than a real file and hide the true cost.
+    fn big_html(kind: &str, mb: usize) -> Vec<u8> {
+        let mut seed = 12345u64;
+        let mut word = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (0..2 + (seed >> 60) as usize % 9).map(|k| (b'a' + ((seed >> (8 + k * 5)) % 26) as u8) as char).collect::<String>()
+        };
+        let mut s = format!("<!doctype html><title>memory test</title><{kind}>");
+        while s.len() < mb << 20 {
+            match kind {
+                "table" => s.push_str(&format!("<tr><td>{} {}</td><td>{}</td><td>{}</td></tr>", word(), word(), word(), word())),
+                "pre" => s.push_str(&format!("{} {} {}\n", word(), word(), word())),
+                _ => {
+                    let line = (0..12).map(|_| word()).collect::<Vec<_>>().join(" ");
+                    s.push_str(&format!("<p>{line} <b>{}</b> <a href=\"https://x.org/{}\">{}</a></p>", word(), word(), word()));
+                }
+            }
+        }
+        s.push_str(&format!("</{kind}>"));
+        s.into_bytes()
+    }
+
+    /// Highest private memory so far. Linux has no such counter, so it gives the current value.
+    fn peak_bytes() -> u64 {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::{ProcessStatus::*, Threading::GetCurrentProcess};
+            let mut c: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+            let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            assert!(K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, size) != 0);
+            c.PeakPagefileUsage as u64
+        }
+        #[cfg(not(windows))]
+        platform::private_bytes().unwrap()
+    }
+
+    /// Does nothing in a normal run. open_alone starts it in its own process.
+    #[test]
+    fn child_opens_one_file() {
+        let Ok(path) = std::env::var("AZARO_MEM_FILE") else { return };
+        let result = match open_doc(&path) {
+            Ok(d) => {
+                // reading and drawing must fit too, on the first, middle and last page
+                let n = d.sizes.len();
+                for p in [0, n / 2, n - 1] {
+                    assert!(d.render_region(p, 1.5, 0, 0, 960, 1263, &[]).is_some());
+                    assert!(!d.extract_text(p).is_empty());
+                }
+                format!("opened {n} pages")
+            }
+            Err(e) => e,
+        };
+        println!("\nMEM {} {result}", peak_bytes());
+    }
+
+    /// Opens a file in a fresh process, so the peak belongs to that file and not to other tests.
+    fn open_alone(name: &str, data: &[u8]) -> (u64, String) {
+        let path = tmp(name, data);
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "viewer::mem_tests::child_opens_one_file", "--nocapture"])
+            .env("AZARO_MEM_FILE", &path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{name}: {text}{}", String::from_utf8_lossy(&out.stderr));
+        let line = text.lines().find_map(|l| l.strip_prefix("MEM ")).expect("child must report");
+        let (peak, result) = line.split_once(' ').unwrap();
+        println!("{name}: peak {:.1} MB, {result}", peak.parse::<f64>().unwrap() / 1048576.0);
+        (peak.parse().unwrap(), result.into())
+    }
+
+    #[test]
+    fn large_pdf_and_html_stay_under_limit() {
+        let files = [
+            ("big.pdf", big_pdf(3000)),
+            ("text.html", big_html("div", 4)),
+            ("table.html", big_html("table", 4)),
+            ("pre.html", big_html("pre", 4)),
+        ];
+        for (name, data) in files {
+            let (peak, result) = open_alone(name, &data);
+            assert!(result.starts_with("opened"), "{name}: {result}");
+            assert!(peak <= platform::MEM_LIMIT, "{name}: peak {peak} bytes is over the limit");
+        }
+    }
+
+    #[test]
+    fn html_too_big_for_the_limit_is_refused_before_passing_it() {
+        // 60 MB is refused on size alone, 30 MB partway through layout
+        for (name, kind, mb) in [("size.html", "div", 60), ("text30.html", "div", 30), ("pre30.html", "pre", 30)] {
+            let (peak, result) = open_alone(name, &big_html(kind, mb));
+            assert!(result.contains("50 MB") && result.contains("not opened"), "{name}: {result}");
+            // memory is sampled, so allow the little that is allocated between two samples
+            assert!(peak <= platform::MEM_LIMIT + (2 << 20), "{name}: peak {peak} bytes");
+        }
+    }
+
+    #[test]
+    fn over_limit_file_is_refused_with_a_message() {
+        // a 1 MB limit stands in for 50 MB so the test needs no 50 MB file
+        let html = tmp("refused.html", &big_html("div", 1));
+        let e = open_doc_within(&html, 1024 * 1024).err().expect("an over limit file must be refused");
+        assert!(e.contains("1 MB") && e.contains("not opened"), "{e}");
+        let _ = std::fs::remove_file(html);
+    }
+
+    #[test]
+    fn over_limit_gives_a_clear_message() {
+        assert!(platform::check_memory(Some(platform::MEM_LIMIT), platform::MEM_LIMIT).is_ok());
+        assert!(platform::check_memory(None, platform::MEM_LIMIT).is_ok());
+        let e = platform::check_memory(Some(platform::MEM_LIMIT + 1), platform::MEM_LIMIT).unwrap_err();
+        assert!(e.contains("50 MB") && e.contains("not opened"), "{e}");
     }
 }

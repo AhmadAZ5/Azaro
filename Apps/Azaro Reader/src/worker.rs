@@ -1,11 +1,13 @@
 //! Renders page bands and thumbnails on a second thread, so scrolling never waits for a page.
-//! The thread opens its own copy of the file because `Document` is not thread safe (Rc, RefCell).
+//! The thread opens its own copy of a PDF because `Document` is not thread safe (Rc, RefCell).
+//! HTML is read only after layout, so both threads share one copy and its memory is paid once.
 
 use crate::annot::Annot;
 use crate::document::Document;
 use crate::html::HtmlDoc;
 use crate::render;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 use tiny_skia::Pixmap;
@@ -15,22 +17,9 @@ pub fn is_html_path(path: &str) -> bool {
     lower.ends_with(".html") || lower.ends_with(".htm")
 }
 
-enum WorkerDoc {
-    Pdf(Document),
-    Html(HtmlDoc),
-}
-
-impl WorkerDoc {
-    fn open(path: &str) -> Option<WorkerDoc> {
-        if is_html_path(path) {
-            catch_unwind(|| HtmlDoc::open(path)).ok()?.ok().map(WorkerDoc::Html)
-        } else {
-            catch_unwind(|| Document::open(path)).ok()?.ok().map(WorkerDoc::Pdf)
-        }
-    }
-}
-
 pub struct Job {
+    /// the viewer's own copy when the file is HTML, None for a PDF
+    pub html: Option<Arc<HtmlDoc>>,
     /// which load of the file this is for; a new number makes the thread reopen it (after a save)
     pub load: u64,
     /// results from an older generation are thrown away (edits, zoom, another file)
@@ -61,7 +50,7 @@ impl Worker {
         let (tx, jobs) = channel::<Job>();
         let (done, rx) = channel::<Done>();
         std::thread::spawn(move || {
-            let mut doc: Option<(u64, WorkerDoc)> = None;
+            let mut doc: Option<(u64, Document)> = None;
             loop {
                 let job = match jobs.recv_timeout(Duration::from_secs(5)) {
                     Ok(job) => job,
@@ -72,16 +61,18 @@ impl Worker {
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
                 };
-                if doc.as_ref().map(|d| d.0) != Some(job.load) {
-                    doc = WorkerDoc::open(&job.path).map(|d| (job.load, d));
-                }
-                let pm = doc.as_ref().and_then(|(_, d)| match d {
-                    WorkerDoc::Pdf(pdf) => {
+                let pm = if let Some(html) = &job.html {
+                    doc = None;
+                    html.render_region(job.page, job.scale, job.x0, job.y0, job.w, job.h)
+                } else {
+                    if doc.as_ref().map(|d| d.0) != Some(job.load) {
+                        doc = catch_unwind(|| Document::open(&job.path)).ok().and_then(Result::ok).map(|d| (job.load, d));
+                    }
+                    doc.as_ref().and_then(|(_, pdf)| {
                         let extra: Vec<_> = job.annots.iter().map(|a| a.appearance()).collect();
                         render_safe(pdf, job.page, job.scale, job.x0, job.y0, job.w, job.h, &extra)
-                    }
-                    WorkerDoc::Html(html) => html.render_region(job.page, job.scale, job.x0, job.y0, job.w, job.h),
-                });
+                    })
+                };
                 if done.send((job, pm)).is_err() {
                     break;
                 }

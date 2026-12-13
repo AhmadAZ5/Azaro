@@ -76,6 +76,21 @@ pub fn doc_fonts() -> (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option
     (reg, bold, ital, mono)
 }
 
+/// The one memory rule for PDF and HTML alike: the whole process stays under this.
+pub const MEM_LIMIT: u64 = 50 * 1024 * 1024;
+
+/// Err with a message for the user when `used` bytes break `limit` (MEM_LIMIT outside tests).
+/// Unknown usage passes, so a system that cannot report memory still opens files.
+pub fn check_memory(used: Option<u64>, limit: u64) -> Result<(), String> {
+    match used {
+        Some(b) if b > limit => Err(format!(
+            "this file needs more than {} MB of memory, so it was not opened to keep the reader light",
+            limit / 1024 / 1024
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Private memory of this process in bytes (private bytes on Windows, PSS on Linux).
 pub fn private_bytes() -> Option<u64> {
     #[cfg(windows)]

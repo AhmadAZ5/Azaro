@@ -4,8 +4,10 @@
 
 use crate::platform;
 use crate::text::{Glyph, LinkTarget, PageLink};
+use std::borrow::Cow;
 use std::collections::HashMap;
-use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, Pixmap, Rect as SkRect, Stroke, StrokeDash, Transform};
+use std::io::{Read, Write};
+use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, PathSegment, Pixmap, Rect as SkRect, Stroke, StrokeDash, Transform};
 use ttf_parser::{Face, OutlineBuilder};
 
 pub const PAGE_W: f64 = 640.0;
@@ -13,6 +15,7 @@ pub const PAGE_H: f64 = 842.0;
 const MARGIN_X: f32 = 44.0;
 const MARGIN_Y: f32 = 42.0;
 const BODY_SIZE: f32 = 12.0;
+const TEXT_CHUNK: usize = 64 * 1024;
 const LINK_COLOR: u32 = 0x2563EB;
 const TEXT_COLOR: u32 = 0x1E1E1E;
 const MUTED_COLOR: u32 = 0x555555;
@@ -64,11 +67,31 @@ enum Item {
     Text { x: f32, baseline: f32, top: f32, bottom: f32, width: f32, text: String, style: Style },
 }
 
+// No stored glyphs: at 20 bytes per character they were most of an HTML file's memory.
+// extract_text rebuilds them from the text items for the one page that needs them.
 #[derive(Default)]
 struct HtmlPage {
     items: Vec<Item>,
-    glyphs: Vec<Glyph>,
     links: Vec<PageLink>,
+    // A finished page keeps its items deflated here and `items` is empty: live items cost
+    // about 14 bytes per byte of HTML, packed ones about 1, so big HTML fits the memory limit.
+    packed: Option<Vec<u8>>,
+}
+
+impl HtmlPage {
+    fn seal(&mut self) {
+        if self.packed.is_none() {
+            self.packed = Some(pack_items(&std::mem::take(&mut self.items)));
+            self.links.shrink_to_fit();
+        }
+    }
+
+    fn items(&self) -> Cow<'_, [Item]> {
+        match &self.packed {
+            Some(b) => Cow::Owned(unpack_items(b)),
+            None => Cow::Borrowed(&self.items),
+        }
+    }
 }
 
 pub struct HtmlDoc {
@@ -79,15 +102,27 @@ pub struct HtmlDoc {
 }
 
 impl HtmlDoc {
-    pub fn open(path: &str) -> Result<HtmlDoc, String> {
+    /// Refuses the file as soon as it would take the process over `limit`, before reading it
+    /// when its size alone is too much, otherwise during layout.
+    pub fn open(path: &str, limit: u64) -> Result<HtmlDoc, String> {
+        let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+        platform::check_memory(platform::private_bytes().map(|b| b.saturating_add(size)), limit)?;
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        let src = match std::str::from_utf8(&bytes) {
-            Ok(s) => s.to_string(),
-            Err(_) => bytes.iter().map(|&b| b as char).collect(),
+        // reuse the read buffer: a second copy of a big file is a few MB of peak memory
+        let src = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(e) => e.into_bytes().iter().map(|&b| b as char).collect(),
         };
-        Ok(Self::from_str(&src))
+        let mut lay = Layout::new(platform::doc_fonts().into());
+        lay.limit = limit;
+        lay.parse_and_layout(&src);
+        match lay.refused.take() {
+            Some(e) => Err(e),
+            None => Ok(lay.finish()),
+        }
     }
 
+    #[cfg(test)]
     pub fn from_str(src: &str) -> HtmlDoc {
         let (reg, bold, ital, mono) = platform::doc_fonts();
         let mut lay = Layout::new([reg, bold, ital, mono]);
@@ -104,7 +139,22 @@ impl HtmlDoc {
     }
 
     pub fn extract_text(&self, page: usize) -> Vec<Glyph> {
-        self.pages.get(page).map(|p| p.glyphs.clone()).unwrap_or_default()
+        let Some(pg) = self.pages.get(page) else { return Vec::new() };
+        let faces = [FaceKind::Reg, FaceKind::Bold, FaceKind::Italic, FaceKind::Mono].map(|k| self.face_for(k));
+        let mut cache: HashMap<(FaceKind, char), f32> = HashMap::new();
+        let mut out = Vec::new();
+        for item in pg.items().iter() {
+            if let Item::Text { x, baseline, text, style, .. } = item {
+                let face = faces[style.kind as usize].as_ref().or(faces[0].as_ref());
+                let mut cx = *x;
+                for ch in text.chars() {
+                    let adv = *cache.entry((style.kind, ch)).or_insert_with(|| unit_adv(face, ch)) * style.size;
+                    out.push(Glyph { ch, r: [cx, baseline - style.size * 0.85, cx + adv, baseline + style.size * 0.25] });
+                    cx += adv;
+                }
+            }
+        }
+        out
     }
 
     pub fn page_links(&self, page: usize) -> Vec<PageLink> {
@@ -128,7 +178,7 @@ impl HtmlDoc {
         ];
 
         let xf = Transform::from_row(sc, 0.0, 0.0, sc, -(x0 as f32), -(y0 as f32));
-        for item in &pg.items {
+        for item in pg.items().iter() {
             match item {
                 Item::Rect { r, color } => {
                     if r[2] < vx0 || r[0] > vx1 || r[3] < vy0 || r[1] > vy1 {
@@ -186,6 +236,16 @@ impl HtmlDoc {
     fn face_for(&self, kind: FaceKind) -> Option<Face<'_>> {
         self.fonts[kind as usize].as_deref().and_then(|d| Face::parse(d, 0).ok())
     }
+}
+
+/// Advance of `ch` in em units, shared by layout and extract_text so both place glyphs alike.
+fn unit_adv(face: Option<&Face<'_>>, ch: char) -> f32 {
+    face.and_then(|f| {
+        let upem = f.units_per_em().max(1) as f32;
+        let g = f.glyph_index(ch).or_else(|| f.glyph_index('?'))?;
+        Some(f.glyph_hor_advance(g).unwrap_or(0) as f32 / upem)
+    })
+    .unwrap_or(0.5)
 }
 
 fn paint(c: u32) -> Paint<'static> {
@@ -419,6 +479,12 @@ struct Layout {
     anchors: HashMap<String, (usize, f64)>,
     buf_anchors: Vec<(String, usize, f32)>,
     buffering: usize,
+    // pages before this index are already packed
+    sealed: usize,
+    limit: u64,
+    // set when layout stopped because memory passed `limit`
+    refused: Option<String>,
+    steps: usize,
     max_x_override: Option<f32>,
     css_rules: Vec<CssRule>,
     // Page styles and boxed layout are only for the Zwake metrics page: applied to any
@@ -447,6 +513,10 @@ impl Layout {
             anchors: HashMap::new(),
             buf_anchors: Vec::new(),
             buffering: 0,
+            sealed: 0,
+            limit: u64::MAX,
+            refused: None,
+            steps: 0,
             max_x_override: None,
             css_rules: Vec::new(),
             dashboard: false,
@@ -471,6 +541,9 @@ impl Layout {
             self.render_table(tbl);
         }
         self.flush_pending_heading();
+        for pg in &mut self.pages {
+            pg.seal();
+        }
         HtmlDoc { title: self.title, pages: self.pages, anchors: self.anchors, fonts: self.fonts }
     }
 
@@ -483,14 +556,8 @@ impl Layout {
             u
         } else {
             let data = self.fonts[kind as usize].as_deref().or(self.fonts[0].as_deref());
-            let u = data
-                .and_then(|d| Face::parse(d, 0).ok())
-                .and_then(|f| {
-                    let upem = f.units_per_em().max(1) as f32;
-                    let g = f.glyph_index(ch).or_else(|| f.glyph_index('?'))?;
-                    Some(f.glyph_hor_advance(g).unwrap_or(0) as f32 / upem)
-                })
-                .unwrap_or(0.5);
+            let face = data.and_then(|d| Face::parse(d, 0).ok());
+            let u = unit_adv(face.as_ref(), ch);
             self.adv_cache.insert((kind, ch), u);
             u
         };
@@ -517,7 +584,21 @@ impl Layout {
         if self.y + needed_h > PAGE_H as f32 - MARGIN_Y && self.y > MARGIN_Y + 4.0 {
             self.pages.push(HtmlPage::default());
             self.y = MARGIN_Y;
+            self.seal_done_pages();
         }
+    }
+
+    /// Packs every page before the last. Layout only ever writes to the last page, but a
+    /// buffer's pages are still shifted later, so nothing is packed while buffering.
+    fn seal_done_pages(&mut self) {
+        if self.buffering > 0 {
+            return;
+        }
+        let done = self.pages.len().saturating_sub(1);
+        for pg in &mut self.pages[self.sealed.min(done)..done] {
+            pg.seal();
+        }
+        self.sealed = self.sealed.max(done);
     }
 
     fn add_gap(&mut self, gap: f32) {
@@ -526,6 +607,7 @@ impl Layout {
             if self.y > PAGE_H as f32 - MARGIN_Y {
                 self.pages.push(HtmlPage::default());
                 self.y = MARGIN_Y;
+                self.seal_done_pages();
             }
         }
     }
@@ -616,7 +698,6 @@ impl Layout {
             shift_page_items(&mut src_pg, shift_x, shift_y);
             let dst = self.pages.last_mut().unwrap();
             dst.items.extend(src_pg.items);
-            dst.glyphs.extend(src_pg.glyphs);
             dst.links.extend(src_pg.links);
             for (id, pg_i, ay) in buf.anchors {
                 if pg_i == 0 {
@@ -643,7 +724,6 @@ impl Layout {
             if pi == 0 {
                 let dst = self.pages.last_mut().unwrap();
                 dst.items.extend(pg.items);
-                dst.glyphs.extend(pg.glyphs);
                 dst.links.extend(pg.links);
             } else {
                 self.pages.push(pg);
@@ -653,6 +733,7 @@ impl Layout {
             self.record_anchor_at(&id, base_pg + pg_i, ay);
         }
         self.y = buf.end_y;
+        self.seal_done_pages();
     }
 
     fn record_anchor_at(&mut self, id: &str, page: usize, y: f32) {
@@ -676,9 +757,22 @@ impl Layout {
         }
     }
 
+    /// Measures memory on every 1024th call and remembers a refusal.
+    fn over_limit(&mut self) -> bool {
+        self.steps += 1;
+        if self.refused.is_none() && self.steps % 1024 == 0 {
+            self.refused = platform::check_memory(platform::private_bytes(), self.limit).err();
+        }
+        self.refused.is_some()
+    }
+
     fn push_text(&mut self, raw: &str) {
         if self.pre_depth > 0 {
             for (li, part) in raw.split('\n').enumerate() {
+                // one <pre> can be the whole file, so the parse loop's check is not enough
+                if self.over_limit() {
+                    return;
+                }
                 if li > 0 {
                     self.flush_line(true);
                 }
@@ -846,15 +940,7 @@ impl Layout {
                     x += w;
                     continue;
                 }
-                let mut cx = x;
-                let mut glyphs = Vec::with_capacity(text.len());
-                for ch in text.chars() {
-                    let adv = self.char_adv(style.kind, ch, style.size);
-                    glyphs.push(Glyph { ch, r: [cx, baseline - style.size * 0.85, cx + adv, baseline + style.size * 0.25] });
-                    cx += adv;
-                }
                 let pg = self.pages.last_mut().unwrap();
-                pg.glyphs.extend(glyphs);
                 if let Some(href) = &style.href {
                     if let Some(target) = parse_href(href) {
                         pg.links.push(PageLink { rect: [x, top, x + w, bottom], target });
@@ -874,6 +960,9 @@ impl Layout {
         let mut in_title = false;
         let mut in_style = false;
         while i < b.len() {
+            if self.over_limit() {
+                return;
+            }
             if let Some(end_tag) = skip_until {
                 if let Some(pos) = find_ci(&src[i..], end_tag) {
                     if in_title {
@@ -941,7 +1030,14 @@ impl Layout {
                     self.close_tag(&name);
                 }
             } else {
-                let next = src[i..].find('<').unwrap_or(src.len() - i);
+                let mut next = src[i..].find('<').unwrap_or(src.len() - i);
+                // A huge <pre> goes through in pieces: the steps below copy their input. Cut just
+                // before a line break, where no entity or word can be split.
+                if next > TEXT_CHUNK {
+                    if let Some(nl) = b[i + TEXT_CHUNK..i + next].iter().position(|&c| c == b'\n') {
+                        next = TEXT_CHUNK + nl;
+                    }
+                }
                 let txt = decode_entities(&src[i..i + next]);
                 self.push_text(&txt);
                 i += next;
@@ -1647,15 +1743,7 @@ impl Layout {
                         continue;
                     }
                     let sw = self.text_width(sp.style.kind, &sp.text, sp.style.size);
-                    let mut gx = tx;
-                    let mut glyphs = Vec::with_capacity(sp.text.len());
-                    for ch in sp.text.chars() {
-                        let adv = self.char_adv(sp.style.kind, ch, sp.style.size);
-                        glyphs.push(Glyph { ch, r: [gx, baseline - sp.style.size * 0.85, gx + adv, baseline + sp.style.size * 0.25] });
-                        gx += adv;
-                    }
                     let pg = self.pages.last_mut().unwrap();
-                    pg.glyphs.extend(glyphs);
                     if let Some(href) = &sp.style.href {
                         if let Some(target) = parse_href(href) {
                             pg.links.push(PageLink { rect: [tx, text_top, tx + sw, text_bot], target });
@@ -1718,7 +1806,6 @@ impl Layout {
             dash_off: 0.0,
         }];
         let mut items_out: Vec<Item> = Vec::new();
-        let mut glyphs_out: Vec<Glyph> = Vec::new();
         let mut i = 0;
         let b = body.as_bytes();
         while i < b.len() {
@@ -1807,12 +1894,6 @@ impl Layout {
                     };
                     let base = oy + ty * sc;
                     let color = st.fill.unwrap_or(TEXT_COLOR);
-                    let mut cx = px;
-                    for ch in t.chars() {
-                        let adv = self.char_adv(FaceKind::Reg, ch, sz);
-                        glyphs_out.push(Glyph { ch, r: [cx, base - sz * 0.85, cx + adv, base + sz * 0.25] });
-                        cx += adv;
-                    }
                     items_out.push(Item::Text {
                         x: px,
                         baseline: base,
@@ -1878,7 +1959,6 @@ impl Layout {
         }
         let pg = self.pages.last_mut().unwrap();
         pg.items.extend(items_out);
-        pg.glyphs.extend(glyphs_out);
         self.y += target_h + 6.0;
         target_w
     }
@@ -1981,12 +2061,161 @@ fn shift_page_items(pg: &mut HtmlPage, dx: f32, dy: f32) {
             }
         }
     }
-    for g in &mut pg.glyphs {
-        g.r[0] += dx; g.r[1] += dy; g.r[2] += dx; g.r[3] += dy;
-    }
     for l in &mut pg.links {
         l.rect[0] += dx; l.rect[1] += dy; l.rect[2] += dx; l.rect[3] += dy;
     }
+}
+
+// ---------- page packing: a plain little endian byte layout, then deflate ----------
+
+fn pack_items(items: &[Item]) -> Vec<u8> {
+    let mut w = Vec::new();
+    let f = |w: &mut Vec<u8>, v: f32| w.extend_from_slice(&v.to_le_bytes());
+    let u = |w: &mut Vec<u8>, v: u32| w.extend_from_slice(&v.to_le_bytes());
+    let opt = |w: &mut Vec<u8>, v: Option<u32>| match v {
+        Some(c) => { w.push(1); u(w, c) }
+        None => w.push(0),
+    };
+    let s = |w: &mut Vec<u8>, t: &str| { u(w, t.len() as u32); w.extend_from_slice(t.as_bytes()) };
+    for item in items {
+        match item {
+            Item::Rect { r, color } => {
+                w.push(0);
+                r.iter().for_each(|&v| f(&mut w, v));
+                u(&mut w, *color);
+            }
+            Item::Path { path, bounds, fill, stroke } => {
+                w.push(1);
+                bounds.iter().for_each(|&v| f(&mut w, v));
+                opt(&mut w, *fill);
+                match stroke {
+                    Some((c, sw, dash)) => {
+                        w.push(1);
+                        u(&mut w, *c);
+                        f(&mut w, *sw);
+                        match dash {
+                            Some((arr, off)) => {
+                                w.push(1);
+                                u(&mut w, arr.len() as u32);
+                                arr.iter().for_each(|&v| f(&mut w, v));
+                                f(&mut w, *off);
+                            }
+                            None => w.push(0),
+                        }
+                    }
+                    None => w.push(0),
+                }
+                let segs: Vec<PathSegment> = path.segments().collect();
+                u(&mut w, segs.len() as u32);
+                for seg in segs {
+                    let pts: &[tiny_skia::Point] = match &seg {
+                        PathSegment::MoveTo(p) => { w.push(0); std::slice::from_ref(p) }
+                        PathSegment::LineTo(p) => { w.push(1); std::slice::from_ref(p) }
+                        PathSegment::QuadTo(a, b) => { w.push(2); f(&mut w, a.x); f(&mut w, a.y); std::slice::from_ref(b) }
+                        PathSegment::CubicTo(a, b, c) => {
+                            w.push(3);
+                            for q in [a, b] { f(&mut w, q.x); f(&mut w, q.y); }
+                            std::slice::from_ref(c)
+                        }
+                        PathSegment::Close => { w.push(4); &[] }
+                    };
+                    for q in pts { f(&mut w, q.x); f(&mut w, q.y); }
+                }
+            }
+            Item::Text { x, baseline, top, bottom, width, text, style } => {
+                w.push(2);
+                for v in [*x, *baseline, *top, *bottom, *width, style.size] { f(&mut w, v); }
+                w.push(style.kind as u8 | (style.underline as u8) << 4 | (style.strike as u8) << 5);
+                u(&mut w, style.color);
+                opt(&mut w, style.bg);
+                match &style.href {
+                    Some(h) => { w.push(1); s(&mut w, h) }
+                    None => w.push(0),
+                }
+                s(&mut w, text);
+            }
+        }
+    }
+    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+    // writing to a Vec cannot fail
+    let _ = enc.write_all(&w);
+    enc.finish().unwrap_or_default()
+}
+
+struct Rd<'a>(&'a [u8]);
+
+impl Rd<'_> {
+    fn take(&mut self, n: usize) -> Option<&[u8]> {
+        if self.0.len() < n { return None }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Some(a)
+    }
+    fn b(&mut self) -> Option<u8> { self.take(1).map(|a| a[0]) }
+    fn u(&mut self) -> Option<u32> { self.take(4).map(|a| u32::from_le_bytes([a[0], a[1], a[2], a[3]])) }
+    fn f(&mut self) -> Option<f32> { self.u().map(f32::from_bits) }
+    fn f4(&mut self) -> Option<[f32; 4]> { Some([self.f()?, self.f()?, self.f()?, self.f()?]) }
+    fn opt(&mut self) -> Option<Option<u32>> { if self.b()? == 1 { Some(Some(self.u()?)) } else { Some(None) } }
+    fn s(&mut self) -> Option<String> { let n = self.u()? as usize; Some(String::from_utf8_lossy(self.take(n)?).into_owned()) }
+}
+
+/// Inverse of pack_items. A damaged block yields the items read so far, never a panic.
+fn unpack_items(packed: &[u8]) -> Vec<Item> {
+    let mut raw = Vec::new();
+    if flate2::read::DeflateDecoder::new(packed).read_to_end(&mut raw).is_err() {
+        return Vec::new();
+    }
+    let mut r = Rd(&raw);
+    let mut out = Vec::new();
+    while let Some(tag) = r.b() {
+        let item = match tag {
+            0 => (|| Some(Item::Rect { r: r.f4()?, color: r.u()? }))(),
+            1 => (|| {
+                let bounds = r.f4()?;
+                let fill = r.opt()?;
+                let stroke = if r.b()? == 1 {
+                    let (c, sw) = (r.u()?, r.f()?);
+                    let dash = if r.b()? == 1 {
+                        let n = r.u()? as usize;
+                        let arr = (0..n).map(|_| r.f()).collect::<Option<Vec<f32>>>()?;
+                        Some((arr, r.f()?))
+                    } else {
+                        None
+                    };
+                    Some((c, sw, dash))
+                } else {
+                    None
+                };
+                let mut pb = PathBuilder::new();
+                for _ in 0..r.u()? {
+                    match r.b()? {
+                        0 => pb.move_to(r.f()?, r.f()?),
+                        1 => pb.line_to(r.f()?, r.f()?),
+                        2 => pb.quad_to(r.f()?, r.f()?, r.f()?, r.f()?),
+                        3 => pb.cubic_to(r.f()?, r.f()?, r.f()?, r.f()?, r.f()?, r.f()?),
+                        _ => pb.close(),
+                    }
+                }
+                Some(Item::Path { path: pb.finish()?, bounds, fill, stroke })
+            })(),
+            _ => (|| {
+                let [x, baseline, top, bottom] = r.f4()?;
+                let (width, size) = (r.f()?, r.f()?);
+                let flags = r.b()?;
+                let kind = [FaceKind::Reg, FaceKind::Bold, FaceKind::Italic, FaceKind::Mono][(flags & 3) as usize];
+                let color = r.u()?;
+                let bg = r.opt()?;
+                let href = if r.b()? == 1 { Some(r.s()?) } else { None };
+                let style = Style { kind, size, color, bg, underline: flags & 16 != 0, strike: flags & 32 != 0, href };
+                Some(Item::Text { x, baseline, top, bottom, width, text: r.s()?, style })
+            })(),
+        };
+        match item {
+            Some(i) => out.push(i),
+            None => break,
+        }
+    }
+    out
 }
 
 fn parse_svg_transform(s: &str) -> Transform {
@@ -2648,6 +2877,37 @@ mod tests {
         assert_eq!(links.len(), 2);
         assert_eq!(links[0].target, LinkTarget::Uri("https://azaro.org".into()));
         assert_eq!(links[1].target, LinkTarget::Anchor("top".into()));
+    }
+
+    #[test]
+    fn long_text_cut_in_pieces_keeps_every_line() {
+        for tag in ["pre", "p"] {
+            let mut src = format!("<{tag}>");
+            for i in 0..20000 {
+                src.push_str(&format!("line{i} &amp; x\n"));
+            }
+            assert!(src.len() > TEXT_CHUNK * 3);
+            let doc = HtmlDoc::from_str(&src);
+            let got: String = (0..doc.page_count()).flat_map(|p| doc.extract_text(p)).map(|g| g.ch).filter(|c| !c.is_whitespace()).collect();
+            let want: String = (0..20000).map(|i| format!("line{i}&x")).collect();
+            assert!(got == want, "{tag}: text was lost or changed");
+        }
+    }
+
+    #[test]
+    fn packed_pages_round_trip_every_item_kind() {
+        let src = r#"<blockquote>quote</blockquote><pre>code</pre><p><a href="https://azaro.org">link</a>
+            <mark>marked</mark> <u>under</u> <s>struck</s> <b>bold</b> <i>it</i> <code>mono</code></p>
+            <svg width="200" height="100"><circle cx="50" cy="50" r="40" fill="red" stroke="blue" stroke-dasharray="4 2"/>
+            <path d="M10 10 Q 50 0 90 10 C 100 40 60 90 10 90 Z" fill="green"/><text x="10" y="20">label</text></svg>"#;
+        let doc = HtmlDoc::from_str(src);
+        let packed = doc.pages[0].packed.as_ref().expect("finished pages are packed");
+        let items = unpack_items(packed);
+        assert!(items.iter().any(|i| matches!(i, Item::Path { stroke: Some((_, _, Some(_))), .. })));
+        assert!(items.iter().any(|i| matches!(i, Item::Text { style, .. } if style.href.is_some())));
+        assert!(items.iter().any(|i| matches!(i, Item::Rect { .. })));
+        // packing what was unpacked gives the same bytes back, so nothing is lost on the way
+        assert_eq!(&pack_items(&items), packed);
     }
 
     #[test]

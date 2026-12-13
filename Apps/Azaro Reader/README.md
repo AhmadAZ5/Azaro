@@ -4,7 +4,7 @@ A very light PDF and HTML reader and editor.
 
 ## Goals
 
-- Under 20 MB of RAM with many documents open.
+- Under 50 MB of private RAM at all times, PDF and HTML alike; a file that would break it is refused with a clear message.
 - Loads only the current page plus 3 pages before and 3 after.
 - View tab for reading, highlight and drawing, plus an Editor tab for editing text.
 - Opens and edits HTML files.

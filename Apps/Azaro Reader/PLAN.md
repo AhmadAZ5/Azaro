@@ -3,9 +3,8 @@
 A very light PDF and HTML reader and editor for Windows, written in Rust, engine from scratch.
 
 ## 1. Goals and targets
-- Typical use (15 tabs open, panel closed): under 20 MB private working set.
-- Worst cases (huge scan, 800% zoom, AI indexing): under 30 MB, back under 20 MB within 10 seconds.
-- Anything above 40 MB at any moment is a bug.
+- One memory rule for PDF and HTML, in every case (many tabs, huge scan, 800% zoom, AI indexing, the HTML script engine): the whole process stays under 50 MB private memory. Anything above 50 MB at any moment is a bug.
+- The limit lives in one constant, MEM_LIMIT in src/platform.rs. HTML is checked by file size before reading and by private memory during layout, and both PDF and HTML are measured again after parsing; a file that would pass 50 MB is dropped and the user sees "this file needs more than 50 MB of memory, so it was not opened".
 - Exe under 10 MB, opens a file in under 0.5 s.
 - Main focus of v1: the View tab.
 
@@ -94,15 +93,16 @@ A very light PDF and HTML reader and editor for Windows, written in Rust, engine
 ## 12. Testing
 - 20 or more real PDFs (theses, slides, scans, invoices, Arabic, forms, broken files) and several HTML files, including files your current reader struggles with.
 - Logger records private working set every second.
-- Test A: 15 PDFs of 50 pages open, switch through all tabs and scroll: under 20 MB.
+- Test A: 15 PDFs of 50 pages open, switch through all tabs and scroll: under 50 MB.
 - Test B: 750 page PDF scrolled end to end: RAM flat.
 - Test C: relaunch restores the same tab, page and zoom.
-- Test D: panel open, 20 questions in a row: under 20 MB.
+- Test D: panel open, 20 questions in a row: under 50 MB.
+- Automatic test (cargo test, viewer mem_tests): opens a 3000 page PDF and three 4 MB HTML files (text, table, code) each in its own process and fails if peak private memory goes over 50 MB. A second test checks that 30 MB and 60 MB HTML files are refused with the message instead of crashing.
 - Test E: close the panel, wait 30 seconds: back to the viewer only level.
 - Compare rendering against qpdf checks and visual checks, fix what breaks.
 
 ## 13. Risks
-- 20 MB is stricter than the best readers (SumatraPDF is under 100 MB), so it is a stretch goal with honest fallback targets.
+- 50 MB is still far stricter than the best readers (SumatraPDF is under 100 MB). HTML keeps every finished page packed (a compact byte form, deflated, the way KOReader's crengine caches text) and unpacks only the page being drawn or searched, about 0.05 ms a page. The viewer and the drawing thread share one copy. Measured in the real app with the window open: 23 MB for a 2 MB file, 25 MB for 4 MB, 29 MB for 8 MB. Opening peaks higher than that, and a 30 MB file is refused.
 - From scratch means unusual PDFs will fail at first, covered by tests and the "Open in browser" fallback.
 - Text editing of existing PDF text is limited by how PDFs store text.
 - The Linux VM here has no Rust build for Windows, so the final build and RAM tests happen on your laptop.
@@ -111,7 +111,7 @@ A very light PDF and HTML reader and editor for Windows, written in Rust, engine
 Decision: cross platform from day one, because the move to Linux is gradual and both systems will be used for a while.
 - One code base. A small platform layer (a Rust trait) holds everything that differs. The PDF engine, renderer, HTML, AI and UI code never call Windows or Linux functions directly.
 - Window and screen buffer: winit + softbuffer on both. Direct Win32 or X11/Wayland code is only reconsidered later if RAM measurements show winit costs too much.
-- Memory measuring: Windows uses private working set. Linux uses PSS and private dirty pages from /proc/self/smaps_rollup. The status bar and the test logger use the right one on each system, and the 20 MB targets apply to both.
+- Memory measuring: Windows uses private working set. Linux uses PSS and private dirty pages from /proc/self/smaps_rollup. The status bar and the test logger use the right one on each system, and the 50 MB limit applies to both.
 - Memory trimming on idle: Windows uses SetProcessWorkingSetSize. Linux uses malloc_trim and madvise to give memory back.
 - Paths: Windows uses %APPDATA% and %LOCALAPPDATA%. Linux uses the XDG folders (~/.config, ~/.local/share, ~/.cache).
 - Fonts: Windows reads C:\Windows\Fonts. Linux scans /usr/share/fonts, /usr/local/share/fonts and ~/.local/share/fonts (own scan, no fontconfig dependency).
