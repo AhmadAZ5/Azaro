@@ -22,9 +22,20 @@ pub struct Proposal {
 
 /// The line "TEAM login: sara=haiku, omar=sonnet"
 pub fn proposal(reply: &str) -> Option<Proposal> {
-    let line = reply.lines().find_map(|l| l.trim().strip_prefix("TEAM "))?;
+    // models wrap the line in bold, bullets or quotes, and sometimes change its case
+    let noise = |c: char| c.is_whitespace() || matches!(c, '*' | '_' | '`' | '-' | '>' | '#' | '•');
+    let (exact, line) = reply.lines().find_map(|l| {
+        let l = l.trim_matches(noise);
+        let head = l.get(..5)?;
+        head.eq_ignore_ascii_case("TEAM ").then(|| (head == "TEAM ", &l[5..]))
+    })?;
     let (group, list) = line.split_once(':')?;
-    let group = group.trim().to_lowercase();
+    // a lowercase "team work: ..." sentence is prose unless it names models with =
+    if !exact && !list.contains('=') {
+        return None;
+    }
+    let list = list.trim_matches(noise);
+    let group = group.trim_matches(noise).to_lowercase();
     let members: Vec<(String, Option<String>)> = list
         .split(',')
         .filter_map(|entry| {
@@ -142,6 +153,10 @@ mod tests {
         assert_eq!(found.group, "login");
         assert_eq!(found.members, vec![("sara".into(), Some("haiku".into())), ("omar".into(), Some("sonnet".into())), ("bob".into(), None)]);
         assert!(proposal("no team here").is_none() && proposal("TEAM ../x: sara").is_none());
+        // wrapped in markdown or lowercase still counts, plain prose does not
+        let wrapped = proposal("ok\n- **TEAM login: sara=haiku, omar=sonnet**").unwrap();
+        assert_eq!((wrapped.group.as_str(), wrapped.members.len()), ("login", 2));
+        assert!(proposal("team login: sara=haiku").is_some() && proposal("team work: we all pitch in").is_none());
         let members = vec!["sara".to_string(), "omar".to_string()];
         assert_eq!(mentions("@Omar do a, then @sara do b. @omar again, @bob no", &members), ["omar", "sara"]);
         let names = ["sara", "omar"];

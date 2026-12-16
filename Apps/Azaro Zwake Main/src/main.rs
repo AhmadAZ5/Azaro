@@ -4,7 +4,6 @@
 mod draw;
 mod font;
 mod platform;
-mod rema_view;
 mod state;
 
 use std::num::NonZeroU32;
@@ -92,7 +91,6 @@ impl App {
                 self.state.status_line = format!("Timer set to {m}m");
             }
             HitAction::SyncCal => self.state.sync_calendars(),
-            HitAction::OpenRemaUi => self.state.open_or_wake_rema_ui(),
             HitAction::StopActive => self.state.stop_active(),
             HitAction::SendInput => self.state.send_input(),
             HitAction::GateAllow => self.state.answer_gate_bool(true),
@@ -124,7 +122,7 @@ impl App {
             }
             HitAction::DeleteRoom(i) => self.state.delete_room(i),
             HitAction::OpenDropFolder => platform::open_folder(&self.state.workspace.join("DropPoint")),
-            HitAction::AskRemaPreset(prompt) => self.state.send_to_rema(&prompt),
+            HitAction::AskDeskPreset(prompt) => self.state.send_to_desk(&prompt),
         }
         self.redraw();
     }
@@ -280,11 +278,6 @@ impl ApplicationHandler<AppEvent> for App {
             self.state.intro.tick(dt);
             changed = true;
             el.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(33)));
-        } else if self.state.show_rema_panel() {
-            if self.state.tick_rema_anim(dt) {
-                changed = true;
-            }
-            el.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(50)));
         } else if self.state.timer.running {
             changed = true;
             el.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_secs(1)));
@@ -409,7 +402,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("azaro-main-intro-key-{}", std::process::id()));
         let data = tmp.join("data");
         let ws = data.join("main").join("workspace");
-        let mut s = MainState::with_paths(data, ws, None, None, None, true, Arc::new(|| {}));
+        let mut s = MainState::with_paths(data, ws, None, None, true, Arc::new(|| {}));
 
         assert!(s.intro.active());
         assert!(!apply_intro_key(&mut s, &Key::Character("a".into())));

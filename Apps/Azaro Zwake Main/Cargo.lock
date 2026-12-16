@@ -145,7 +145,6 @@ name = "azaro-zwake-main"
 version = "0.1.0"
 dependencies = [
  "azaro-zwake",
- "png",
  "serde_json",
  "softbuffer",
  "tiny-skia 0.12.0",

@@ -287,7 +287,7 @@ impl Desk {
     pub fn save(&self, main_dir: &Path) -> io::Result<()> {
         fs::create_dir_all(main_dir)?;
         let desk_path = main_dir.join("desk.json");
-        // Keep external keys such as Azaro Rema's `outfit` entry intact in the shared file
+        // Preserve any extra keys intact in the shared file
         let mut root = fs::read_to_string(&desk_path)
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -439,31 +439,6 @@ pub fn main_workspace(data: &Path) -> PathBuf {
     let ws = data.join("main").join("workspace");
     let _ = fs::create_dir_all(&ws);
     ws
-}
-
-/// Resolves `Apps/Azaro Rema` beside the repo/exe when present, otherwise `data/main/workspace`
-pub fn rema_workspace(cwd: &Path, data: &Path) -> PathBuf {
-    let mut probe = Some(cwd.to_path_buf());
-    while let Some(dir) = probe {
-        let candidate = dir.join("Apps").join("Azaro Rema");
-        if candidate.is_dir() {
-            return candidate;
-        }
-        probe = dir.parent().map(Path::to_path_buf);
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let mut p = exe.parent().map(Path::to_path_buf);
-        while let Some(dir) = p {
-            let candidate = dir.join("Apps").join("Azaro Rema");
-            if candidate.is_dir() {
-                return candidate;
-            }
-            p = dir.parent().map(Path::to_path_buf);
-        }
-    }
-    let fallback = data.join("main").join("workspace");
-    let _ = fs::create_dir_all(&fallback);
-    fallback
 }
 
 pub fn valid_ics_url(url: &str) -> bool {
@@ -713,7 +688,7 @@ pub struct ApplyOutcome {
     pub run_jobs: Vec<(String, String)>,
 }
 
-/// Strictly validates Rema's directive lines; ignores malformed or unsafe lines without failing
+/// Strictly validates desk directive lines; ignores malformed or unsafe lines without failing
 pub fn apply_reply(reply: &str, desk: &mut Desk, workspace: &Path) -> ApplyOutcome {
     let mut out = ApplyOutcome { changed: false, notes: Vec::new(), open_room: None, run_jobs: Vec::new() };
     for raw in reply.lines() {
@@ -861,22 +836,90 @@ pub fn apply_reply(reply: &str, desk: &mut Desk, workspace: &Path) -> ApplyOutco
     out
 }
 
-/// Rooms open in Azaro Terminal, never in a cmd window
-pub fn launch_room_command(terminal: &Path, exe: &Path, room_path: &Path) -> Result<Command, String> {
-    if !room_path.is_dir() {
-        return Err(format!("room folder missing: {}", room_path.display()));
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TerminalLaunch {
+    AzaroTerminal,
+    DefaultShell,
+}
+
+#[cfg(windows)]
+fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Builds the command to open a terminal in `folder`, using Azaro Terminal when installed
+/// and falling back to the OS default shell when `terminal` is `None`.
+pub fn launch_terminal_command(terminal: Option<&Path>, folder: &Path, program: Option<&Path>, args: &[&str]) -> Result<(Command, TerminalLaunch), String> {
+    if !folder.is_dir() {
+        return Err(format!("folder missing: {}", folder.display()));
     }
-    let mut cmd = Command::new(terminal);
-    cmd.arg(exe).arg("--folder").arg(room_path).current_dir(room_path);
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let (mut cmd, kind) = if let Some(term) = terminal {
+        let mut c = Command::new(term);
+        if let Some(prog) = program {
+            c.arg(prog).args(args);
+        }
+        (c, TerminalLaunch::AzaroTerminal)
+    } else {
+        #[cfg(windows)]
+        let c = {
+            let mut c = Command::new("powershell");
+            c.arg("-NoExit");
+            if let Some(prog) = program {
+                let mut parts = vec![ps_quote(&prog.to_string_lossy())];
+                parts.extend(args.iter().map(|a| ps_quote(a)));
+                c.arg("-Command").arg(format!("& {}", parts.join(" ")));
+            }
+            c
+        };
+        #[cfg(not(windows))]
+        let c = {
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".to_string());
+            let mut c = Command::new(shell);
+            if let Some(prog) = program {
+                c.arg("-lc").arg("exec \"$@\"").arg("sh").arg(prog).args(args);
+            }
+            c
+        };
+        (c, TerminalLaunch::DefaultShell)
+    };
+    cmd.current_dir(folder).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    Ok((cmd, kind))
+}
+
+/// Rooms open in Azaro Terminal when installed, or fall back to the default shell
+pub fn launch_room_command(terminal: &Path, exe: &Path, room_path: &Path) -> Result<Command, String> {
+    let room_str = room_path.to_string_lossy();
+    let (cmd, _) = launch_terminal_command(Some(terminal), room_path, Some(exe), &["--folder", &room_str])?;
     Ok(cmd)
 }
 
-pub fn launch_room(room_path: &Path) -> Result<(), String> {
+pub fn launch_room(room_path: &Path) -> Result<TerminalLaunch, String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate zwake exe: {e}"))?;
-    let terminal = find_app_exe(&exe, "Azaro Terminal").ok_or("Azaro Terminal.exe not found, build Apps/Azaro Terminal first")?;
-    launch_room_command(&terminal, &exe, room_path)?.spawn().map_err(|e| format!("could not open room: {e}"))?;
-    Ok(())
+    let terminal = find_app_exe(&exe, "Azaro Terminal");
+    let room_str = room_path.to_string_lossy();
+    let (mut cmd, kind) = launch_terminal_command(terminal.as_deref(), room_path, Some(&exe), &["--folder", &room_str])?;
+    cmd.spawn().map_err(|e| format!("could not open room: {e}"))?;
+    Ok(kind)
+}
+
+/// Opens a shell (or command) inside Azaro Terminal when installed, falling back to the default shell.
+pub fn launch_shell(folder: &Path, command: Option<&str>) -> Result<TerminalLaunch, String> {
+    let terminal = std::env::current_exe().ok().and_then(|exe| find_app_exe(&exe, "Azaro Terminal"));
+    let trimmed = command.map(str::trim).filter(|s| !s.is_empty());
+    let (mut cmd, kind) = if let Some(line) = trimmed {
+        #[cfg(windows)]
+        {
+            launch_terminal_command(terminal.as_deref(), folder, Some(Path::new("powershell")), &["-NoExit", "-Command", line])?
+        }
+        #[cfg(not(windows))]
+        {
+            launch_terminal_command(terminal.as_deref(), folder, Some(Path::new("sh")), &["-lc", line])?
+        }
+    } else {
+        launch_terminal_command(terminal.as_deref(), folder, None, &[])?
+    };
+    cmd.spawn().map_err(|e| format!("could not open terminal: {e}"))?;
+    Ok(kind)
 }
 
 /// Where the Azaro apps live, each with its own docs/Missing features.md
@@ -885,7 +928,7 @@ pub fn apps_folder() -> String {
     find_app_exe(&exe, "Azaro Terminal").and_then(|t| t.ancestors().nth(3).map(|p| p.display().to_string())).unwrap_or_else(|| r"D:\AZ\Azaro\Apps".into())
 }
 
-/// Lean desk briefing for Rema: holds only the map, task/reminder titles, DropPoint files and rule to stay light
+/// Lean desk briefing for Zwake Main: holds only the map, task/reminder titles, DropPoint files and rule to stay light
 pub fn briefing(desk: &Desk, workspace: &Path, today: &str) -> String {
     let rooms = if desk.rooms.is_empty() {
         "none yet".into()
@@ -954,7 +997,7 @@ pub fn briefing(desk: &Desk, workspace: &Path, today: &str) -> String {
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
     format!(
-        "You are Rema, Eng.Awni's warm, sharp, organized chief of staff in Zwake Main (his room of operations).\n\
+        "You are Eng.Awni's chief of staff in Zwake Main (his room of operations).\n\
          Rules:\n\
          1- Answer Eng.Awni in plain English, a few short sentences (no markdown, no em dashes, no tildes).\n\
          2- Never edit project files, run code, or check technical details yourself so your context stays tiny. Organize drops into rooms, prepare day and week plans, help him study, update tasks/reminders/rooms, and delegate project work to a room's team using RUN.\n\
@@ -975,7 +1018,7 @@ pub fn briefing(desk: &Desk, workspace: &Path, today: &str) -> String {
             DROP: filename => room_name\n\
             OPEN: room_name\n\
             RUN: room_name => clear goal for the room team\n\
-         4- When you emit RUN:, Zwake runs that room's team in the background inside its folder with autopilot and Rema-only allow permissions, brings only risky steps or product choices to Eng.Awni, asks the room head alone whether it does the job for Eng.Awni, then opens the real app and checks it with screenshots, and wakes you to update the desk and report back in plain words.\n\
+         4- When you emit RUN:, Zwake runs that room's team in the background inside its folder with autopilot and main-only allow permissions, brings only risky steps or product choices to Eng.Awni, asks the room head alone whether it does the job for Eng.Awni, then opens the real app and checks it with screenshots, and wakes you to update the desk and report back in plain words.\n\
          5- What the Azaro apps still lack is listed per app in {}\\<app>\\docs\\Missing features.md. Read those when Eng.Awni asks what is missing.\n\
          Today: {today}.\n\
          DropPoint files: {}\n\
@@ -990,7 +1033,7 @@ pub fn briefing(desk: &Desk, workspace: &Path, today: &str) -> String {
     )
 }
 
-/// Prompt sent to wake Rema in /main once a background room job finishes or needs escalation
+/// Prompt sent to wake the desk in /main once a background room job finishes or needs escalation
 pub fn wake_prompt(room: &str, goal: &str, confirmed: bool, summary: &str) -> String {
     if summary.starts_with("NOT CHECKED:") {
         format!(
@@ -1012,17 +1055,6 @@ pub fn wake_prompt(room: &str, goal: &str, confirmed: bool, summary: &str) -> St
     }
 }
 
-pub fn write_status(main_dir: &Path, event: &str, source: &str, message: &str) {
-    let _ = fs::create_dir_all(main_dir);
-    let updated_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let body = json!({"event": event, "source": source, "message": message, "updated_at": updated_at});
-    let _ = fs::write(main_dir.join("rema-status.json"), body.to_string());
-}
-
-pub fn find_rema_exe(current_exe: &Path) -> Option<PathBuf> {
-    find_app_exe(current_exe, "Azaro Rema")
-}
-
 pub fn find_zwake_main_exe(current_exe: &Path) -> Option<PathBuf> {
     find_app_exe(current_exe, "Azaro Zwake Main")
 }
@@ -1036,7 +1068,7 @@ pub fn launch_main_app() -> Result<String, String> {
     Ok("opened Azaro Zwake Main".into())
 }
 
-pub fn rema_route(store: &crate::store::Store) -> Vec<(crate::team::Kind, Option<String>, &'static str)> {
+pub fn desk_route(store: &crate::store::Store) -> Vec<(crate::team::Kind, Option<String>, &'static str)> {
     let claude_low = store.limiter().reached().is_some()
         || crate::limits::fetch(crate::team::Kind::Claude).ok().is_some_and(|ls| ls.iter().any(|l| l.left <= 5));
     let mut route = Vec::new();
@@ -1059,101 +1091,6 @@ pub fn find_app_exe(current_exe: &Path, app: &str) -> Option<PathBuf> {
     }
     candidates.push(Path::new(r"D:\AZ\Azaro\Apps").join(app).join("dist").join(&file));
     candidates.into_iter().find(|p| p.is_file())
-}
-
-pub fn launch_or_wake_rema() -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot locate zwake exe: {e}"))?;
-    let Some(rema_exe) = find_rema_exe(&exe) else {
-        return Err("Azaro Rema.exe not found yet, build Apps/Azaro Rema first".into());
-    };
-    // a second launch only wakes the running window (single instance event)
-    Command::new(&rema_exe).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("could not launch Rema: {e}"))?;
-    Ok("Rema opened or woken on the right edge".into())
-}
-
-fn run_provider_turn(kind: crate::team::Kind, model: Option<String>, prompt: &str, store: &crate::store::Store) -> Result<String, String> {
-    use crate::link::{Event, Job, Link, Msg, Stopper};
-    let (tx, rx) = std::sync::mpsc::channel();
-    let link = Link { who: "rema".into(), tx };
-    let job = Job { prompt: prompt.into(), model, session: None, effort: (kind == crate::team::Kind::Claude).then_some("low"), mcp: false, cwd: None, stop: Stopper::default() };
-    let handle = std::thread::spawn(move || match kind {
-        crate::team::Kind::Claude => crate::claude::turn(job, &link),
-        crate::team::Kind::Gemini => crate::gemini::turn(job, &link),
-        crate::team::Kind::Codex => Err(io::Error::other("codex not wired")),
-    });
-    let mut reply = String::new();
-    let mut err_note = None;
-    while let Ok(Msg::From(_, ev)) = rx.recv() {
-        match ev {
-            Event::Say(s) => {
-                if !reply.is_empty() && !reply.ends_with('\n') {
-                    reply.push('\n');
-                }
-                reply.push_str(&s);
-            }
-            Event::Chunk(c) => reply.push_str(&c),
-            Event::Ask { looks, reply: answer, .. } => {
-                let _ = answer.send(looks);
-            }
-            Event::Limits(ls) if kind == crate::team::Kind::Claude => {
-                if let Some(week) = ls.iter().find(|l| l.label == "week") {
-                    let mut limiter = store.limiter();
-                    let _ = limiter.read(100 - week.left.min(100), week.resets, &chat::stamp());
-                    let _ = store.save_limiter(&limiter);
-                }
-            }
-            Event::Note(n) if n.starts_with("turn ended with an error") => err_note = Some(n),
-            _ => {}
-        }
-    }
-    match handle.join() {
-        Ok(Ok(())) if err_note.is_none() && !reply.trim().is_empty() => Ok(reply),
-        Ok(Ok(())) => Err(err_note.unwrap_or_else(|| "empty reply".into())),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err("turn panicked".into()),
-    }
-}
-
-pub fn run_ask_cli(prompt: &str) -> (bool, String, String) {
-    let clean = prompt.trim();
-    if clean.is_empty() {
-        return (false, "Ask something first.".into(), "none".into());
-    }
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let Ok(data) = crate::store::data_folder() else {
-        return (false, "Cannot find azaro-zwake-data.".into(), "none".into());
-    };
-    let folder = rema_workspace(&cwd, &data);
-    let _ = std::env::set_current_dir(&folder);
-    let Ok(store) = crate::store::Store::open(&folder, &data) else {
-        return (false, "Cannot open Zwake store.".into(), "none".into());
-    };
-    let main_dir = data.join("main");
-    let mut desk = Desk::load(&main_dir);
-    let today = today_ymd();
-    let full_prompt = format!("<zwake>\n{}\n</zwake>\n\nYou are speaking from a small speech bubble on the desktop: answer in at most 5 short plain sentences of about 12 words, no markdown, no lists.
-
-{clean}", briefing(&desk, &folder, &today));
-
-    let route = rema_route(&store);
-
-    let mut last_err = String::from("No provider succeeded");
-    for (kind, model, label) in route {
-        match run_provider_turn(kind, model, &full_prompt, &store) {
-            Ok(raw) => {
-                let outcome = apply_reply(&raw, &mut desk, &folder);
-                if outcome.changed {
-                    let _ = desk.save(&main_dir);
-                }
-                let plain = crate::hq::plain(&raw);
-                write_status(&main_dir, "done", label, &format!("Rema replied via {label}"));
-                return (true, plain, label.into());
-            }
-            Err(e) => last_err = e,
-        }
-    }
-    write_status(&main_dir, "failed", "rema", &last_err);
-    (false, last_err, "none".into())
 }
 
 #[cfg(test)]
@@ -1264,47 +1201,63 @@ mod tests {
     }
 
     #[test]
-    fn desk_save_preserves_outfit_and_bad_layout_falls_back() {
+    fn desk_save_preserves_extra_keys_and_bad_layout_falls_back() {
         let root = scratch();
         let existing = json!({
-            "outfit": {"body": "bare", "glasses": "gold", "hair_style": "ponytail", "outfit": "turtleneck"},
-            "extra_from_rema": 42,
+            "extra_from_desk": 42,
             "layout": {"desk_height": -5, "cal_width": "bad", "tasks_height": 0, "rooms_width": 9999999}
         });
         fs::write(root.join("desk.json"), serde_json::to_string_pretty(&existing).unwrap()).unwrap();
 
         let mut loaded = Desk::load(&root);
         assert_eq!(loaded.layout, DeskLayout::default());
-        loaded.tasks.push(TaskItem { text: "Keep outfit".into(), note: "".into(), state: TaskState::Empty });
+        loaded.tasks.push(TaskItem { text: "Keep extra".into(), note: "".into(), state: TaskState::Empty });
         loaded.layout.cal_width = Some(30);
         loaded.save(&root).unwrap();
 
         let saved: Value = serde_json::from_str(&fs::read_to_string(root.join("desk.json")).unwrap()).unwrap();
-        assert_eq!(saved["outfit"], existing["outfit"]);
-        assert_eq!(saved["extra_from_rema"], 42);
+        assert_eq!(saved["extra_from_desk"], 42);
         assert_eq!(saved["layout"]["cal_width"], 30);
-        assert_eq!(saved["tasks"][0]["text"], "Keep outfit");
+        assert_eq!(saved["tasks"][0]["text"], "Keep extra");
     }
 
     #[test]
-    fn writes_status_json_and_locates_rema_exe() {
+    fn locates_app_exe_beside_zwake() {
         let root = scratch();
-        write_status(&root, "done", "claude", "claude finished");
-        let saved: Value = serde_json::from_str(&fs::read_to_string(root.join("rema-status.json")).unwrap()).unwrap();
-        assert_eq!(saved["event"], "done");
-        assert_eq!(saved["source"], "claude");
-        assert_eq!(saved["message"], "claude finished");
-        assert!(saved["updated_at"].as_u64().is_some());
-
         let zwake_dir = root.join("Apps").join("Azaro Zwake").join("dist");
-        let rema_dir = root.join("Apps").join("Azaro Rema").join("dist");
+        let term_dir = root.join("Apps").join("Azaro Terminal").join("dist");
         fs::create_dir_all(&zwake_dir).unwrap();
-        fs::create_dir_all(&rema_dir).unwrap();
+        fs::create_dir_all(&term_dir).unwrap();
         let fake_zwake = zwake_dir.join("Azaro Zwake.exe");
-        let fake_rema = rema_dir.join("Azaro Rema.exe");
+        let fake_term = term_dir.join("Azaro Terminal.exe");
         fs::write(&fake_zwake, "").unwrap();
-        fs::write(&fake_rema, "").unwrap();
-        let found = find_rema_exe(&fake_zwake).unwrap();
-        assert_eq!(found.canonicalize().unwrap(), fake_rema.canonicalize().unwrap());
+        fs::write(&fake_term, "").unwrap();
+        let found = find_app_exe(&fake_zwake, "Azaro Terminal").unwrap();
+        assert_eq!(found.canonicalize().unwrap(), fake_term.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn terminal_launch_uses_azaro_terminal_and_falls_back_to_default_shell() {
+        let dir = std::env::temp_dir();
+        let (azaro_cmd, kind) = launch_terminal_command(
+            Some(Path::new("Azaro Terminal.exe")),
+            &dir,
+            Some(Path::new("Azaro Zwake.exe")),
+            &["--folder", "."],
+        )
+        .unwrap();
+        assert_eq!(kind, TerminalLaunch::AzaroTerminal);
+        assert_eq!(azaro_cmd.get_program(), std::ffi::OsStr::new("Azaro Terminal.exe"));
+
+        let (fallback_cmd, kind) = launch_terminal_command(
+            None,
+            &dir,
+            Some(Path::new("Azaro Zwake.exe")),
+            &["--folder", "."],
+        )
+        .unwrap();
+        assert_eq!(kind, TerminalLaunch::DefaultShell);
+        let prog = fallback_cmd.get_program().to_string_lossy().to_ascii_lowercase();
+        assert!(prog.contains("powershell") || prog.contains("sh"));
     }
 }

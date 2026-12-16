@@ -5,7 +5,6 @@ edition = "2024"
 
 [dependencies]
 azaro-zwake = { path = "../Azaro Zwake" }
-png = "0.18"
 serde_json = "1"
 softbuffer = "0.4"
 tiny-skia = "0.12.0"

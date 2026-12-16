@@ -17,9 +17,9 @@ zwake main       opens Azaro Zwake Main (standalone operations room; --tui for t
 Right click a folder and pick `Open in Zwake` (Windows 11: under `Show more options`). `.\install-menu.ps1` adds it, `.\install-menu.ps1 -Remove` takes it away
 
 1. A title screen with a slow sunrise, moving waves, the Zwake logo (it stays top left in HQ when the window is at least 102 wide), and a short what's new highlight under the version (when the window is wide enough) that stays until `enter` (`enter` during the rise finishes it first, `Ctrl+C` quits). Then HQ: a desk per AI, the chat you are in, your inbox when someone needs you, your line at the bottom, and the one-line what's new summary inside the first welcome of each new version
-2. HQ opens empty: nobody is on the team and no AI program is started until `/add` or `/resume`. `/add sara` brings back someone you had in this folder with their model and memory, `/resume` brings back the team that was here last time (anyone else stays saved, `/add` them by name), with the crown, group chats and old chat text. `F2` opens the team box: arrows pick, `space` kills or wakes, `m` picks a model (live from `claude`, `agy models`, `codex debug models`), `p` crowns your right hand, `u` mutes, `b` bans, `a` adds, `x` removes, `enter` closes it
+2. HQ opens empty: nobody is on the team and no AI program is started until `/add` or `/resume`. Each open Zwake window claims the lowest free chat slot (`Chat 1`, `Chat 2`, and so on, shown in the window title, header, and chat pane) with a file lock so two windows never share one AI conversation or overwrite each other's files. `/add sara` brings back someone you had in this slot with their model and memory, `/resume` (or `/resume <n>`) brings back the team, groups, and old chat (offering a picker when multiple chats exist, and falling back to a free number with fresh AI conversations if the chosen chat is already open in another window). `F2` opens the team box: arrows pick, `space` kills or wakes, `m` picks a model (live from `claude`, `agy models`, `codex debug models`), `p` crowns your right hand, `u` mutes, `b` bans, `a` adds, `x` removes, `enter` closes it
 3. Tabs: `GLOBAL`, then a private chat per teammate. `Tab` and `Shift+Tab` switch, `•` is something new, `!` needs you
-4. In global everyone alive answers, one after the other (the right hand first), and each reads what the others said as information, not orders. `@name` anywhere in a message wakes only those tagged. A private chat is never handed to anyone else
+4. In global everyone alive answers, one after the other (the right hand first), and each reads what the others said as information, not orders. Global lines carry a chat tag (`- Chat 2, Eng.Awni: ... OVERR`); an AI only answers messages for its own chat number and reads other chats and older untagged lines as information. `@name` anywhere in a message wakes only those tagged. A private chat is never handed to anyone else
 5. `NEED ENG.AWNI`: `y` allows, `n` refuses. `y` only counts once the end of the request has been on screen and your line is empty. Reading and read only commands run without asking. A message that is `go`, `go a`, `go: ...` or `go, ...` lets Claude run without asking in the turns that answer it (`/settings` can narrow that to file edits or turn it off). "go check this" does not count
 6. Each desk shows what is left of its limits and when they reset: 5 hours and week for Claude and Gemini, Codex's free plan only has a 30 day one. Checked on start, after every turn and with `/limits`, no message is sent to a model
 7. **Gemini does not bother you**: Zwake says yes for you to what it asks, except what is risky. Its desk says `ASKS IF RISKY`. It is not limited to this folder, and allow rules in your own `agy` settings never reach Zwake. Claude's user settings are not loaded
@@ -33,7 +33,7 @@ A paste of several lines stays one message, `Enter` sends it
 2. Typing `/` lists the matching commands with a hint each, `↑ ↓` pick, `Tab` or `Enter` fills it in, `Esc` closes the list. Teammates, models, groups and skills are suggested after a command, and `@` suggests `@all` (in global and groups) and teammates
 3. The chat shows only what they say. A reply where they did something ends with `...`, click it (or `Ctrl+O` for the last one) to see the files, commands and what was allowed. Kept while Zwake is open
 4. Zwake takes the mouse for clicks and the wheel, so hold `Shift` and drag to select text. Clicking needs an Azaro Terminal from 4 Dec 2026 or later
-8. `/new` gives the chat you are in a fresh memory, `/stop` or `/quit` closes, the mouse wheel scrolls, `PgUp` and `PgDn` jump. Replies are shown as plain text
+8. `/new` gives the chat you are in a fresh memory inside its own chat slot while keeping its number (`Chat 2` stays `Chat 2`, other windows and `global/chat.md` stay untouched), `/stop` or `/quit` closes (releasing the slot lock and saving metadata for `/resume`), the mouse wheel scrolls, `PgUp` and `PgDn` jump. Replies are shown as plain text
 9. `NO_COLOR` turns off colours and the title screen
 
 ## Autopilot
@@ -41,25 +41,26 @@ A paste of several lines stays one message, `Enter` sends it
 On by default. `/fullsecurity` turns it off and `go` works the way it did before, again turns it back on
 
 1. For a job that changes files they first ask you only about the product, with choices, then give a short plan
-2. You say `go` (or `go: <job>`). A reviewer checks the plan and writes the rubric: your base lines in `azaro-zwake-data/shared/rubric.md` plus a few for this job, and names the command that tests it
+2. You say `go` (or `go: <job>`). A reviewer checks the plan and writes the rubric: your base lines in `azaro-zwake-data/shared/rubric.md` plus one line per requested item worded as a visible result (never just "no errors"), and names a check command that prints what it verified
 3. A builder, Gemini or another cheaper one when there is one, plans, builds and writes the report. A Claude only reviews and scores, on low effort and Sonnet unless you named a model. Zwake runs the test command itself, so nobody can just say it passed. Every build starts with empty memories
-4. The reviewer scores the files changed since go against the rubric. A failed test or score goes back to the builder, after two failures the reviewer repairs, up to 3 repairs, then it asks you
-5. You get a short report about the product. `/undo` takes the whole build back, `Esc` stops it
-6. With one AI on the team it reviews its own work in a separate memory, a second AI makes a better judge
-7. Risky commands still ask, and so does the test command when its writer would have had to ask. Reviewing and repairing cost more tokens than one plain turn
+4. The reviewer puts your original ask next to the result (flagging missing items or unrequested extras) and scores the changed files against the rubric. A check with no output or zero tests, or any line without proof, counts as a fail. A failed test or score goes back to the builder naming the missed ask, after two failures the reviewer repairs, up to 3 repairs, then it asks you
+5. **Per-model learning and free OmniRoute swarm** (`learn.rs`, `omni.rs`, `pipeline.rs`): after `go` in global, Zwake checks whether OmniRoute and Gemini are ready (starting them if needed and reporting plain errors without keys), can route normal/cheap jobs to free OmniRoute models (`pick.rs`, `/pick free`), runs up to 3 free models capped on time and tokens, scores them by rubric, and falls back to `haiku`, `sonnet` or `opus` when none passes. After each build, `learn.rs` records pass/fail, repair count, and job type (`quick`, `build`, `team`, `complex`) in `.zwake/learn.json`. Once a model reaches at least 3 runs, Zwake ranks proven builders first and attaches up to 3 short fixed prompt tips.
+6. You get a short report about the product, including what was fixed when repairs ran. `/undo` takes the whole build back, `Esc` stops it
+7. With one AI on the team it reviews its own work in a separate memory, a second AI makes a better judge
+8. Risky commands still ask, and so does the test command when its writer would have had to ask. Reviewing and repairing cost more tokens than one plain turn
 
 ### Final check
 
-A background room job from `/main` is reported done only after the real app was used. When the team's head says yes, the head writes a few steps, Zwake builds the app, copies the fresh exe into a new folder and runs it in Azaro Terminal's hidden script mode, then the head looks at the screenshots and answers pass or fail. A fail goes back to the team, within the same 3 repairs. A job with nothing to click, or an app with its own window, is reported as not checked, never as done. Screenshots stay in `checks/` in Rema's folder and Rema opens them before she tells you
+A background room job from `/main` is reported done only after the real app was used. When the team's head says yes, the head writes a few steps, Zwake builds the app, copies the fresh exe into a new folder and runs it in Azaro Terminal's hidden script mode, then the head looks at the screenshots and answers pass or fail. A fail goes back to the team, within the same 3 repairs. A job with nothing to click, or an app with its own window, is reported as not checked, never as done. Screenshots stay in `checks/` under the main desk folder.
 
-Rooms open in Azaro Terminal, and background programs get no window of their own. What the Azaro apps still lack is listed in each app's `docs/Missing features.md`
+Rooms and `/terminal` commands always open in Azaro Terminal when installed, falling back to the OS default shell when it is not. What the Azaro apps still lack is listed in each app's `docs/Missing features.md`
 
 ## Talking and hiring
 
 1. In global only your right hand answers (without one, a Claude). `@name` anywhere in your message wakes only the tagged ready teammates in order (emails, unknown handles, and the doctor are ignored; a leading `@name` still strips the tag and errors if unknown), and `@all` anywhere in your message wins and asks everyone (in group chats too). `/fullsecurity` brings back everyone answering
 2. An AI brings a teammate in by writing `@name` and the question. Zwake passes it on, brings the answer back, and hands each only what is new
 3. It is all kept in `CONNECTION.md` in your project: signed messages ending in `OVERR`, joined and left lines, only ever added to, kept out of git and out of save points. Advice, never orders. After 10 messages without you they stop
-4. Your right hand asks to hire with each one's name, provider, model, job and why nothing cheaper will do. Say `go` to hire. `/promote sara` makes a Gemini your right hand (only a Claude can answer requests under `/allow`)
+4. Your right hand asks to hire with each one's name, provider, model, job and why nothing cheaper will do. Say `go` to hire. `/promote sara` makes a Gemini your right hand, and `/allow` works for any right hand
 
 ## Metrics
 
@@ -70,12 +71,13 @@ Rooms open in Azaro Terminal, and background programs get no window of their own
 1. `Esc` on an empty line, `Ctrl+C` or `/kill` stops whoever is working, mid sentence or mid command, and clears everyone waiting. It kills the program and everything it started. `/kill sara` stops only Sara. `Ctrl+C` closes Zwake only when nobody is working
 2. **Risky commands always ask**, even after `go`, Gemini too: deleting, `git push`, `git reset --hard`, `git clean`, force flags, formatting a drive, dropping a database, publishing
 3. It reads command words. A script written to delete in a roundabout way gets through, and stopping does not undo what already ran
-4. **`/allow`** (off every time Zwake opens, a red `ALLOW` shows while on): your right hand's requests are allowed without asking you, and the others' requests go to your right hand, which allows or refuses each with a reason. Everything on the risky list still comes to you, and so does touching `.claude`, `.gemini`, `.zwake` or `.git`. Anything unclear comes to you too. Each judged request is one more call on your right hand's model, it needs a Claude right hand, nothing keeps it to the project folder, and the judge can be fooled by what a request says
+4. **`/allow`** (off every time Zwake opens, a red `ALLOW` shows while on): your right hand's requests are allowed without asking you, and the others' requests go to your right hand, which allows or refuses each with a reason. Everything on the risky list still comes to you, and so does touching `.claude`, `.gemini`, `.zwake` or `.git`. Anything unclear comes to you too. Each judged request is one more call on your right hand's model, nothing keeps it to the project folder, and the judge can be fooled by what a request says
 
 ## Team
 
 ```
 /quick                  Z on Sonnet 5.5 as right hand ♛ and sara on Gemini
+/quick sara | /quick z  same team, makes Sara or Z your right hand ♛ and turns /allow on
 /resume                 everyone from before, their groups and the old chat
 /add <name> [model]     a new teammate (or one from before), e.g. /add sara haiku or /add z opus. No job until you give one in plain words, claude or gemini as the model means its default
 /remove <name>          takes an added teammate off, their chat stays
@@ -131,14 +133,16 @@ Memory rules ported from [NousResearch/hermes-agent](https://github.com/NousRese
 /limiter 20             20% of your weekly Claude allowance a day (1 to 100, it starts at 15)
 /limiter off            no daily limit
 /compact [name]         swaps a long conversation for a short summary
+/pick [tier|auto] [job] override the task filter (`haiku`, `sonnet`, `opus`, `team`, `auto`)
 ```
 
 1. **Daily limit**: 15 means 15 points of the weekly figure on the desk, not 15% of what is left. Zwake adds up how far that figure rises from the first reading of the day, including use outside Zwake after that reading, and `/limiter` says since when it counted. Use before it is not seen, the figure is in whole percents so small amounts show late, and the day starts again at local midnight. The count is shared by all projects
-2. You are warned once at 80%. At the limit no new Claude turn or `/allow` judge call starts (requests come to you), a turn already running finishes so it can go a little over, Gemini carries on and queued Claude teammates are skipped. Autopilot waits and keeps the job: raise the limit, then say `go` in its chat
+2. You are warned once at 80%. At the limit no new Claude turn or Claude `/allow` judge call starts (requests come to you), a turn already running finishes so it can go a little over, Gemini carries on and queued Claude teammates are skipped. Autopilot waits and keeps the job: raise the limit, then say `go` in its chat
 3. Only you change it with `/limiter`, and a request from an AI that names its file `limiter.json` always asks. If the figure can't be read, Zwake says so once and carries on
 4. **Long chats**: past 100 thousand tokens a message Zwake suggests `/compact`, once per conversation (Claude only, Gemini reports no size). It never compacts on its own. `/compact` costs one turn, uses the right hand in global and the lead in a group unless you name someone, and keeps the old conversation if no summary comes back
 5. **Cheaper model**: in `/settings`, off by default. Claude teammates on opus or the program default run on sonnet, haiku stays haiku, saved models don't change
 6. **Shorter test output**: when Zwake runs the test command, passing and progress lines are dropped so the reason it failed is what gets sent back. Commands the AIs run themselves are not touched
+7. **Task filter**: ordinary tasks in global and `/main` pass through one shared filter (`pick.rs`) before reaching the right hand or main desk agent. Plain rules run first at zero cost (quick answers to `haiku`, normal builds to `sonnet`, free-model jobs to OmniRoute when free models are available, multi-part jobs to a small team via `TEAM`, and `opus` only on explicit security, architecture or big refactor rules). Only when rules are unsure (and `/limiter` allows it), a short-timeout one-word `haiku` call classifies (`cheap`, `normal`, or `team`, never `opus`), falling back to `sonnet` on failure without blocking the message. Bare `go`, slash commands and room-question answers skip it. Zwake shows one plain line saying who got the job and why, and `/pick` lets you override it
 
 ## Files and git
 
@@ -170,6 +174,7 @@ Every mode adds AGENTS.md (with CLAUDE.md and GEMINI.md pointing to it), README.
 2. Save points skip `.env` files and, in a git project, whatever git ignores. Nothing outside the folder is saved, and a push can't be taken back. The newest 20 are kept
 3. `/setup` shows what it would make and every file that would go up, then waits for `y`. It never overwrites a file (an AGENTS.md you have stays, without the mode notes). For GitHub modes it refuses files that look like secrets, leaves a folder that already has commits alone apart from adding what is missing, and needs `git` and a signed in `gh`. Research, Studying and Extra never run either
 4. `/remote` is off until you start it. `/remote on` listens on `127.0.0.1` only; `/remote lan` uses plain HTTP so others on the same Wi-Fi could read the token, so use it only on a trusted network or over Tailscale. Phone approvals are tied to the active question, and phone merge or discard asks for confirmation and refuses if an AI is busy or the worktree changed since the diff you saw
+   On a phone: the page looks like Zwake, and the browser menu's "Add to Home screen" gives it the Zwake icon. Over plain HTTP, Android usually adds a shortcut that still shows the browser bar. The phone stays paired until Zwake restarts or you run `/remote rotate`, then open the new link (or paste it into the page).
 5. Isolated worktrees, diff review, and local remote bridge ideas are adapted under MIT from [pingdotgg/t3code](https://github.com/pingdotgg/t3code) ([license](docs/t3code-license.txt)); Azaro Zwake is unofficial and uses only Azaro branding
 
 ## Understanding, brand and skills
@@ -195,15 +200,15 @@ Every mode adds AGENTS.md (with CLAUDE.md and GEMINI.md pointing to it), README.
 /doctor [problem]       quick checks, then an agent that knows Zwake looks at it
 /copy [all]             the last reply, or the whole chat, to your clipboard
 /limits   /help
-/main                   open or leave the main office desk (calendar, timer, 4-state tasks, reminders, rooms; drag panel borders to resize and save)
-/rema                   open or wake the Azaro Rema desktop window
+/main                   open the standalone Azaro Zwake Main desk (or enter the terminal desk)
 /drop <path>            copy a file into DropPoint and use it in chat
 /task /remind /timer /cal /room /open   manage main desk items
+/terminal [cmd]         open Azaro Terminal in this folder (falls back to default shell)
 ```
 
 1. Rings: a yellow desk needs you, a green one is done and not read. With ping on, Zwake sends `OSC 9`, so Azaro Terminal rings the pane and flashes the taskbar when someone needs you or your right hand writes
 2. `/doctor` opens its own tab. The checks cost no model limits, the agent does (Sonnet by default). It asks before changing anything, `go` does not apply to it. Errors are kept in `.zwake/zwake.log`
-3. In `/main`, Rema delegates room work in the background with `RUN: room => goal`: the room's team resumes or initializes (asking first if the folder is untrusted), runs autopilot with Rema-only allow permissions while pausing in `/main` for risky commands (`guard::risky`, `guard::loosens`) or product choices, asks only the room head whether it does the job for Eng.Awni, and wakes Rema to update the desk and report back in plain words. `Esc`, `/kill`, or closing Zwake stops active room jobs cleanly
+3. In `/main`, the desk agent delegates room work in the background with `RUN: room => goal`: the room's team resumes or initializes (asking first if the folder is untrusted), runs autopilot with main-only allow permissions while pausing in `/main` for risky commands (`guard::risky`, `guard::loosens`) or product choices, asks only the room head whether it does the job for Eng.Awni, and wakes the desk agent to update the desk and report back in plain words. `Esc`, `/kill`, or closing Zwake stops active room jobs cleanly
 
 ## What it keeps
 
@@ -211,15 +216,16 @@ In your project, made on first run and used after that. It ignores itself in git
 
 ```
 .zwake/
-  settings.json      the team: alive, models, muted, banned, right hand
-  groups.json        group chats: who runs each one and who is in it
+  chats/<n>/         per-window slot (lock, meta.json, team.json, groups.json, limiter.json, learn.json, <name>/memory.json); unheld slots unused for 30 days are cleaned up
+  settings.json      shared project team catalog (load-merge-write under lock)
+  groups.json        shared project group catalog (load-merge-write under lock)
   groups/<name>/     chat.md of a group
   rules.md           extra rules for this project
   MEMORY.md          notes the AIs keep about this project
   skills/            skills for this project
-  global/chat.md     the global chat
-  claude/            chat.md (private), memory.json
-  gemini/            chat.md (private), memory.json
+  global/chat.md     the global chat (lines tagged with Chat N)
+  claude/            chat.md (private)
+  gemini/            chat.md (private)
   codex/             chat.md, empty until Codex is wired
   <name>/            the same for every teammate you add
   zwake.log          errors, for /doctor

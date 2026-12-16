@@ -50,6 +50,26 @@ fn wait(wanted: bool) -> bool {
     up() == wanted
 }
 
+pub fn is_up() -> bool {
+    up()
+}
+
+/// Checks if OmniRoute is already running before starting it in the background; never logs or returns keys
+pub fn ensure_running() -> Result<(), String> {
+    if up() {
+        return Ok(());
+    }
+    match run(&["serve", "--daemon", "--no-open"]) {
+        Ok(true) if wait(true) => Ok(()),
+        _ => Err("OmniRoute did not start, run omniroute serve in a terminal to see why".into()),
+    }
+}
+
+/// Free text+tool models currently offered by OmniRoute
+pub fn free_models() -> Result<Vec<String>, String> {
+    Ok(models("omni")?.into_iter().filter(|(_, hint)| hint.contains("free")).map(|(id, _)| id).collect())
+}
+
 /// None: only look. Returns the line to show him
 pub fn switch(on: Option<bool>) -> String {
     let state = |up: bool| if up { format!("OmniRoute is on, http://localhost:{PORT}") } else { "OmniRoute is off, /omni on starts it".into() };
@@ -151,6 +171,16 @@ mod tests {
         assert_eq!(list[0].1, "OmniRoute   free   1M context");
         let local = ollama_list(&json!({"models": [{"name": "gemma4:e4b", "size": 9.6e9}]}));
         assert_eq!(local, [("ollama:gemma4:e4b".to_string(), "Ollama   on this PC   9.6 GB".to_string())]);
+    }
+
+    #[test]
+    fn ensure_running_and_free_models_never_leak_keys() {
+        let answer = json!({"data": [
+            {"id": "a/free", "free": true, "capabilities": {"tool_calling": true}, "context_length": 1050000},
+            {"id": "b/paid", "type": "chat", "capabilities": {"tool_calling": true}, "context_length": 200000}
+        ]});
+        let free: Vec<String> = omni_list(&answer).into_iter().filter(|(_, h)| h.contains("free")).map(|(id, _)| id).collect();
+        assert_eq!(free, vec!["omni:a/free"]);
     }
 
     /// Needs OmniRoute and Ollama running, and OMNIROUTE_API_KEY

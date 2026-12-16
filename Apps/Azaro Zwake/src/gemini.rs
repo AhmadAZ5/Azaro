@@ -1,7 +1,8 @@
 // The Gemini adapter: agy speaks the Agent Client Protocol (JSON-RPC lines), one process per turn
-use crate::link::{self, Event, Job, Link};
+use crate::link::{self, Event, Job, Link, Stopper};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Error, Lines, Result, Write};
+use std::path::Path;
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 
 pub fn program() -> String {
@@ -18,6 +19,22 @@ pub fn models() -> Result<Vec<(String, String)>> {
         .filter_map(|l| l.split_once('\t'))
         .map(|(id, label)| (id.trim().into(), label.trim().into()))
         .collect())
+}
+
+/// Checks whether Gemini (agy) is ready (installed and reachable) without launching extra processes if already up
+pub fn ensure_ready() -> std::result::Result<(), String> {
+    ensure_ready_with(|| {
+        let out = Command::new(program()).arg("models").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).output();
+        match out {
+            Ok(o) if o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty() => Ok(()),
+            Ok(_) => Err("Gemini (agy) is not ready, sign in inside agy first".into()),
+            Err(e) => Err(format!("Gemini (agy) could not start: {e}")),
+        }
+    })
+}
+
+pub fn ensure_ready_with(check: impl FnOnce() -> std::result::Result<(), String>) -> std::result::Result<(), String> {
+    check()
 }
 
 /// Only ever a one time answer: "allow always" would let it stop asking
@@ -149,6 +166,63 @@ pub fn turn(job: Job, link: &Link) -> Result<()> {
     result
 }
 
+fn ask_acp<W: Write, R: BufRead>(mut input: W, output: R, model: Option<&str>, prompt: &str, cwd: &Path) -> Option<String> {
+    let mut lines = output.lines();
+    let mut next_id = 0u64;
+    let mut answer = String::new();
+    let mut call = |method: &str, params: Value| -> Option<Value> {
+        next_id += 1;
+        let id = next_id;
+        writeln!(input, "{}", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).ok()?;
+        loop {
+            let line = lines.next()?.ok()?;
+            let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+            match (msg["method"].as_str(), msg.get("id")) {
+                (Some("session/request_permission"), Some(req)) => {
+                    let deny = permission_choice(&msg["params"]["options"], false);
+                    writeln!(input, "{}", json!({"jsonrpc": "2.0", "id": req, "result": deny})).ok()?;
+                }
+                (Some(_), Some(req)) => {
+                    writeln!(input, "{}", json!({"jsonrpc": "2.0", "id": req, "error": {"code": -32601, "message": "not supported by Zwake"}})).ok()?;
+                }
+                (Some("session/update"), None) if msg["params"]["update"]["sessionUpdate"] == "agent_message_chunk" => {
+                    answer.push_str(msg["params"]["update"]["content"]["text"].as_str().unwrap_or(""));
+                }
+                (None, Some(answered)) if answered == &json!(id) => {
+                    return msg.get("error").is_none().then(|| msg["result"].clone());
+                }
+                _ => {}
+            }
+        }
+    };
+    call("initialize", json!({"protocolVersion": 1, "clientCapabilities": {}}))?;
+    let opened = call("session/new", session_params(None, cwd, false))?;
+    let session = opened["sessionId"].as_str()?.to_string();
+    if let Some(model) = model {
+        call("session/set_model", json!({"sessionId": session, "modelId": model}))?;
+    }
+    call("session/set_mode", json!({"sessionId": session, "modeId": "default"}))?;
+    let done = call("session/prompt", json!({"sessionId": session, "prompt": [{"type": "text", "text": prompt}]}))?;
+    (done["stopReason"] == "end_turn").then_some(answer)
+}
+
+/// One-shot question for /allow: no resumed session, no MCP, and every tool call is refused
+pub fn ask(model: Option<&str>, prompt: &str, stop: &Stopper) -> Option<String> {
+    let cwd = std::env::current_dir().ok()?;
+    let mut command = Command::new(program());
+    command.args(["acp", "--include-default-customizations=false"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(link::error_output());
+    let mut child = link::own_group(&mut command).spawn().ok()?;
+    stop.started(child.id());
+    let answer = match (child.stdin.take(), child.stdout.take()) {
+        (Some(input), Some(output)) => ask_acp(input, BufReader::new(output), model, prompt, &cwd),
+        _ => None,
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    stop.done();
+    answer
+}
+
 fn session_params(session: Option<&str>, cwd: &std::path::Path, mcp: bool) -> Value {
     let mut params = json!({"cwd": cwd});
     if let Some(id) = session {
@@ -163,6 +237,13 @@ fn session_params(session: Option<&str>, cwd: &std::path::Path, mcp: bool) -> Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ensure_ready_returns_plain_error_without_leaking_secrets() {
+        assert!(ensure_ready_with(|| Ok(())).is_ok());
+        let err = ensure_ready_with(|| Err("Gemini (agy) could not start: not found".into())).unwrap_err();
+        assert!(err.contains("could not start") && !err.contains("KEY"));
+    }
 
     #[test]
     fn answers_once_only_and_cancels_when_unsure() {
@@ -181,5 +262,35 @@ mod tests {
         let enabled = session_params(Some("s1"), cwd, true);
         assert_eq!(enabled["sessionId"], "s1");
         assert!(enabled.get("mcpServers").is_none());
+    }
+
+    #[test]
+    fn ask_acp_rejects_tools_collects_text_and_requires_end_turn() {
+        let script = [
+            json!({"id": 1, "result": {"protocolVersion": 1}}).to_string(),
+            json!({"id": 2, "result": {"sessionId": "s1"}}).to_string(),
+            json!({"id": 3, "result": {}}).to_string(),
+            json!({"id": 4, "result": {}}).to_string(),
+            json!({"method": "session/request_permission", "id": 99, "params": {"options": [{"optionId": "deny", "kind": "reject_once"}]}}).to_string(),
+            json!({"method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "ALLOW: "}}}}).to_string(),
+            json!({"method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "needed"}}}}).to_string(),
+            json!({"id": 5, "result": {"stopReason": "end_turn"}}).to_string(),
+        ]
+        .join("\n");
+        let mut out = Vec::new();
+        let answer = ask_acp(&mut out, std::io::Cursor::new(script), Some("gemini-4-hydrogen-low"), "judge this", std::path::Path::new("/tmp"));
+        assert_eq!(answer.as_deref(), Some("ALLOW: needed"));
+        let sent = String::from_utf8(out).unwrap();
+        assert!(sent.contains("\"optionId\":\"deny\"") && sent.contains("\"mcpServers\":[]"));
+
+        let aborted = [
+            json!({"id": 1, "result": {"protocolVersion": 1}}).to_string(),
+            json!({"id": 2, "result": {"sessionId": "s1"}}).to_string(),
+            json!({"id": 3, "result": {}}).to_string(),
+            json!({"id": 4, "result": {"stopReason": "cancelled"}}).to_string(),
+        ]
+        .join("\n");
+        let mut out2 = Vec::new();
+        assert!(ask_acp(&mut out2, std::io::Cursor::new(aborted), None, "judge this", std::path::Path::new("/tmp")).is_none());
     }
 }

@@ -11,10 +11,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_BODY: usize = 64 * 1024;
 const MAX_HEADER: usize = 16 * 1024;
+const MAX_CLIENTS: usize = 16;
+const READ_LIMIT: Duration = Duration::from_secs(5);
+// The exe's own icon, so the phone home screen matches the PC
+const ICON_PNG: &[u8] = include_bytes!("../docs/icon/azaro-zwake-256.png");
+const MANIFEST: &str = r##"{"name":"Azaro Zwake","short_name":"Zwake","start_url":"/","display":"standalone","background_color":"#0c0c0e","theme_color":"#0c0c0e","icons":[{"src":"/icon.png","sizes":"256x256","type":"image/png"}]}"##;
 
 #[derive(Clone, Debug)]
 pub enum RemoteAction {
@@ -196,13 +201,23 @@ impl Bridge {
         let t_stop = Arc::clone(&stop);
 
         let handle = thread::spawn(move || {
+            let slots = Arc::new(());
             while !t_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-                        handle_client(&mut stream, &t_tok, &t_snap, &tx);
+                        // Each live client holds one clone of `slots`, extra connections are dropped
+                        if Arc::strong_count(&slots) > MAX_CLIENTS {
+                            continue;
+                        }
+                        let slot = Arc::clone(&slots);
+                        let (tok, snap, stop, tx) = (Arc::clone(&t_tok), Arc::clone(&t_snap), Arc::clone(&t_stop), tx.clone());
+                        // Browsers open spare silent connections, which must not stall the others
+                        thread::spawn(move || {
+                            let _slot = slot;
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                            handle_client(&mut stream, &tok, &snap, &tx, &stop);
+                        });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(60));
@@ -276,29 +291,45 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
+enum Reject {
+    // Silent, half sent or too slow: close without a reply
+    Gone,
+    Bad,
+}
+
+fn read_some(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> Result<usize, Reject> {
+    // One limit for the whole request, so a trickling sender cannot hold a slot
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+        return Err(Reject::Gone);
+    }
+    match stream.read(buf) {
+        Ok(0) | Err(_) => Err(Reject::Gone),
+        Ok(n) => Ok(n),
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, Reject> {
+    let deadline = Instant::now() + READ_LIMIT;
     let mut buf = Vec::new();
     let mut tmp = [0u8; 2048];
     let header_end = loop {
-        let n = stream.read(&mut tmp).ok()?;
-        if n == 0 {
-            return None;
-        }
+        let n = read_some(stream, &mut tmp, deadline)?;
         buf.extend_from_slice(&tmp[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos;
         }
         if buf.len() > MAX_HEADER {
-            return None;
+            return Err(Reject::Bad);
         }
     };
 
     let head = String::from_utf8_lossy(&buf[..header_end]);
     let mut lines = head.lines();
-    let first = lines.next()?;
+    let first = lines.next().ok_or(Reject::Bad)?;
     let mut parts = first.split_whitespace();
-    let method = parts.next()?.to_string();
-    let raw_target = parts.next()?;
+    let method = parts.next().ok_or(Reject::Bad)?.to_string();
+    let raw_target = parts.next().ok_or(Reject::Bad)?;
     let (path, query) = raw_target.split_once('?').map_or((raw_target.to_string(), String::new()), |(p, q)| (p.to_string(), q.to_string()));
 
     let mut headers = Vec::new();
@@ -308,29 +339,23 @@ fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
             let k_low = k.trim().to_ascii_lowercase();
             let val = v.trim().to_string();
             if k_low == "content-length" {
-                content_len = val.parse::<usize>().unwrap_or(0).min(MAX_BODY + 1);
+                content_len = val.parse::<usize>().map_err(|_| Reject::Bad)?;
             }
             headers.push((k_low, val));
         }
     }
     if content_len > MAX_BODY {
-        return None;
+        return Err(Reject::Bad);
     }
 
     let mut body = buf[header_end + 4..].to_vec();
     while body.len() < content_len {
-        let n = stream.read(&mut tmp).ok()?;
-        if n == 0 {
-            break;
-        }
+        let n = read_some(stream, &mut tmp, deadline)?;
         body.extend_from_slice(&tmp[..n]);
-        if body.len() > MAX_BODY {
-            return None;
-        }
     }
     body.truncate(content_len);
 
-    Some(HttpRequest { method, path, query, headers, body })
+    Ok(HttpRequest { method, path, query, headers, body })
 }
 
 fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, extra_headers: &[String], body: &[u8]) {
@@ -390,11 +415,22 @@ fn dispatch_action(
     }
 }
 
-fn handle_client(stream: &mut TcpStream, token: &Arc<Mutex<String>>, snapshot: &Arc<Mutex<RemoteSnapshot>>, tx: &Sender<Msg>) {
-    let Some(req) = read_request(stream) else {
-        write_response(stream, "400 Bad Request", "text/plain; charset=utf-8", &[], b"bad request");
-        return;
+fn handle_client(stream: &mut TcpStream, token: &Arc<Mutex<String>>, snapshot: &Arc<Mutex<RemoteSnapshot>>, tx: &Sender<Msg>, stop: &AtomicBool) {
+    let req = match read_request(stream) {
+        Ok(req) => req,
+        Err(Reject::Gone) => return,
+        Err(Reject::Bad) => return write_response(stream, "400 Bad Request", "text/plain; charset=utf-8", &[], b"bad request"),
     };
+    // /remote off may have happened while this request was still arriving
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
+    // Browsers fetch these without the cookie, and neither holds anything private
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/icon.png") => return write_response(stream, "200 OK", "image/png", &[], ICON_PNG),
+        ("GET", "/manifest.webmanifest") => return write_response(stream, "200 OK", "application/manifest+json", &[], MANIFEST.as_bytes()),
+        _ => {}
+    }
 
     let expected = token.lock().map(|g| g.clone()).unwrap_or_default();
     let supplied_query = query_token(&req.query);
@@ -410,7 +446,7 @@ fn handle_client(stream: &mut TcpStream, token: &Arc<Mutex<String>>, snapshot: &
 
     // Strip the token from the URL bar once paired, keeping it in an HttpOnly cookie
     if req.method == "GET" && req.path == "/" && supplied_query.is_some() {
-        let cookie = format!("Set-Cookie: zwake_tok={expected}; HttpOnly; SameSite=Lax; Path=/");
+        let cookie = format!("Set-Cookie: zwake_tok={expected}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000");
         let loc = "Location: /".to_string();
         write_response(stream, "302 Found", "text/plain; charset=utf-8", &[cookie, loc], b"redirecting");
         return;
@@ -522,51 +558,71 @@ fn handle_client(stream: &mut TcpStream, token: &Arc<Mutex<String>>, snapshot: &
     }
 }
 
-const UNAUTH_HTML: &str = r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Azaro Zwake Remote</title><style>body{background:#0c0c0e;color:#ebebeb;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}form{background:#15151a;border:1px solid #333;border-radius:10px;padding:24px;max-width:340px;width:90%}h2{margin:0 0 10px;color:#fff601;font-size:18px}input{width:100%;box-sizing:border-box;padding:10px;border-radius:6px;border:1px solid #444;background:#0c0c0e;color:#fff;margin:8px 0 12px}button{width:100%;padding:10px;border:0;border-radius:6px;background:#fff601;color:#000;font-weight:700;cursor:pointer}</style></head><body><form method="GET" action="/"><h2>Azaro Zwake Remote</h2><div>Enter your session token from Zwake:</div><input name="token" placeholder="Paste token" autocomplete="off" required><button type="submit">Connect</button></form></body></html>"#;
+macro_rules! app_head {
+    () => {
+        r##"<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0c0c0e">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Zwake">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" type="image/png" href="/icon.png">
+<link rel="apple-touch-icon" href="/icon.png">
+<title>Azaro Zwake</title>
+"##
+    };
+}
 
-const PAGE_HTML: &str = r#"<!doctype html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<title>Azaro Zwake Remote</title>
-<style>
-  :root{--bg:#0c0c0e;--panel:#15151a;--border:#2b2b34;--yellow:#fff601;--aqua:#00f1e7;--green:#3dff7a;--red:#ff4d5e;--text:#ebebeb;--muted:#888}
+const UNAUTH_HTML: &str = concat!(
+    "<!doctype html><html><head>",
+    app_head!(),
+    r##"<style>body{background:#0c0c0e;color:#ebebeb;font-family:ui-monospace,Consolas,monospace;display:flex;align-items:center;justify-content:center;min-height:100dvh;margin:0}form{box-sizing:border-box;background:#15151a;border:1px solid #2b2b34;border-radius:10px;padding:20px;max-width:340px;width:92%;font-size:14px;line-height:1.5}img{width:56px;height:56px;image-rendering:pixelated}h2{margin:8px 0;color:#fff601;font-size:18px}input,button{width:100%;box-sizing:border-box;min-height:44px;border-radius:6px;font:inherit;font-size:16px}input{padding:10px;border:1px solid #2b2b34;background:#0c0c0e;color:#fff;margin:12px 0}button{border:0;background:#fff601;color:#000;font-weight:700}</style></head><body><form method="GET" action="/" onsubmit="pair(event)"><img src="/icon.png" alt="Azaro Zwake logo"><h2>AZARO ZWAKE</h2><div>This phone is not paired. Open the new link from Zwake, or paste it here.</div><input name="token" id="link" placeholder="Paste the link" autocomplete="off" required><button type="submit">Connect</button></form><script>function pair(e){e.preventDefault();const v=document.getElementById('link').value.trim();const m=v.match(/token=([0-9a-f]+)/i);location.href='/?token='+encodeURIComponent(m?m[1]:v)}</script></body></html>"##
+);
+
+const PAGE_HTML: &str = concat!(
+    "<!doctype html>\n<html>\n<head>\n",
+    app_head!(),
+    r##"<style>
+  :root{--bg:#0c0c0e;--panel:#15151a;--bar:#101014;--border:#2b2b34;--yellow:#fff601;--aqua:#00f1e7;--green:#3dff7a;--red:#ff4d5e;--text:#ebebeb;--muted:#888}
   *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--text);font-family:ui-monospace,SFMono-Regular,Consolas,monospace;display:flex;flex-direction:column;height:100dvh}
-  header{padding:10px 12px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:8px;background:#101014}
-  .brand{background:var(--yellow);color:#000;font-weight:700;padding:2px 8px;border-radius:4px;font-size:12px}
-  .proj{color:var(--aqua);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .tabs{display:flex;gap:6px;overflow-x:auto;padding:8px 12px;border-bottom:1px solid var(--border)}
-  .tab{padding:5px 10px;border-radius:6px;border:1px solid var(--border);background:var(--panel);color:var(--text);font-size:12px;white-space:nowrap;cursor:pointer}
+  body{margin:0;background:var(--bg);color:var(--text);font-family:ui-monospace,SFMono-Regular,Consolas,monospace;display:flex;flex-direction:column;height:100dvh;overflow:hidden;overflow-wrap:anywhere}
+  button{min-height:44px;min-width:44px;border-radius:6px;padding:8px 14px;font:inherit;font-size:14px;cursor:pointer}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  header{padding:8px 12px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:8px;background:var(--bar)}
+  header img{width:32px;height:32px;image-rendering:pixelated}
+  .brand{background:var(--yellow);color:#000;font-weight:700;padding:2px 8px;border-radius:4px;font-size:12px;white-space:nowrap}
+  .proj{flex:1;min-width:0;color:var(--aqua);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .tabs{display:flex;flex-shrink:0;gap:6px;overflow-x:auto;padding:8px 12px;border-bottom:1px solid var(--border)}
+  .tab{flex-shrink:0;border:1px solid var(--border);background:var(--panel);color:var(--text);white-space:nowrap}
   .tab.active{border-color:var(--yellow);color:var(--yellow)}
   .tab.needs{border-color:var(--red);color:var(--red)}
-  .team{display:flex;gap:6px;flex-wrap:wrap;padding:6px 12px;border-bottom:1px solid var(--border);font-size:11px;color:var(--muted)}
+  .team{display:flex;flex-shrink:0;gap:6px;overflow-x:auto;padding:6px 12px;border-bottom:1px solid var(--border);font-size:11px;color:var(--muted);white-space:nowrap}
   .chip{padding:2px 7px;border-radius:99px;border:1px solid var(--border)}
   .chip.work{border-color:var(--aqua);color:var(--aqua)}
   .ask{margin:8px 12px 0;padding:10px;border:1px solid var(--red);border-radius:8px;background:#211216}
   .ask h4{margin:0 0 6px;color:var(--red);font-size:13px}
-  .ask pre{margin:0 0 8px;white-space:pre-wrap;font-size:12px;max-height:140px;overflow:auto;color:#ddd}
-  .btns{display:flex;gap:8px}
-  button.ok{background:var(--green);color:#000;border:0;border-radius:6px;padding:8px 14px;font-weight:700;cursor:pointer}
-  button.no{background:var(--red);color:#000;border:0;border-radius:6px;padding:8px 14px;font-weight:700;cursor:pointer}
-  button.sec{background:var(--panel);color:var(--aqua);border:1px solid var(--border);border-radius:6px;padding:7px 12px;cursor:pointer;font-size:12px}
-  main{flex:1;overflow:auto;padding:10px 12px;display:flex;flex-direction:column;gap:8px}
-  .msg{padding:8px 10px;border-radius:8px;background:var(--panel);border:1px solid var(--border);font-size:13px;line-height:1.4;white-space:pre-wrap;word-break:break-word}
+  .ask pre{margin:0 0 8px;white-space:pre-wrap;font-size:12px;max-height:22dvh;overflow:auto;color:#ddd}
+  .btns{display:flex;flex-wrap:wrap;gap:8px}
+  button.ok,button.no{border:0;color:#000;font-weight:700;flex:1}
+  button.ok{background:var(--green)}
+  button.no{background:var(--red)}
+  button.sec{background:var(--panel);color:var(--aqua);border:1px solid var(--border)}
+  main{flex:1;min-height:0;overflow:auto;padding:10px 12px;display:flex;flex-direction:column;gap:8px}
+  .msg{padding:8px 10px;border-radius:8px;background:var(--panel);border:1px solid var(--border);font-size:13px;line-height:1.4;white-space:pre-wrap}
   .msg.ai{border-left:3px solid var(--aqua)}
   .msg .who{font-weight:700;color:var(--yellow);font-size:11px;margin-bottom:3px}
   .diff-line.add{color:var(--green)}.diff-line.del{color:var(--red)}.diff-line.hdr{color:var(--aqua)}
   .notice{margin:8px 12px 0;padding:8px 10px;border-radius:6px;font-size:12px;border:1px solid var(--aqua);background:#101c1c;color:var(--aqua);display:none}
   .notice.err{border-color:var(--red);background:#211216;color:var(--red)}
   .confirm{margin-top:8px;padding:8px;border:1px solid var(--yellow);border-radius:6px;background:#19180d;font-size:12px}
-  button:disabled{opacity:.45;cursor:not-allowed}
-  form.bar{display:flex;gap:8px;padding:10px 12px;border-top:1px solid var(--border);background:#101014}
-  input.msgbox{flex:1;padding:10px;border-radius:6px;border:1px solid var(--border);background:var(--panel);color:var(--text);font-family:inherit}
-  button.send{background:var(--yellow);color:#000;border:0;border-radius:6px;padding:0 16px;font-weight:700;cursor:pointer}
+  form.bar{display:flex;gap:8px;padding:10px 12px;border-top:1px solid var(--border);background:var(--bar)}
+  input.msgbox{flex:1;min-width:0;min-height:44px;padding:10px;border-radius:6px;border:1px solid var(--border);background:var(--panel);color:var(--text);font-family:inherit;font-size:16px}
+  button.send{background:var(--yellow);color:#000;border:0;font-weight:700}
 </style>
 </head>
 <body>
 <header>
+  <img src="/icon.png" alt="">
   <span class="brand">AZARO ZWAKE</span>
   <span class="proj" id="proj">connecting...</span>
   <button class="sec" onclick="toggleView()" id="viewbtn">Diff</button>
@@ -581,7 +637,32 @@ const PAGE_HTML: &str = r#"<!doctype html>
   <button class="send" id="sendbtn" type="submit">Send</button>
 </form>
 <script>
-let state = null, room = 0, view = 'chat', pendingConfirm = null;
+let state = null, room = 0, view = 'chat', pendingConfirm = null, shown = '';
+// Redraw only what changed, so a refresh never moves what is being read
+function paint(el, html){
+  if(el._html === html) return false;
+  const x = el.scrollLeft;
+  el.innerHTML = el._html = html;
+  el.scrollLeft = x;
+  return true;
+}
+function paintFeed(html){
+  const feed = document.getElementById('feed');
+  const key = view + ':' + room;
+  const fresh = shown !== key;
+  const top = feed.scrollTop, edge = feed.getBoundingClientRect().top;
+  const atBottom = feed.scrollHeight - top - feed.clientHeight < 60;
+  // Old chat lines drop off the top, so hold on to the message being read, not the pixel offset
+  const seen = [...feed.children].find(c => c.getBoundingClientRect().bottom > edge);
+  const mark = seen && seen.outerHTML, off = seen && seen.getBoundingClientRect().top - edge;
+  if(!paint(feed, html) && !fresh) return;
+  shown = key;
+  if(view === 'chat' && (fresh || atBottom)){feed.scrollTop = feed.scrollHeight;return}
+  if(fresh){feed.scrollTop = 0;return}
+  feed.scrollTop = top;
+  const same = view === 'chat' && [...feed.children].find(c => c.outerHTML === mark);
+  if(same) feed.scrollTop += same.getBoundingClientRect().top - edge - off;
+}
 function esc(s){return String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}
 function showNotice(msg, isErr){
   const n = document.getElementById('notice');
@@ -630,25 +711,22 @@ async function poll(){
     state = await r.json();
     if(room >= state.rooms.length) room = 0;
     render();
-  }catch(_){}
+  }catch(_){document.getElementById('proj').textContent = 'cannot reach Zwake'}
 }
 function render(){
   if(!state)return;
   document.getElementById('proj').textContent = state.project + (state.busy ? ' (busy: AI working)' : '');
-  document.getElementById('sendbtn').disabled = !!state.busy;
-  document.getElementById('inp').placeholder = state.busy ? 'Busy: AI working...' : 'Message Zwake or type go...';
-  document.getElementById('team').innerHTML = state.team.map(m =>
+  document.getElementById('inp').placeholder = state.busy ? 'Busy, only /commands go through' : 'Message, /command or go...';
+  paint(document.getElementById('team'), state.team.map(m =>
     `<span class="chip ${m.working?'work':''}">${m.promoted?'♛ ':''}${esc(m.name)} (${esc(m.model)})${m.working?' working':m.alive?'':' asleep'}</span>`
-  ).join('');
-  document.getElementById('tabs').innerHTML = state.rooms.map((r,i) =>
+  ).join(''));
+  paint(document.getElementById('tabs'), state.rooms.map((r,i) =>
     `<button class="tab ${i===room?'active':''} ${r.needs_you?'needs':''}" onclick="selectRoom(${i})">${esc(r.name)}${r.worktree?' [wt]':''}${r.unread?' *':''}</button>`
-  ).join('');
-  const ab = document.getElementById('askbox');
-  ab.innerHTML = state.ask ? `<div class="ask"><h4>NEED ENG.AWNI: ${esc(state.ask.who)} wants ${esc(state.ask.name)}</h4><pre>${esc((state.ask.details||[]).join('\n'))}</pre><div class="btns"><button class="ok" onclick="answerAsk(${Number(state.ask.id)},true)">Allow</button><button class="no" onclick="answerAsk(${Number(state.ask.id)},false)">Deny</button></div></div>` : '';
-  const feed = document.getElementById('feed');
+  ).join(''));
+  paint(document.getElementById('askbox'), state.ask ? `<div class="ask"><h4>NEED ENG.AWNI: ${esc(state.ask.who)} wants ${esc(state.ask.name)}</h4><pre>${esc((state.ask.details||[]).join('\n'))}</pre><div class="btns"><button class="ok" onclick="answerAsk(${Number(state.ask.id)},true)">Allow</button><button class="no" onclick="answerAsk(${Number(state.ask.id)},false)">Deny</button></div></div>` : '');
   if(view === 'diff'){
     const d = state.diff;
-    if(!d){feed.innerHTML = '<div class="msg">Loading diff...</div>';return}
+    if(!d){paint(document.getElementById('feed'), '<div class="msg">Loading diff...</div>');return}
     const wt = (state.rooms[room]||{}).worktree;
     let wtBtns = '';
     if(wt){
@@ -669,20 +747,18 @@ function render(){
       const cls = l.startsWith('+')?'add':l.startsWith('-')?'del':l.startsWith('@@')?'hdr':'';
       return `<div class="diff-line ${cls}">${esc(l)}</div>`;
     }).join('');
-    feed.innerHTML = `<div class="msg"><div class="who">${esc(d.summary)}</div>${files}${wtBtns}</div><div class="msg">${patch||'Clean working tree'}</div>`;
+    paintFeed(`<div class="msg"><div class="who">${esc(d.summary)}</div>${files}${wtBtns}</div><div class="msg">${patch||'Clean working tree'}</div>`);
     return;
   }
   const r = state.rooms[room] || {lines:[]};
-  const atBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 60;
-  feed.innerHTML = r.lines.map(l => `<div class="msg ${l.is_ai?'ai':''}"><div class="who">${esc(l.label)}</div>${esc(l.text)}</div>`).join('');
-  if(atBottom) feed.scrollTop = feed.scrollHeight;
+  paintFeed(r.lines.map(l => `<div class="msg ${l.is_ai?'ai':''}"><div class="who">${esc(l.label)}</div>${esc(l.text)}</div>`).join(''));
 }
 async function sendMsg(e){
   e.preventDefault();
-  if(state && state.busy){showNotice('Busy: wait until the active AI finishes', true);return}
   const inp = document.getElementById('inp');
   const text = inp.value.trim();
   if(!text)return;
+  if(state && state.busy && !text.startsWith('/')){showNotice('Busy: wait until the active AI finishes', true);return}
   const res = await postJson('/api/send',{room,text});
   if(res.ok){inp.value = '';showNotice('', false)}
   await poll();
@@ -712,7 +788,8 @@ poll();
 setInterval(poll, 1200);
 </script>
 </body>
-</html>"#;
+</html>"##
+);
 
 #[cfg(test)]
 mod tests {
@@ -862,6 +939,71 @@ mod tests {
         assert!(busy_discard.starts_with("HTTP/1.1 409") && busy_discard.contains("busy"));
 
         assert!(rx.try_recv().is_err());
+        bridge.stop();
+    }
+
+    #[test]
+    fn silent_or_half_sent_connections_do_not_stall_or_get_bad_request() {
+        let (tx, _rx) = channel();
+        let mut bridge = Bridge::start(false, tx, RemoteSnapshot::default()).unwrap();
+        let get = format!("GET /api/state HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n", bridge.token());
+
+        let mut silent = TcpStream::connect(("127.0.0.1", bridge.port)).unwrap();
+        let started = Instant::now();
+        assert!(http_roundtrip(bridge.port, &get).starts_with("HTTP/1.1 200"));
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let mut half = TcpStream::connect(("127.0.0.1", bridge.port)).unwrap();
+        half.write_all(b"GET / HT").unwrap();
+        half.shutdown(std::net::Shutdown::Write).unwrap();
+        for s in [&mut silent, &mut half] {
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert_eq!(resp, "");
+        }
+
+        for bad in ["nonsense\r\n\r\n", "GET / HTTP/1.1\r\nContent-Length: x\r\n\r\n", "GET / HTTP/1.1\r\nContent-Length: 999999\r\n\r\n"] {
+            assert!(http_roundtrip(bridge.port, bad).starts_with("HTTP/1.1 400"), "{bad}");
+        }
+        bridge.stop();
+    }
+
+    #[test]
+    fn connections_over_the_cap_are_closed() {
+        let (tx, _rx) = channel();
+        let mut bridge = Bridge::start(false, tx, RemoteSnapshot::default()).unwrap();
+        let held: Vec<_> = (0..MAX_CLIENTS).map(|_| TcpStream::connect(("127.0.0.1", bridge.port)).unwrap()).collect();
+        assert_eq!(http_roundtrip(bridge.port, "GET /icon.png HTTP/1.1\r\n\r\n"), "");
+        drop(held);
+        bridge.stop();
+    }
+
+    #[test]
+    fn only_icon_and_manifest_load_without_the_token() {
+        let (tx, _rx) = channel();
+        let snap = RemoteSnapshot { project: "SecretProject".into(), ..Default::default() };
+        let mut bridge = Bridge::start(false, tx, snap).unwrap();
+        let tok = bridge.token();
+        let get = |path: &str| {
+            let mut s = TcpStream::connect(("127.0.0.1", bridge.port)).unwrap();
+            s.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes()).unwrap();
+            let mut resp = Vec::new();
+            let _ = s.read_to_end(&mut resp);
+            String::from_utf8_lossy(&resp).into_owned()
+        };
+
+        assert!(get("/icon.png").starts_with("HTTP/1.1 200"));
+        let manifest = get("/manifest.webmanifest");
+        assert!(manifest.starts_with("HTTP/1.1 200") && !manifest.contains(&tok) && !manifest.contains("SecretProject"));
+        assert!(serde_json::from_str::<Value>(MANIFEST).is_ok());
+        for path in ["/", "/api/state", "/favicon.ico", "/icon.png/..", "/other"] {
+            assert!(get(path).starts_with("HTTP/1.1 401"), "{path}");
+        }
+        assert!(post_json(bridge.port, "wrong", "/icon.png", "{}").starts_with("HTTP/1.1 401"));
+        assert!(get(&format!("/?token={tok}")).contains("Max-Age="));
+        for page in [UNAUTH_HTML, PAGE_HTML] {
+            assert!(page.contains("/manifest.webmanifest") && page.contains("apple-touch-icon"));
+        }
         bridge.stop();
     }
 

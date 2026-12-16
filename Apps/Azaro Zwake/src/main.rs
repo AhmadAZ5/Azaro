@@ -2,10 +2,11 @@
 // zwake                     opens HQ here
 // zwake main                opens the main office desk
 // zwake --folder <path>     the right click entry uses this
-use azaro_zwake::{app::App, hq, link, rema, store, team};
+use azaro_zwake::{app::App, desk, hq, link, store, team};
 use link::Msg;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+use ratatui::crossterm::terminal::SetTitle;
 use std::io::{BufRead, IsTerminal, Result};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
@@ -98,7 +99,13 @@ fn mouse(on: bool) {
     let _ = if on { ratatui::crossterm::execute!(out, event::EnableMouseCapture) } else { ratatui::crossterm::execute!(out, event::DisableMouseCapture) };
 }
 
+fn set_title(title: &str) {
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), SetTitle(title));
+}
+
 fn run(terminal: &mut DefaultTerminal, app: &mut App, tx: Sender<Msg>, messages: &Receiver<Msg>) -> Result<()> {
+    let mut last_title = app.window_title();
+    set_title(&last_title);
     if !app.main_mode && std::env::var_os("NO_COLOR").is_none() && !intro(terminal)? {
         return Ok(());
     }
@@ -110,8 +117,13 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, tx: Sender<Msg>, messages:
     terminal.clear()?;
     while !app.quit {
         app.tick();
+        let title = app.window_title();
+        if title != last_title {
+            set_title(&title);
+            last_title = title;
+        }
         terminal.draw(|f| hq::draw(f, app, tick))?;
-        // fast while working, 1s while Rema's timer runs, once a minute when idle
+        // fast while working, 1s while the desk timer runs, once a minute when idle
         let wait = Duration::from_millis(if app.working() { 120 } else if app.main_mode && app.timer.running { 1000 } else { 60_000 });
         match messages.recv_timeout(wait) {
             Ok(message) => {
@@ -145,20 +157,13 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, tx: Sender<Msg>, messages:
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.as_slice() == ["--rema-ask"] {
-        let mut prompt = String::new();
-        let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut prompt);
-        let (ok, reply, provider) = rema::run_ask_cli(&prompt);
-        println!("{}", serde_json::json!({"ok": ok, "reply": reply, "provider": provider}));
-        std::process::exit(if ok { 0 } else { 1 });
-    }
     let mut main_mode = false;
     match args.as_slice() {
         [] => {}
         // kept so older shortcuts still open
         [here] if here == "--here" => {}
         [cmd] if cmd == "main" || cmd == "--main" => {
-            if let Ok(msg) = rema::launch_main_app() {
+            if let Ok(msg) = desk::launch_main_app() {
                 println!("{msg}");
                 return;
             }
@@ -190,7 +195,7 @@ fn main() {
         std::process::exit(1);
     };
     if main_mode {
-        folder = rema::rema_workspace(&folder, &data);
+        folder = desk::main_workspace(&data);
         if let Err(e) = std::env::set_current_dir(&folder) {
             eprintln!("cannot open main desk {}: {e}", folder.display());
             std::process::exit(1);

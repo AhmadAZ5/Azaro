@@ -5,7 +5,7 @@ use crate::input;
 use crate::limits::resets_in;
 use crate::logo;
 use crate::options;
-use crate::rema::{self, DeskLayout, TaskState};
+use crate::desk::{self, DeskLayout, TaskState};
 use crate::team::{Kind, Member, display};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -368,11 +368,11 @@ fn room(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = match app.group_at(app.chat) {
         Some(g) => {
             let group = &app.groups[g];
-            panel(&format!("GROUP {} · {} runs it · {}", group.name.to_uppercase(), display(&group.lead), group.members.join(", ")), YELLOW)
+            panel(&format!("Chat {} · GROUP {} · {} runs it · {}", app.chat_id(), group.name.to_uppercase(), display(&group.lead), group.members.join(", ")), YELLOW)
         }
         None => match app.chat.checked_sub(1) {
-            None => panel("GLOBAL CHAT", AQUA),
-            Some(i) => panel(&format!("PRIVATE WITH {}", display(&app.team[i].name).to_uppercase()), colour_of(app.team[i].kind)),
+            None => panel(&format!("Chat {} · GLOBAL CHAT", app.chat_id()), AQUA),
+            Some(i) => panel(&format!("Chat {} · PRIVATE WITH {}", app.chat_id(), display(&app.team[i].name).to_uppercase()), colour_of(app.team[i].kind)),
         },
     };
     // no side borders, so selecting chat text with the mouse copies no frame
@@ -551,6 +551,20 @@ fn overlay(frame: &mut Frame, app: &mut App) {
             *row,
             "↑↓ pick   enter see what it makes   esc close",
         ),
+        Overlay::Resume { row, slots } => (
+            "RESUME CHAT".into(),
+            slots
+                .iter()
+                .map(|s| {
+                    let when = if s.stamp.is_empty() { String::new() } else { format!(" · {}", s.stamp.replace('_', " ")) };
+                    let state = if s.open { " (open)" } else { "" };
+                    let team = if s.members.is_empty() { String::new() } else { format!(" · {}", s.members.join(", ")) };
+                    (format!("Chat {}{when}{team}{state}", s.id), if s.open { GREY } else { WHITE })
+                })
+                .collect(),
+            (*row).min(slots.len().saturating_sub(1)),
+            "↑↓ pick   enter resume   esc close",
+        ),
         Overlay::Models { who, row, list } => {
             let name = app.team[*who].name.to_uppercase();
             let rows = match list {
@@ -641,7 +655,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
     let [header, top] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(beside);
 
     let folder = app.folder.display().to_string();
-    let mut title = vec![tag("AZARO ZWAKE", YELLOW), Span::styled(format!(" HQ {VERSION} "), fg(AQUA).bold())];
+    let mut title = vec![
+        tag("AZARO ZWAKE", YELLOW),
+        Span::styled(format!(" HQ {VERSION} "), fg(AQUA).bold()),
+        tag(format!("Chat {}", app.chat_id()), AQUA),
+        Span::raw(" "),
+    ];
     // before the folder, so a long path never pushes it off the screen
     if app.ask.is_some() || app.rooms.iter().any(|r| r.needs_you) {
         title.push(tag("NEED ENG.AWNI", RED));
@@ -710,9 +729,9 @@ fn draw_input_and_overlays(frame: &mut Frame, app: &mut App, middle: Rect, input
 }
 
 fn draw_calendar(frame: &mut Frame, area: Rect, app: &App) {
-    let (year, month, today_d) = rema::today_parts();
-    let (first_wd, days) = rema::month_meta(year, month);
-    let title = format!("{} {year}", rema::month_name(month));
+    let (year, month, today_d) = desk::today_parts();
+    let (first_wd, days) = desk::month_meta(year, month);
+    let title = format!("{} {year}", desk::month_name(month));
     let mut lines = vec![Line::from(Span::styled(" Su Mo Tu We Th Fr Sa", fg(GREY)))];
     let mut row_spans: Vec<Span> = Vec::new();
     for _ in 0..first_wd {
@@ -735,7 +754,7 @@ fn draw_calendar(frame: &mut Frame, area: Rect, app: &App) {
     if !row_spans.is_empty() {
         lines.push(Line::from(row_spans));
     }
-    let today_s = rema::today_ymd();
+    let today_s = desk::today_ymd();
     let mut upcoming = app.desk.events.iter().filter(|e| e.date >= today_s).peekable();
     if upcoming.peek().is_some() {
         lines.push(Line::from(Span::styled("Upcoming:", fg(GREY))));
@@ -879,10 +898,10 @@ pub fn draw_main(frame: &mut Frame, app: &mut App) {
     ])
     .areas(area);
 
-    let rema_model = app
+    let desk_model = app
         .team
         .iter()
-        .find(|m| m.name == "rema")
+        .find(|m| m.name == "desk")
         .map(|m| m.model_label())
         .unwrap_or_else(|| "Claude".into());
     let timer_tag = if app.timer.running {
@@ -892,7 +911,7 @@ pub fn draw_main(frame: &mut Frame, app: &mut App) {
     };
     let mut title = vec![
         tag("MAIN DESK", AQUA),
-        Span::styled(format!("  {rema_model}  "), fg(WHITE)),
+        Span::styled(format!("  {desk_model}  "), fg(WHITE)),
         timer_tag,
         Span::raw(" "),
     ];
@@ -1133,10 +1152,10 @@ mod tests {
     fn main_desk_draws_at_wide_and_narrow_sizes_and_clamps_oversized_layout() {
         let (mut app, _rx) = App::for_test(&scratch());
         app.enter_main();
-        app.desk.tasks.push(crate::rema::TaskItem { text: "Finish lab".into(), note: "due Mon".into(), state: TaskState::Half });
+        app.desk.tasks.push(crate::desk::TaskItem { text: "Finish lab".into(), note: "due Mon".into(), state: TaskState::Half });
         app.desk.reminders_open = false;
         let wide = screen(120, 34, &mut app);
-        assert!(wide.contains("MAIN DESK") && !wide.contains("AZARO REMA") && !wide.contains("Quote:") && wide.contains("[/] Finish lab") && wide.contains("hidden"));
+        assert!(wide.contains("MAIN DESK") && !wide.to_lowercase().contains("rema") && !wide.contains("Quote:") && wide.contains("[/] Finish lab") && wide.contains("hidden"));
         assert!(!wide.contains("w wardrobe"));
 
         app.desk.layout = DeskLayout {
@@ -1147,11 +1166,42 @@ mod tests {
         };
         app.desk.reminders_open = true;
         let clamped = screen(100, 28, &mut app);
-        assert!(clamped.contains("PRIVATE WITH REMA") && clamped.contains("Eng.Awni"));
+        assert!(clamped.contains("PRIVATE WITH DESK") && clamped.contains("Eng.Awni"));
         // Temporary small window must clamp without overwriting saved layout
         let tiny = screen(40, 12, &mut app);
         assert!(tiny.contains("Eng.Awni"));
         assert_eq!(app.desk.layout.desk_height, Some(500));
         assert_eq!(app.desk.layout.cal_width, Some(500));
+    }
+
+    #[test]
+    fn pane_and_header_show_chat_number_and_never_say_session() {
+        let root = scratch();
+        let (project, data) = (root.join("project"), root.join("data"));
+        let open = || {
+            let (tx, _rx) = channel();
+            let mut app = App::new(project.clone(), crate::store::Store::open(&project, &data).unwrap(), tx);
+            app.options.ping = false;
+            app.options.sound = false;
+            app
+        };
+
+        let mut app1 = open();
+        let mut app2 = open();
+        let s1 = screen(110, 30, &mut app1);
+        let s2 = screen(110, 30, &mut app2);
+        assert!(s1.contains("Chat 1") && s1.contains("Chat 1 · GLOBAL CHAT") && !s1.to_lowercase().contains("session"), "{s1}");
+        assert!(s2.contains("Chat 2") && s2.contains("Chat 2 · GLOBAL CHAT") && !s2.to_lowercase().contains("session"), "{s2}");
+
+        app2.overlay = Overlay::Resume {
+            row: 0,
+            slots: vec![crate::store::ResumeSlot { id: 1, stamp: "2026-12-16_08-00-00".into(), last_used: 100, members: vec!["z".into()], open: true }],
+        };
+        let resume_screen = screen(110, 30, &mut app2);
+        assert!(resume_screen.contains("RESUME CHAT") && resume_screen.contains("Chat 1") && !resume_screen.to_lowercase().contains("session"));
+
+        app2.leave();
+        app1.leave();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

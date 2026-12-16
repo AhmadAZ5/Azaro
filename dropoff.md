@@ -2,6 +2,155 @@
 
 Where work stopped each time I said stop. Newest on top, each entry only has what's new since the one below it. App notes live in my vault under Azaro
 
+## 16 Dec 2026, Azaro Polish docx, pdf and LLM mode
+
+### Done
+1- Azaro Polish now reads `.docx` and `.pdf` besides `.md` and `.txt`: docx in gives docx out with styles kept (headings and paragraphs with links, fields, notes or tracked changes are left alone), pdf in gives `name.polished.docx` (or md or txt with `--out`), text only
+2- PDF reading reuses Azaro Reader's `object.rs`, `filter.rs` and `document.rs` through `#[path]` in `src/lib.rs` (Reader files not edited), new files `zip.rs`, `docx.rs`, `pdf.rs`, only new dependency is `flate2` (same version as Reader)
+3- optional LLM pass in `src/llm.rs`: `--ai local` (Ollama, picks first installed model, qwen3.5 here) or `--ai cloud` (Claude CLI, haiku default), `--model`, `--style general|academic|blog|formal|friendly`, per paragraph rewrite, offline checker picks the best of up to 3 tries, drift guard rejects changed numbers, links or length and falls back to the rules
+4- README and the Polish PRD updated, new `dist/Azaro Polish.exe`, 40 tests pass, tried on a real pdf and a python-docx file, and on a markdown note with local and cloud
+
+### State
+a- on `azaro-pdf-v0.2`, nothing committed or pushed, Polish folder still untracked
+b- Apps index, STATUS and Apps README were not touched this round
+c- the checker score is Polish's own estimate, nothing has been tested against GPTZero, and the local model sometimes changes meaning that the guard cannot see
+d- the old `Apps/Azaro Humanizer` folder holds only the group data, Polish lives in `Apps/Azaro Polish`
+
+### Next
+1- say go on the data helper: you run texts through SuperHumanizer and GPTZero by hand, it saves the pairs and scores (a few hundred, your terms and your call)
+2- then calibrate the checker to GPTZero scores and fine-tune a small model on the 4060, checker as reward, GPTZero as the final test on a sample
+3- plagiarism check against your own files first, web search later
+4- add the Polish glyph under `brand/logo/apps/polish`, and Gemini as a cloud option if wanted
+
+## 16 Dec 2026, Zwake Main plan and fixes
+
+### Done
+1- planned Zwake Main as the orchestrator inside Zwake (folder `main`, own window .exe, `/main` or `zwake main` opens it, `/view` flips to terminal look), written to `Apps/Azaro Zwake/docs/plans/Zwake Main Plan.md`
+2- Sara finished: free OmniRoute models on the filter, say go starts OmniRoute and Gemini, Terminal themes with a color file, Reader tab drag between windows, chat numbering with `/resume` and `/new`, per-model learning, and removed the character from Zwake and Zwake Main, all tests pass (152 Zwake, 18 Terminal, 92 Reader, 7 Main)
+3- project rule 3 in `.zwake/rules.md` and the memory note now say the character is its own standalone app and never appears in Zwake
+
+### State
+a- on `azaro-pdf-v0.2`, nothing committed or pushed, rebuilt exes sit in each dist folder but none has been run live
+b- two sessions on one chat cut each other off earlier, chat numbering is the fix, needs a live test with two windows
+
+### Next
+1- say go on the plan and I give the file list before editing (Zaid window, Sara and Z orchestrator, Omar tests)
+2- first fixes: remove the default shell fallback (Azaro Terminal only) and take the filter off the main window's reply path
+3- restart Zwake, Terminal and Reader and click through the new features live
+
+## 16 Dec 2026, Azaro Polish v0.1
+
+### Done
+1- Created `Apps/Azaro Polish/` alongside `Apps/Azaro Humanizer/` (leaving `.zwake` untouched) with `docs/Azaro Polish Product Requirements Document.md`, `README.md`, `Cargo.toml` (`azaro-polish`, zero external crates), and `build.rs` (`NAME = "Azaro Polish"`, `brand/logo/app/azaro.ico`).
+2- Implemented `src/io.rs` (50 MB file cap, UTF-8 and binary checks, `.txt` and `.md` support, non-overwriting `name.polished.ext` output guard), `src/rewrite.rs` (rule-based filler/cliche cleanup, natural contractions, em-dash cleanup, long compound splits, Markdown code/link preservation), `src/check.rs` (offline heuristic AI-likeness scorer with burstiness, cliche density, trigram/opener repetition, and contraction/transition signals, always stating the score is an estimate, not proof), and `src/main.rs` (`polish`, `check`, and bare-file drag-and-drop CLI).
+3- Built `Apps/Azaro Polish/dist/Azaro Polish.exe` (picked up automatically by `Apps/install-apps.ps1`), passed all 13 unit tests (including AI vs human sample score ordering and non-overwrite/binary/oversized checks), and updated `Apps/README.md`, `STATUS.md`, and `dropoff.md`.
+
+### State
+a- on `azaro-pdf-v0.2`, uncommitted in `Apps/Azaro Polish/`, `Apps/README.md`, `STATUS.md`, and `dropoff.md`; nothing committed or pushed
+b- release build and all 13 unit tests pass under `D:\Dev\target\azaro-polish`
+
+### Next
+1- Run `Apps/install-apps.ps1` if you want the Start Menu shortcut refreshed for `Azaro Polish.exe`
+2- Try `Azaro Polish.exe` on real `.txt` and `.md` samples, then plan `.docx` support and sample-based training once your samples exist
+
+## 16 Dec 2026, Full build finished (Zwake, Zwake Main, Terminal, Reader)
+
+### Done
+1- `Apps/Azaro Zwake` and `Apps/Azaro Zwake Main`: removed the side panel from both `Azaro Zwake Main` and shared `Azaro Zwake` code (`src/desk.rs`), finished OmniRoute task filter routing (`Tier::Free` and `/pick free`), added `go` checks/startup for OmniRoute (`omni::ensure_running`, `free_models`) and Gemini (`gemini::ensure_ready`) with plain errors and no leaked keys, added the free-model swarm (`MAX_SWARM_SIZE = 3`, `SWARM_MAX_SECS = 180`, `SWARM_MAX_TOKENS = 120_000`) with rubric scoring and automatic fallback to `haiku`, `sonnet` or `opus`, and wired always Azaro Terminal (`desk::launch_terminal_command`, `launch_room`, `/terminal`) with default shell fallback when Azaro Terminal is not installed.
+2- `Apps/Azaro Terminal`: added `src/colors.rs` with 4 themes (`Azaro`, `Midnight`, `Paper`, `Amber`) selectable in Settings (`settings.rs`), swatch grid updates, and editable `azaro-terminal-data/colors.txt` (`Edit colors.txt` + `Reload colors`) with clean fallback to theme defaults on bad/corrupt files.
+3- `Apps/Azaro Reader`: refactored `viewer.rs` (and `viewer/scripted.rs`) into `ReaderWin` + multi-window `MultiApp` supporting horizontal tab drag reorder, dragging a tab into another Reader window, and tearing a tab out into a new window by ownership transfer (never loading the tab twice, even briefly), while keeping per-window and process 50 MB memory accounting.
+4- Rebuilt release binaries in each app's `dist/` folder with its product name with spaces and app icon, and updated READMEs, `STATUS.md`, and `dropoff.md`.
+
+### State
+a- on `azaro-pdf-v0.2`, uncommitted across `Apps/Azaro Zwake`, `Apps/Azaro Zwake Main`, `Apps/Azaro Terminal`, `Apps/Azaro Reader`, `STATUS.md`, `dropoff.md`; nothing committed or pushed
+b- backup of pre-build working tree `src/` kept at `D:\Dev\backups\azaro-before-build-20261216`
+
+### Next
+1- Try the rebuilt apps live in a fresh session (Zwake free-model swarm after `go`, Terminal themes & `colors.txt`, Reader multi-window tab drag, Zwake Main without side panel)
+2- Review and commit changes when ready
+
+## 16 Dec 2026, Zwake team line fix and open asks
+
+### Done
+1- `Apps/Azaro Zwake/src/group.rs`: the `TEAM name: a=model, b=model` line is now found when wrapped in bold, bullets or quotes, and in lowercase only if it names models with `=` (plain prose like "team work: ..." is ignored), with tests, `cargo test group` passes
+2- `Apps/Azaro Zwake/src/app.rs`: team instructions now say a job that changes several files or needs build plus review gets a team, a quick answer or one-file fix stays solo, and the TEAM line is written plainly on its own line
+3- added project rule 3 to `.zwake/rules.md` (standing ban set by Eng.Awni, stays until he lifts it himself) and a matching memory note
+4- checked Azaro Terminal: last real change is `2db1369` (10 Dec), nothing new today, only its own `settings.txt` was saved
+
+### State
+a- on `azaro-pdf-v0.2`, all Zwake work uncommitted, nothing pushed
+b- Eng.Awni said two sessions cut each other off, so some replies were lost, ask again if something looks missing
+
+### Next
+1- Reader tabs: drag to reorder, drag out to a new window and drop into another, maybe side by side (options a, b, c still unanswered)
+2- Terminal: colour themes (a themes only, b themes plus an editable colour file, c per pane or per AI) and "Azaro Terminal always" (a launch only through Terminal, b plus Terminal as home for every AI command), my pick was colours b and Terminal a, waiting for his go
+3- remove the assistant side panel from Zwake Main, he asked what I meant, need him to point at the exact panel before any code change, and Sara holds `app.rs`
+4- rebuild `dist/Azaro Zwake.exe` with Zwake closed and test the task filter, `/pick` and the learning live
+
+## 16 Dec 2026, Azaro Zwake per-model learning
+
+### Done
+1- added `Apps/Azaro Zwake/src/learn.rs` and registered it in `src/lib.rs`, storing per-model `passed`/`failed`/`repairs` by `JobType` (`quick`, `build`, `team`, `complex` reusing `pick::rules`) and bounded fixed-menu prompt `Tip` notes in `.zwake/learn.json` with mutex-serialized atomic temp-file writes and safe empty fallback on missing or corrupt JSON
+2- kept `src/pipeline.rs` pure (zero file or network I/O) with `apply_learn`, `outcome`, `active_tips` (only applied at `>= 3` runs), and fixed-menu `repair_tip` selection reusing the existing 2-failure reviewer escalation and `REPAIRS` cap, while leaving `src/pick.rs` and Sara's filter in `src/app.rs` untouched
+3- wired `learn::load`, `learn.rank_builders`, and `learn::record_run` in both `src/room_run.rs` (reusing `omni::switch` only on real `omni:` turns) and `src/app.rs` (`autopilot` and `pipeline_next`), added tests for corrupt/missing records, save/reload concurrency, tip caps/drops, `MIN_RUNS` neutrality, `pipeline` tip injection, and `room_run` persistence, and updated `README.md`, PRD, `STATUS.md`, and `dropoff.md`
+
+### State
+a- on `azaro-pdf-v0.2`, uncommitted in `Apps/Azaro Zwake/`, `STATUS.md`, and `dropoff.md`
+b- `cargo test` in `Apps/Azaro Zwake` passed 139 tests (0 failed, 6 ignored)
+
+### Next
+1- rebuild `dist/Azaro Zwake.exe` when Zwake is closed and test multi-run builder ranking and prompt tips live
+2- commit `Apps/Azaro Zwake/` changes locally
+
+## 16 Dec 2026, Azaro Zwake task filter
+
+### Done
+1- added `Apps/Azaro Zwake/src/pick.rs` with zero-cost rule sorting (`haiku` for quick lookups/greetings/typos, `sonnet` for normal single-agent builds, hard-gated `opus` only for explicit security, architecture or big refactor rules, and `TEAM` lines for big/multi-part jobs), plus a 4-second timeout one-word `haiku` fallback (`ask_haiku` / `run_command_with_timeout`) that never returns `opus` and falls back to `sonnet` on failure or timeout without blocking
+2- wired one shared gate (`filter_task`) in `Apps/Azaro Zwake/src/app.rs` for both global (`chat == 0`) and `/main` (`main_mode`), skipping bare `go`, slash commands and `room_question` answers, reusing `group::proposal` for team picks, refreshing `limiter` around haiku calls (and skipping haiku when daily Claude limit is reached), showing one plain line with who got the job and why, and adding `/pick [haiku|sonnet|opus|team|auto] [task]` in `app.rs` and `complete.rs`
+3- added unit and end-to-end tests in `pick.rs`, `complete.rs` and `app.rs` covering rule sorting with zero haiku calls, unsure haiku fallback and timeout, `opus` hard gate, skip cases, plain one-line note, and `/pick` overrides; updated `Apps/Azaro Zwake/README.md`, `Apps/Azaro Zwake/docs/Azaro Zwake Product Requirements Document.md`, and `STATUS.md`
+
+### State
+a- on `azaro-pdf-v0.2`, uncommitted in `Apps/Azaro Zwake/`, `STATUS.md`, and `dropoff.md`
+b- `cargo test` in `Apps/Azaro Zwake` passed 133 tests (0 failed, 6 ignored)
+
+### Next
+1- rebuild `dist/Azaro Zwake.exe` when Zwake is closed and test the live task filter and `/pick` override in global and `/main`
+2- commit `Apps/Azaro Zwake/` changes locally
+
+## 13 Dec 2026, Azaro Reader HTML script engine
+
+### Done
+1- built the sandboxed JavaScript engine, DOM, CSS cascade, SVG/canvas live layout and page thread in `Apps/Azaro Reader` (`src/script/`, `src/html/live.rs`, `src/viewer/scripted.rs`, `src/session.rs`) with no new crate dependencies
+2- wired interactive clicks, sliders, typing, links, `Alt+Left` back history, `localStorage` persistence and `#hash` tab restore into `src/viewer.rs`, plus `html::HtmlDoc::same_page` caching
+3- widened live scripted HTML layout to `855 pt` (`VIEW_W = 1140 px`) so desktop pages like `Machine learning exam guide.html` keep their table of contents in the left sidebar next to the chapters
+4- added `docs/Script Engine.md` and updated `PLAN.md`, `README.md`, `docs/README.md` and `docs/Azaro Reader Product Requirements Document.md` to document what the script engine supports and its safety/memory limits
+5- backed up the 4 Dec build as `Apps/Azaro Reader/dist/Azaro Reader.before-script.exe` and copied the new release build to `Apps/Azaro Reader/dist/Azaro Reader.exe`
+
+### State
+a- on `azaro-pdf-v0.2`, uncommitted in `Apps/Azaro Reader/` and `dropoff.md` (50 MB memory commit `52c9bb4` is already committed locally, not pushed)
+b- all 89 unit and memory tests pass, release build succeeds (`4,012,032` bytes), and `Machine learning exam guide.html` chapter 2 renders with the left sidebar at `19.68 MB` peak private memory
+c- M and Zaid hit their 5-hour Claude rate limits until 11:20 PM, so Sara wrote this dropoff entry
+
+### Next
+1- test the exam guide exercises, visuals and index interactively in the open `Azaro Reader.exe` window
+2- commit `Apps/Azaro Reader/` and `dropoff.md` locally once happy with the live test
+
+## 10 Dec 2026, Zwake on the phone
+
+### Done
+1- redid the `/remote` phone page to look like Zwake, with bigger buttons, a home screen icon, and a refresh that no longer moves what you are reading
+2- fixed "bad request": one silent browser connection no longer blocks or breaks the page
+3- phone stays paired until Zwake restarts, and the pairing page accepts the pasted full link
+
+### State
+a- on `azaro-pdf-v0.2`, not committed
+b- tests pass, new exe is in `Apps/Azaro Zwake/dist`, old one kept as `Azaro Zwake.before-phone.exe`
+c- checked in a 360px wide headless browser on this PC, not yet on a real phone
+
+### Next
+1- restart Zwake, run `/remote lan`, open the link on the phone and add it to the home screen
+2- if the browser bar bothers you, wrap the page into an APK
+
 ## 6 Dec 2026, Rema layered portrait, wardrobe editor, and private Maeve layers
 
 ### Done

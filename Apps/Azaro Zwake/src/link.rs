@@ -46,9 +46,18 @@ pub enum Event {
     /// /setup finished
     Setup(Result<String, String>),
     /// Calendar feed sync result for /main
-    CalSynced(Result<Vec<crate::rema::CalEvent>, String>),
-    /// Free OpenRouter models fetched for Rema's fallback
+    CalSynced(Result<Vec<crate::desk::CalEvent>, String>),
+    /// Free OmniRoute models fetched for fallback and routing
     FreeModels(Vec<String>),
+    /// Background readiness check for OmniRoute + Gemini finished after `go`
+    GoReady {
+        chat: usize,
+        prompt: String,
+        targets: Vec<usize>,
+        approved: Option<String>,
+        free_models: Vec<String>,
+        errors: Vec<String>,
+    },
     Remote(crate::web::RemoteAction),
     Room { id: u64, event: RoomEvent },
     Done(Option<String>),

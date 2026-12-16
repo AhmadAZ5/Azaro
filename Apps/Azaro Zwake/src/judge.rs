@@ -1,5 +1,5 @@
 // /allow: your right hand looks at a worker's request and answers allow or refuse
-use crate::claude;
+use crate::{claude, gemini};
 use crate::link::{self, Stopper};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -42,6 +42,12 @@ pub fn ask(model: Option<&str>, request: &str, stop: &Stopper) -> Option<(bool, 
     let ok = child.wait().is_ok_and(|status| status.success());
     stop.done();
     (sent.is_some() && got.is_some() && ok).then(|| read(&answer)).flatten()
+}
+
+pub fn ask_gemini(model: Option<&str>, request: &str, stop: &Stopper) -> Option<(bool, String)> {
+    let prompt = format!("{SYSTEM}\n\n{request}");
+    let answer = gemini::ask(model, &prompt, stop)?;
+    read(&answer)
 }
 
 #[cfg(test)]

@@ -1,10 +1,9 @@
 // Pixel renderer and click hit-map for Azaro Zwake Main using the Azaro palette.
 
 use crate::font::Fonts;
-use crate::rema_view::{RemaMood, SPRITE_H, SPRITE_W, blit_pixmap_fit};
 use crate::state::{BoardTab, InlineKind, MainState, MsgRole, PendingGate, local_hour, time_of_day_greeting};
-use azaro_zwake::rema;
-use azaro_zwake::rema::TaskState;
+use azaro_zwake::desk;
+use azaro_zwake::desk::TaskState;
 
 pub const BG: u32 = 0x000000;
 pub const CHROME: u32 = 0x0B0B0B;
@@ -50,7 +49,6 @@ pub enum HitAction {
     TimerReset,
     TimerPreset(u64),
     SyncCal,
-    OpenRemaUi,
     StopActive,
     SendInput,
     GateAllow,
@@ -77,7 +75,7 @@ pub enum HitAction {
     DelegateRoom(usize),
     DeleteRoom(usize),
     OpenDropFolder,
-    AskRemaPreset(String),
+    AskDeskPreset(String),
 }
 
 #[derive(Default)]
@@ -294,15 +292,6 @@ pub fn render(buf: &mut [u32], w: usize, h: usize, fonts: &mut Fonts, state: &mu
 
     // Right-side header controls (from right edge inward)
     let mut rx = wi - pad;
-    if state.rema_exe.is_some() {
-        let lbl = "Rema UI";
-        let bw = fonts.measure(lbl, true) + 18;
-        rx -= bw;
-        let br = Rect { x: rx, y: 11, w: bw, h: 26 };
-        let bg = if br.contains(mouse.0, mouse.1) { HOVER } else { SURFACE };
-        c.button(fonts, &mut hits, br, lbl, bg, AQUA, AQUA, true, HitAction::OpenRemaUi);
-        rx -= 8;
-    }
 
     let cal_lbl = if state.cal_syncing { "Syncing..." } else { "Sync Cal" };
     let cw = fonts.measure(cal_lbl, false) + 16;
@@ -319,7 +308,7 @@ pub fn render(buf: &mut [u32], w: usize, h: usize, fonts: &mut Fonts, state: &mu
     let (tbg, tfg, tbr) = if state.timer.running { (SURFACE_ALT, GREEN, GREEN) } else { (SURFACE, YELLOW, BORDER) };
     c.button(fonts, &mut hits, tr, &timer_lbl, tbg, tfg, tbr, true, HitAction::TimerToggle);
 
-    if state.rema_turn.is_some() || !state.room_jobs.is_empty() {
+    if state.desk_turn.is_some() || !state.room_jobs.is_empty() {
         let sw = fonts.measure("Stop", true) + 16;
         rx -= sw + 8;
         let sr = Rect { x: rx, y: 11, w: sw, h: 26 };
@@ -331,7 +320,7 @@ pub fn render(buf: &mut [u32], w: usize, h: usize, fonts: &mut Fonts, state: &mu
     let status_max_w = (rx - hx - 12).max(40);
     let dot_col = if state.gate.is_some() {
         YELLOW
-    } else if state.rema_turn.is_some() || !state.room_jobs.is_empty() {
+    } else if state.desk_turn.is_some() || !state.room_jobs.is_empty() {
         AQUA
     } else if state.timer.running {
         GREEN
@@ -342,7 +331,7 @@ pub fn render(buf: &mut [u32], w: usize, h: usize, fonts: &mut Fonts, state: &mu
     let status_clip = Rect { x: hx + 14, y: 0, w: (status_max_w - 14).max(20), h: head.h };
     let status_col = if state.gate.is_some() {
         YELLOW
-    } else if state.rema_turn.is_some() || !state.room_jobs.is_empty() {
+    } else if state.desk_turn.is_some() || !state.room_jobs.is_empty() {
         AQUA
     } else {
         MUTED
@@ -482,30 +471,18 @@ fn draw_intro(c: &mut Canvas, fonts: &mut Fonts, hits: &mut HitMap, state: &Main
     };
     let brief = format!("{plan_part}  ·  {open_tasks} open tasks  ·  {rooms} rooms");
     let card_w = (fonts.measure(&brief, false) + 48).clamp(320, wi - 48);
-    let card_h = if state.show_rema_panel() { lh * 2 + 24 } else { lh + 18 };
+    let card_h = lh + 18;
     let card = Rect { x: (wi - card_w) / 2, y, w: card_w, h: card_h };
     c.rect(card, SURFACE);
     c.frame(card, 1, AQUA_DARK);
     c.rect(Rect { x: card.x, y: card.y, w: 3, h: card.h }, YELLOW);
     c.text_centered(fonts, &brief, card.y + 9, FG, false, card);
-    if state.show_rema_panel() {
-        c.text_centered(fonts, "Azaro Rema is installed and live beside chat", card.y + 9 + lh + 4, AQUA, false, card);
-    }
 
     let prompt_y = (hi - lh - 20).max(card.y + card.h + 16);
     if rise < 0.98 {
         c.text_centered(fonts, "Press Enter or click to skip", prompt_y, MUTED, false, full);
     } else if ((time * 2.0) as u32).is_multiple_of(2) {
         c.text_centered(fonts, "Enter to Continue", prompt_y, YELLOW, true, full);
-    }
-}
-
-fn mood_accent(mood: RemaMood) -> u32 {
-    match mood {
-        RemaMood::Calm | RemaMood::Thinking | RemaMood::Talking => AQUA,
-        RemaMood::Happy => GREEN,
-        RemaMood::Worried => RED,
-        RemaMood::NeedsYou => YELLOW,
     }
 }
 
@@ -528,33 +505,17 @@ fn draw_chat_pane(c: &mut Canvas, fonts: &mut Fonts, hits: &mut HitMap, state: &
     let chip_y = input_box.y - chip_h - 4;
 
     let title_r = Rect { x: area.x + 12, y: area.y + 8, w: area.w - 24, h: lh + 6 };
-    let show_rema = state.show_rema_panel();
-    let rem_label = if state.rema_turn.is_some() {
-        "REMA · WORKING..."
-    } else if show_rema {
-        "REMA · LIVE DESK"
+    let desk_label = if state.desk_turn.is_some() {
+        "DESK · WORKING..."
     } else {
-        "REMA · OPERATIONS CHAT"
+        "DESK · OPERATIONS CHAT"
     };
-    c.text(fonts, rem_label, title_r.x, title_r.y + 2, AQUA, true, title_r);
+    c.text(fonts, desk_label, title_r.x, title_r.y + 2, AQUA, true, title_r);
 
     let feed_top = title_r.y + title_r.h + 6;
     let feed_bottom = if gate_h > 0 { gate_box.y - 6 } else { chip_y - 6 };
     let body_h = (feed_bottom - feed_top).max(40);
-
-    let feed = if show_rema {
-        let stage_w = if area.w >= 480 { 164 } else { 114 };
-        let stage = Rect { x: area.x + 8, y: feed_top, w: stage_w, h: body_h };
-        draw_rema_stage(c, fonts, hits, state, stage, lh, mouse);
-        Rect {
-            x: stage.x + stage.w + 8,
-            y: feed_top,
-            w: (area.w - 16 - stage_w - 8).max(160),
-            h: body_h,
-        }
-    } else {
-        Rect { x: area.x + 8, y: feed_top, w: area.w - 16, h: body_h }
-    };
+    let feed = Rect { x: area.x + 8, y: feed_top, w: area.w - 16, h: body_h };
 
     hits.chat_rect = feed;
     c.rect(feed, BG);
@@ -567,13 +528,13 @@ fn draw_chat_pane(c: &mut Canvas, fonts: &mut Fonts, hits: &mut HitMap, state: &
         .iter()
         .map(|m| (m.role, m.sender.clone(), fonts.wrap(&m.text, wrap_w, false)))
         .collect();
-    if let Some(turn) = &state.rema_turn {
+    if let Some(turn) = &state.desk_turn {
         let preview = if turn.draft.trim().is_empty() {
             format!("[{}]", turn.activity)
         } else {
             turn.draft.clone()
         };
-        blocks.push((MsgRole::Rema, "Rema (live)".into(), fonts.wrap(&preview, wrap_w, false)));
+        blocks.push((MsgRole::Desk, "Desk (live)".into(), fonts.wrap(&preview, wrap_w, false)));
     }
 
     let mut y = feed.y + feed.h - 8 + (state.chat_scroll as i32 * lh);
@@ -589,7 +550,7 @@ fn draw_chat_pane(c: &mut Canvas, fonts: &mut Fonts, hits: &mut HitMap, state: &
         let card = Rect { x: feed.x + 6, y, w: feed.w - 12, h: card_h };
         let (bg, accent) = match role {
             MsgRole::You => (SURFACE_ALT, YELLOW),
-            MsgRole::Rema => (SURFACE, AQUA),
+            MsgRole::Desk => (SURFACE, AQUA),
             MsgRole::System => (CHROME, MUTED),
         };
         let draw_r = Rect {
@@ -633,9 +594,9 @@ fn draw_chat_pane(c: &mut Canvas, fonts: &mut Fonts, hits: &mut HitMap, state: &
     // Quick-action chips right above the chat input
     let mut cx = area.x + 8;
     let chips: [(&str, HitAction); 4] = [
-        ("Plan Today", HitAction::AskRemaPreset(format!("Organize my plan for {} and this week.", state.selected_date))),
-        ("Study", HitAction::AskRemaPreset("Prepare a focused study session from my study items.".into())),
-        ("Check Tasks", HitAction::AskRemaPreset("Review my open tasks and reminders and highlight priorities.".into())),
+        ("Plan Today", HitAction::AskDeskPreset(format!("Organize my plan for {} and this week.", state.selected_date))),
+        ("Study", HitAction::AskDeskPreset("Prepare a focused study session from my study items.".into())),
+        ("Check Tasks", HitAction::AskDeskPreset("Review my open tasks and reminders and highlight priorities.".into())),
         ("+ Room", HitAction::StartInline(InlineKind::Room)),
     ];
     for (lbl, act) in chips {
@@ -653,7 +614,7 @@ fn draw_chat_pane(c: &mut Canvas, fonts: &mut Fonts, hits: &mut HitMap, state: &
     let send_r = Rect { x: input_box.x + input_box.w - 76, y: input_box.y + 6, w: 68, h: input_box.h - 12 };
     let text_clip = Rect { x: input_box.x + 8, y: input_box.y + 6, w: input_box.w - 92, h: input_box.h - 12 };
     if state.input.is_empty() {
-        let ph = if state.gate.is_some() { "Type a reply or click Allow/Deny..." } else { "Ask Rema to plan, study, check tasks, or run a room..." };
+        let ph = if state.gate.is_some() { "Type a reply or click Allow/Deny..." } else { "Ask to plan, study, check tasks, or run a room..." };
         c.text(fonts, ph, text_clip.x, text_clip.y + 2, DIM, false, text_clip);
     } else {
         for (i, line) in input_wrapped.iter().rev().take(5).collect::<Vec<_>>().into_iter().rev().enumerate() {
@@ -663,86 +624,6 @@ fn draw_chat_pane(c: &mut Canvas, fonts: &mut Fonts, hits: &mut HitMap, state: &
     let sbg = if send_r.contains(mouse.0, mouse.1) { YELLOW } else { SURFACE_ALT };
     let sfg = if send_r.contains(mouse.0, mouse.1) { BG } else { YELLOW };
     c.button(fonts, hits, send_r, "Send", sbg, sfg, YELLOW, true, HitAction::SendInput);
-}
-
-fn draw_rema_stage(
-    c: &mut Canvas,
-    fonts: &mut Fonts,
-    hits: &mut HitMap,
-    state: &mut MainState,
-    stage: Rect,
-    lh: i32,
-    mouse: (i32, i32),
-) {
-    let mood = state.rema_anim.mood;
-    let accent = mood_accent(mood);
-    let hovered = stage.contains(mouse.0, mouse.1);
-
-    c.rect(stage, BG);
-    // Subtle horizon atmosphere glow behind Rema matching her current state
-    let glow_h = (stage.h / 2).max(40);
-    let glow_y = stage.y + stage.h - glow_h;
-    for row in 0..glow_h {
-        let t = row as f32 / glow_h as f32;
-        let band_col = mix_rgb(BG, accent, t * 0.14);
-        c.rect(Rect { x: stage.x + 1, y: glow_y + row, w: stage.w - 2, h: 1 }, band_col);
-    }
-    c.frame(stage, 1, if hovered { YELLOW } else { BORDER });
-    c.corners(stage, 8, accent);
-
-    // Reserve footer strip for mood badge inside the stage
-    let footer_h = lh + 10;
-    let sprite_area = Rect {
-        x: stage.x + 4,
-        y: stage.y + 6,
-        w: stage.w - 8,
-        h: (stage.h - footer_h - 10).max(40),
-    };
-
-    let blink = state.rema_anim.blink();
-    let mouth_open = state.rema_anim.mouth_open();
-    let bob = state.rema_anim.bob_px();
-    let look = state.rema_look.clone();
-
-    if let Some(pm) = state.rema_assets.composite(mood, blink, mouth_open, &look) {
-        let aspect = SPRITE_W as f32 / SPRITE_H as f32;
-        let max_w = sprite_area.w as f32;
-        let max_h = sprite_area.h as f32;
-        let mut draw_h = max_h;
-        let mut draw_w = draw_h * aspect;
-        if draw_w > max_w {
-            draw_w = max_w;
-            draw_h = draw_w / aspect;
-        }
-        let dw = draw_w.round() as i32;
-        let dh = draw_h.round() as i32;
-        let dx = sprite_area.x + (sprite_area.w - dw) / 2;
-        let dy = sprite_area.y + (sprite_area.h - dh) + bob;
-        blit_pixmap_fit(
-            c.buf,
-            c.w,
-            c.h,
-            pm,
-            (dx, dy, dw, dh),
-            (sprite_area.x, sprite_area.y, sprite_area.w, sprite_area.h),
-        );
-    }
-
-    let badge = Rect { x: stage.x + 6, y: stage.y + stage.h - footer_h - 4, w: stage.w - 12, h: footer_h };
-    c.rect(badge, SURFACE);
-    c.frame(badge, 1, accent);
-    c.rect(Rect { x: badge.x + 6, y: badge.y + (badge.h - 6) / 2, w: 6, h: 6 }, accent);
-    c.text(
-        fonts,
-        mood.label(),
-        badge.x + 16,
-        badge.y + (badge.h - lh) / 2,
-        accent,
-        true,
-        Rect { x: badge.x + 14, w: badge.w - 18, ..badge },
-    );
-
-    hits.items.push((stage, HitAction::OpenRemaUi));
 }
 
 fn draw_board_pane(c: &mut Canvas, fonts: &mut Fonts, hits: &mut HitMap, state: &MainState, area: Rect, mouse: (i32, i32)) {
@@ -803,10 +684,10 @@ fn draw_board_pane(c: &mut Canvas, fonts: &mut Fonts, hits: &mut HitMap, state: 
 fn draw_today_tab(c: &mut Canvas, fonts: &mut Fonts, hits: &mut HitMap, state: &MainState, area: Rect, mouse: (i32, i32), lh: i32) {
     let mut y = area.y + 8 - (state.board_scroll as i32 * lh);
     let clip = Rect { x: area.x + 2, y: area.y + 2, w: area.w - 4, h: area.h - 4 };
-    let today = rema::today_ymd();
+    let today = desk::today_ymd();
 
-    // Month header + quick Ask Rema button
-    let mh = format!("{} {}", rema::month_name(state.cal_month), state.cal_year);
+    // Month header + quick Plan button
+    let mh = format!("{} {}", desk::month_name(state.cal_month), state.cal_year);
     if y >= area.y - 24 && y < area.y + area.h {
         c.button(fonts, hits, Rect { x: area.x + 8, y, w: 26, h: 22 }, "<", SURFACE, FG, BORDER, true, HitAction::PrevMonth);
         c.text(fonts, &mh, area.x + 42, y + 2, YELLOW, true, clip);
@@ -821,13 +702,13 @@ fn draw_today_tab(c: &mut Canvas, fonts: &mut Fonts, hits: &mut HitMap, state: &
             AQUA,
             AQUA,
             true,
-            HitAction::AskRemaPreset(format!("Prepare my plan for {} and this week based on my tasks, calendar, and reminders.", state.selected_date)),
+            HitAction::AskDeskPreset(format!("Prepare my plan for {} and this week based on my tasks, calendar, and reminders.", state.selected_date)),
         );
     }
     y += 28;
 
     // 7-column calendar grid
-    let (first_wd, days) = rema::month_meta(state.cal_year, state.cal_month);
+    let (first_wd, days) = desk::month_meta(state.cal_year, state.cal_month);
     let cell_w = ((area.w - 20) / 7).max(26);
     let days_hdr = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
     if y >= area.y - lh && y < area.y + area.h {
@@ -1000,12 +881,12 @@ fn draw_study_tab(c: &mut Canvas, fonts: &mut Fonts, hits: &mut HitMap, state: &
             fonts,
             hits,
             Rect { x: area.x + 10, y, w: 164, h: 22 },
-            "Ask Rema: Study Plan",
+            "Prepare Study Plan",
             SURFACE_ALT,
             AQUA,
             AQUA,
             true,
-            HitAction::AskRemaPreset("Help me prepare a study plan for my active study topics and upcoming exams.".into()),
+            HitAction::AskDeskPreset("Help me prepare a study plan for my active study topics and upcoming exams.".into()),
         );
     }
     y += 28;
@@ -1094,18 +975,6 @@ fn draw_more_tab(c: &mut Canvas, fonts: &mut Fonts, hits: &mut HitMap, state: &M
     c.text(fonts, az_msg, area.x + 12, y, MUTED, false, clip);
     y += lh + 14;
 
-    c.text(fonts, "Rema Animated Character", area.x + 12, y, YELLOW, true, clip);
-    y += lh + 4;
-    let rema_msg = if state.show_rema_panel() {
-        "Azaro Rema is installed and live beside chat using her saved wardrobe look."
-    } else if state.rema_exe.is_some() {
-        "Azaro Rema is installed. Click Rema UI in the top bar anytime to wake her."
-    } else {
-        "Azaro Rema is not installed, so Zwake Main runs cleanly with Rema as chat only."
-    };
-    c.text(fonts, rema_msg, area.x + 12, y, MUTED, false, clip);
-    y += lh + 14;
-
     c.text(fonts, "Calendar Feeds (.ics)", area.x + 12, y, YELLOW, true, clip);
     y += lh + 4;
     c.text(fonts, &format!("{} saved calendar link(s).", state.desk.cal_urls.len()), area.x + 12, y, FG, false, clip);
@@ -1160,7 +1029,6 @@ fn draw_empty_line(c: &mut Canvas, fonts: &mut Fonts, clip: Rect, x: i32, y: i32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use std::sync::Arc;
 
     #[test]
@@ -1174,12 +1042,12 @@ mod tests {
     }
 
     #[test]
-    fn renders_intro_then_all_tabs_and_optional_rema_button_including_min_size() {
+    fn renders_intro_then_all_tabs_without_side_panel_or_rema_at_min_size() {
         let Some(mut fonts) = Fonts::load(14.0) else { return };
         let tmp = std::env::temp_dir().join(format!("azaro-main-draw-{}", std::process::id()));
         let data = tmp.join("data");
         let ws = data.join("main").join("workspace");
-        let mut s = MainState::with_paths(data, ws, None, None, None, true, Arc::new(|| {}));
+        let mut s = MainState::with_paths(data, ws, None, None, true, Arc::new(|| {}));
         let mut buf = vec![0u32; 1180 * 760];
 
         // Intro renders and exposes full-screen AdvanceIntro hit area
@@ -1189,11 +1057,10 @@ mod tests {
         assert!(s.intro.advance());
         assert!(!s.intro.active());
 
-        // Without Azaro Rema installed, Rema UI button is omitted
         for tab in BoardTab::ALL {
             s.tab = tab;
             let hits = render(&mut buf, 1180, 760, &mut fonts, &mut s, (0, 0));
-            assert!(!hits.items.iter().any(|(_, a)| *a == HitAction::OpenRemaUi));
+            assert!(hits.chat_rect.x < 30, "chat pane spans full left pane without a side panel");
         }
 
         // Minimum supported window size 760x520 renders cleanly
@@ -1201,10 +1068,5 @@ mod tests {
         let min_hits = render(&mut min_buf, 760, 520, &mut fonts, &mut s, (0, 0));
         assert!(min_hits.chat_rect.w >= 160);
         assert!(min_hits.board_rect.w >= 180);
-
-        // With Azaro Rema installed, Rema UI button is shown
-        s.rema_exe = Some(PathBuf::from("Azaro Rema.exe"));
-        let hits = render(&mut buf, 1180, 760, &mut fonts, &mut s, (0, 0));
-        assert!(hits.items.iter().any(|(_, a)| *a == HitAction::OpenRemaUi));
     }
 }

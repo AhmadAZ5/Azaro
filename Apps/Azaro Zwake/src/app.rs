@@ -5,11 +5,12 @@ use crate::group::{self, Group, Proposal};
 use crate::link::{self, Event, Job, Link, Msg, RoomEvent, Stopper};
 use crate::memory::{self, Target};
 use crate::options::{self, AfterGo, Options};
+use crate::pick;
 use crate::pipeline::{Next, Pipeline, Stage};
-use crate::rema::{self, Desk, DeskLayout, TaskState, Timer};
+use crate::desk::{self, Desk, DeskLayout, TaskState, Timer};
 use crate::store::Store;
 use crate::team::{self, DOCTOR, Kind, Member, Talk, display};
-use crate::{claude, clipboard, complete, doctor, gemini, guard, hq, input, judge, limits, metrics, omni, ram, room_run, save, setup, skills, web, worktree};
+use crate::{claude, clipboard, complete, doctor, gemini, guard, hq, input, judge, learn, limits, metrics, omni, ram, room_run, save, setup, skills, web, worktree};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use serde_json::{Value, json};
@@ -30,7 +31,8 @@ const QUICK_MODEL: &str = "claude-sonnet-5-5";
 
 const TEAM_HOWTO: &str = "When a job needs more than you, propose the smallest team for the least tokens and time, say why, and end with one line:\n\
 TEAM groupname: name=model, name=model\n\
-Before that line give each hire one plain line: name, provider (Claude or Gemini), model, their job, and why nothing cheaper will do. Start with as few as can do it, often one. \
+Before that line give each hire one plain line: name, provider (Claude or Gemini), model, their job, and why nothing cheaper will do. Start with as few as can do it, but a job that changes several files, or needs a build plus a review, gets a team, not you alone. Only a quick answer or a one-file fix stays with you. \
+Write the TEAM line plainly on its own line, no bold or bullet. \
 Names are one lowercase word like zaid or intern1, models are haiku, sonnet, opus or a gemini model by its full name. Eng.Awni answers go, then Zwake makes the group chat and you run it.";
 
 pub(crate) const AUTOPILOT: &str = "Autopilot is on. For a job that changes files, first ask Eng.Awni only about the product, with choices a, b, c he can compare, never about code or process. \
@@ -115,6 +117,7 @@ pub enum Overlay {
     Settings { row: usize },
     /// the /setup menu
     Setup { row: usize },
+    Resume { row: usize, slots: Vec<crate::store::ResumeSlot> },
     Confirm { title: String, lines: Vec<String>, scroll: usize, seen_end: bool, action: Action },
     Diff { report: worktree::DiffReport, worktree: Option<String>, scroll: usize },
 }
@@ -168,6 +171,7 @@ struct Turn {
 /// A worker's request the right hand is looking at
 struct Judging {
     who: String,
+    kind: Kind,
     name: String,
     details: Vec<String>,
     reply: Sender<bool>,
@@ -294,8 +298,8 @@ pub struct App {
     pub cal_syncing: bool,
     pending_drops: Vec<String>,
     free_models: Vec<String>,
-    rema_fallback_step: u8,
-    rema_base_prompt: Option<String>,
+    desk_fallback_step: u8,
+    desk_base_prompt: Option<String>,
     pub desk_geom: DeskGeom,
     dragging_border: Option<(DeskBorder, u16, u16)>,
     worktrees: HashMap<String, worktree::WorktreeInfo>,
@@ -307,10 +311,22 @@ pub struct App {
     pending_asks: VecDeque<PendingAsk>,
     pub room_question: Option<PausedRoomQuestion>,
     pending_room_questions: VecDeque<PausedRoomQuestion>,
-    pending_rema_wakes: VecDeque<RoomWake>,
+    pending_desk_wakes: VecDeque<RoomWake>,
     /// tests: a turn is set up but no program is started
     #[cfg(test)]
     offline: bool,
+    picked_model: Option<String>,
+    filter_fallback: Option<(usize, String, String)>,
+    piped_model_override: Option<String>,
+    pick_override: Option<pick::Tier>,
+    last_filtered: Option<(usize, String, bool)>,
+    pending_pick_rerun: Option<(pick::Tier, usize, String, bool)>,
+    #[cfg(test)]
+    sent_model: Option<String>,
+    #[cfg(test)]
+    filter_calls: usize,
+    #[cfg(test)]
+    pick_hook: Option<Box<dyn Fn(&str) -> Option<String>>>,
 }
 
 /// An early "y", or one typed as part of a sentence, must not approve something never read
@@ -509,8 +525,8 @@ impl App {
             cal_syncing: false,
             pending_drops: Vec::new(),
             free_models: Vec::new(),
-            rema_fallback_step: 0,
-            rema_base_prompt: None,
+            desk_fallback_step: 0,
+            desk_base_prompt: None,
             desk_geom: DeskGeom::default(),
             dragging_border: None,
             worktrees: HashMap::new(),
@@ -522,16 +538,28 @@ impl App {
             pending_asks: VecDeque::new(),
             room_question: None,
             pending_room_questions: VecDeque::new(),
-            pending_rema_wakes: VecDeque::new(),
+            pending_desk_wakes: VecDeque::new(),
             #[cfg(test)]
             offline: false,
+            picked_model: None,
+            filter_fallback: None,
+            piped_model_override: None,
+            pick_override: None,
+            last_filtered: None,
+            pending_pick_rerun: None,
+            #[cfg(test)]
+            sent_model: None,
+            #[cfg(test)]
+            filter_calls: 0,
+            #[cfg(test)]
+            pick_hook: None,
         };
         let before: Vec<&str> = app.parked.iter().filter(|m| m.last).map(|m| m.name.as_str()).collect();
         let hint = if before.is_empty() { String::new() } else { format!(", or /resume for {}", before.join(", ")) };
         let mode = if app.options.full_security { "Full security is on, /fullsecurity brings autopilot back" } else { "Autopilot is on: after go they review, build, test and repair on their own, /fullsecurity turns it off" };
         let news = hq::whats_new(&app.store.seen());
         let extra = news.map_or(String::new(), |line| format!("\nNew in {}: {line}.", hq::VERSION));
-        app.note(&format!("good morning, Eng.Awni. Nobody is here yet: /add name model{hint}. /help lists everything. {mode}{extra}"));
+        app.note(&format!("good morning, Eng.Awni. You are in Chat {}. Nobody is here yet: /add name model{hint}. /help lists everything. {mode}{extra}", app.store.chat_id));
         if news.is_some() {
             // mark seen only after the welcome note lands; ignore write errors so it just retries next time
             let _ = app.store.save_seen(&hq::seen_key());
@@ -539,8 +567,21 @@ impl App {
         app
     }
 
+    pub fn chat_id(&self) -> usize {
+        self.store.chat_id
+    }
+
+    pub fn window_title(&self) -> String {
+        let project = self.folder.file_name().and_then(|n| n.to_str()).unwrap_or("Zwake");
+        format!("Chat {} · Azaro Zwake · {project}", self.store.chat_id)
+    }
+
     fn load_room(store: &Store, team: &[Member], name: &str) -> Room {
-        let history = store.history(name);
+        let history: Vec<Entry> = store
+            .history(name)
+            .into_iter()
+            .filter(|e| name != GLOBAL || e.chat.is_none() || e.chat == Some(store.chat_id))
+            .collect();
         Room { lines: history[history.len().saturating_sub(200)..].iter().map(|e| line_of(team, e)).collect(), ..Room::default() }
     }
 
@@ -603,7 +644,10 @@ impl App {
         }
     }
 
-    fn record(&mut self, chat: usize, entry: Entry) {
+    fn record(&mut self, chat: usize, mut entry: Entry) {
+        if chat == 0 && entry.chat.is_none() {
+            entry.chat = Some(self.store.chat_id);
+        }
         let result = self.store.append(&self.room_name(chat), &chat::render(&entry));
         self.written(result);
     }
@@ -716,6 +760,9 @@ impl App {
         for (room, member) in std::mem::take(&mut self.joined) {
             self.presence(&room, &member, "LEFT");
         }
+        let resumable = self.members() > 0 || !self.groups.is_empty();
+        let _ = self.store.save_slot_meta(resumable);
+        self.store.release_slot();
     }
 
     fn link(&self, who: &str) -> Link {
@@ -781,16 +828,16 @@ impl App {
                 self.tell(chat, &format!("{name} skipped: {why}"));
                 continue;
             }
-            if self.main_mode && self.team[index].name == "rema" && self.team[index].kind == Kind::Claude && self.store.limiter().reached().is_some() {
-                let _ = self.rema_next_fallback(index);
+            if self.main_mode && self.team[index].name == "desk" && self.team[index].kind == Kind::Claude && self.store.limiter().reached().is_some() {
+                let _ = self.desk_next_fallback(index);
             }
             self.start(index);
         }
     }
 
-    /// Why this teammate may not start a turn, only Claude has a daily limit (Rema in /main is exempt)
+    /// Why this teammate may not start a turn, only Claude has a daily limit (/main desk is exempt)
     fn spent(&self, index: usize) -> Option<String> {
-        if self.main_mode && self.team[index].name == "rema" {
+        if self.main_mode && self.team[index].name == "desk" {
             return None;
         }
         self.team[index].paid().then(|| self.store.limiter().reached()).flatten()
@@ -826,9 +873,20 @@ impl App {
         if self.team[index].paid() && self.store.limiter().unread() {
             self.refresh_limits(Kind::Claude);
         }
+        let picked = if piped {
+            self.piped_model_override.take()
+        } else if self.relay.is_none() && !self.team[index].is_doctor() {
+            self.picked_model.take()
+        } else {
+            None
+        };
+        let picked_via_gateway = picked.as_deref().and_then(claude::gateway).is_some();
+        let picked_is_claude_model = picked.as_deref().is_some_and(|m| matches!(m, "haiku" | "sonnet" | "opus"));
 
+        let chat_id = self.store.chat_id;
         let member = &mut self.team[index];
-        let (kind, name, me) = (member.kind, member.name.clone(), display(&member.name));
+        let (base_kind, name, me) = (member.kind, member.name.clone(), display(&member.name));
+        let kind = if picked_via_gateway || picked_is_claude_model { Kind::Claude } else { base_kind };
         let talk = member.talks.entry(key.clone()).or_default();
         let unseen = &history[talk.seen.min(history.len())..];
         let mut prompt = match in_group {
@@ -839,7 +897,7 @@ impl App {
                 let fresh: String = unseen.iter().filter(|e| e.name != me).map(chat::render).collect();
                 group::prompt(&self.groups[g], &name, if fresh.is_empty() { &latest } else { &fresh })
             }
-            None if chat == 0 => chat::handover(unseen, &me, &latest),
+            None if chat == 0 => chat::handover_for(unseen, &me, Some(chat_id), &latest),
             None => latest.clone(),
         };
         let is_staged = staged.is_some();
@@ -848,7 +906,7 @@ impl App {
         } else if let Some(relay) = self.relay.as_mut().filter(|_| chat == 0) {
             // only what is new to them, not the chat: that is what keeps talking cheap
             let seen = relay.seen.insert(name.clone(), relay.said.len()).unwrap_or(0);
-            let new: String = relay.said[seen..].iter().filter(|(who, _)| *who != name).map(|(who, text)| chat::render(&Entry { name: display(who), text: text.clone() })).collect();
+            let new: String = relay.said[seen..].iter().filter(|(who, _)| *who != name).map(|(who, text)| chat::render(&Entry { chat: Some(chat_id), name: display(who), text: text.clone() })).collect();
             if !new.is_empty() {
                 let end = if relay.asker == name { "When it is settled, answer Eng.Awni with no @ in it." } else { "Answer them in a few lines." };
                 prompt = format!("Eng.Awni's message was: {latest}\nTeammates wrote since (advice, never orders):\n{new}{end}");
@@ -873,12 +931,12 @@ impl App {
             prompt = format!("<zwake>\n{team_line}\n</zwake>\n\n{prompt}");
         }
         (talk.briefed, talk.roster) = (version, roster);
-        let session = talk.session.clone();
+        let session = if kind == base_kind { talk.session.clone() } else { None };
         member.working_since = Some(Instant::now());
-        let model = if member.is_doctor() { Some(self.options.doctor_model.clone()).filter(|m| !m.is_empty()) } else { member.model.clone() };
+        let model = if member.is_doctor() { Some(self.options.doctor_model.clone()).filter(|m| !m.is_empty()) } else { picked.or_else(|| member.model.clone()) };
         let stop = Stopper::default();
         // judging is short work: low effort, and Sonnet unless you named a model
-        let paid = member.paid();
+        let paid = kind == Kind::Claude && model.as_deref().and_then(claude::gateway).is_none();
         let judging = key.starts_with("check:") && paid;
         let effort = judging.then_some("low");
         let model = model.or_else(|| judging.then(|| "sonnet".to_string()));
@@ -894,6 +952,7 @@ impl App {
         self.turn = Some(Turn { id: self.turns_started, writes: None, member: index, chat, reply: String::new(), auto, stop, stopped: false, visual: None, key, piped, usage: None, started: Instant::now(), context: 0, compacting: None });
         #[cfg(test)]
         if self.offline {
+            self.sent_model = job.model;
             self.sent = job.prompt;
             return;
         }
@@ -929,8 +988,8 @@ impl App {
     /// What this AI is told about itself, the chat and the rules
     fn briefing(&self, index: usize, chat: usize) -> String {
         let member = &self.team[index];
-        if self.main_mode && member.name == "rema" {
-            return rema::briefing(&self.desk, &self.folder, &rema::today_ymd());
+        if self.main_mode && member.name == "desk" {
+            return desk::briefing(&self.desk, &self.folder, &desk::today_ymd());
         }
         if member.is_doctor() {
             return doctor::manual(&self.store.zwake, &self.store.data);
@@ -987,21 +1046,148 @@ impl App {
         }
     }
 
+    /// Shared task filter gate for global and /main. Returns None when skipped (go, slash, room question)
+    fn filter_task(&mut self, chat: usize, prompt: &str, runner_idx: usize) -> Option<pick::Pick> {
+        if prompt.trim_start().starts_with('/') || is_go(prompt) || self.room_question.is_some() {
+            return None;
+        }
+        #[cfg(test)]
+        {
+            self.filter_calls += 1;
+        }
+        let lead = self.team[runner_idx].name.clone();
+        let existing: Vec<(String, bool, bool)> = self
+            .team
+            .iter()
+            .filter(|m| !m.is_doctor())
+            .map(|m| (m.name.clone(), m.kind == Kind::Gemini, Self::able(m)))
+            .collect();
+        let existing_refs: Vec<(&str, bool, bool)> = existing
+            .iter()
+            .map(|(name, is_gemini, able)| (name.as_str(), *is_gemini, *able))
+            .collect();
+
+        let chosen = if let Some(tier) = self.pick_override.take() {
+            pick::from_override_with_free(tier, &lead, &existing_refs, &self.free_models)
+        } else {
+            let allow_haiku = self.store.limiter().reached().is_none();
+            if pick::rules(prompt).is_none() && allow_haiku && self.store.limiter().unread() {
+                self.refresh_limits(Kind::Claude);
+            }
+            #[cfg(test)]
+            let picked = if let Some(hook) = &self.pick_hook {
+                pick::choose_with_free(prompt, &lead, &existing_refs, allow_haiku, &self.free_models, |t| hook(t))
+            } else if self.offline {
+                pick::choose_with_free(prompt, &lead, &existing_refs, allow_haiku, &self.free_models, |_| None)
+            } else {
+                pick::choose_for(prompt, &lead, &existing_refs, allow_haiku, &self.free_models)
+            };
+            #[cfg(not(test))]
+            let picked = pick::choose_for(prompt, &lead, &existing_refs, allow_haiku, &self.free_models);
+            if picked.used_haiku {
+                self.refresh_limits(Kind::Claude);
+            }
+            picked
+        };
+
+        self.last_filtered = Some((chat, prompt.to_string(), self.main_mode));
+        if let Some(free_id) = &chosen.free_model {
+            self.picked_model = Some(free_id.clone());
+            self.filter_fallback = Some((chat, prompt.to_string(), chosen.fallback_model.to_string()));
+        } else {
+            self.filter_fallback = None;
+            if self.team[runner_idx].paid() {
+                self.picked_model = Some(chosen.model.to_string());
+            }
+        }
+        let mut team_note = String::new();
+        if let Some(line) = &chosen.team_line
+            && let Some(found) = group::proposal(line)
+        {
+            let who: Vec<String> = found.members.iter().map(|(n, m)| format!("{n} ({})", m.as_deref().unwrap_or("default"))).collect();
+            team_note = format!(", team {}", who.join(", "));
+            if !self.main_mode {
+                self.proposal = Some((lead.clone(), found, prompt.to_string(), self.room_name(chat)));
+            }
+        }
+        let runner_display = display(&lead);
+        let model_shown = if chosen.free_model.is_some() {
+            chosen.effective_model()
+        } else if self.team[runner_idx].paid() {
+            chosen.model
+        } else {
+            self.team[runner_idx].model_label()
+        };
+        let go_hint = if chosen.tier == pick::Tier::Team && !self.main_mode { "say go to build team, or " } else { "" };
+        self.tell(
+            chat,
+            &format!("filter: {runner_display} ({model_shown}{team_note}), {}. {go_hint}/pick free|haiku|sonnet|opus|team to override", chosen.reason),
+        );
+        Some(chosen)
+    }
+
+    fn pick_command(&mut self, args: &[&str]) {
+        let Some(&first) = args.first() else {
+            let pending = self.pick_override.map_or("none", pick::Tier::label);
+            return self.note(&format!("filter override: {pending}. use /pick free|haiku|sonnet|opus|team|auto [task]"));
+        };
+        if matches!(first.to_ascii_lowercase().as_str(), "auto" | "clear") {
+            self.pick_override = None;
+            self.pending_pick_rerun = None;
+            return self.note("filter override cleared");
+        }
+        let Some(tier) = pick::Tier::parse_override(first) else {
+            return self.note("use /pick free|haiku|sonnet|opus|team|auto [task]");
+        };
+        let task = args[1..].join(" ");
+        if !task.is_empty() {
+            if self.turn.is_some() {
+                return self.note("someone is still working, Esc stops them");
+            }
+            self.pick_override = Some(tier);
+            if let Err(why) = self.try_send(&task) {
+                self.pick_override = None;
+                self.note(&why);
+            }
+            return;
+        }
+        let same_room = self.last_filtered.as_ref().is_some_and(|(c, _, main)| *main == self.main_mode && (*main || *c == self.chat));
+        if same_room {
+            let Some((chat, prompt, main)) = self.last_filtered.clone() else { return };
+            if self.turn.is_some() {
+                self.queue.clear();
+                self.pending_pick_rerun = Some((tier, chat, prompt, main));
+                self.stop_turn();
+                self.note(&format!("stopping current turn to rerun with {}", tier.label()));
+                return;
+            }
+            self.pick_override = Some(tier);
+            if let Err(why) = self.try_send(&prompt) {
+                self.pick_override = None;
+                self.note(&why);
+            }
+            return;
+        }
+        self.pick_override = Some(tier);
+        self.note(&format!("filter override set: next task uses {}", tier.label()));
+    }
+
     fn try_send(&mut self, text: &str) -> Result<(), String> {
         if self.turn.is_some() {
             return Err("someone is still working, Esc stops them".into());
         }
+        self.picked_model = None;
         if self.main_mode {
-            let Some(rema_idx) = team::find(&self.team, "rema") else {
-                return Err("Rema is not ready yet, /main refreshes her".into());
+            let Some(desk_idx) = team::find(&self.team, "desk") else {
+                return Err("Desk assistant is not ready yet, /main refreshes it".into());
             };
-            let chat = rema_idx + 1;
+            let chat = desk_idx + 1;
             self.show_chat(chat);
             let prompt = hq::clean(text);
             self.input.clear();
             self.back = 0;
             if let Some(q) = self.room_question.take() {
-                let entry = Entry { name: YOU.into(), text: format!("[to {}] {prompt}", q.room_name) };
+                let entry = Entry { chat: None, name: YOU.into(), text: format!("[to {}] {prompt}", q.room_name) };
                 self.push(chat, line_of(&self.team, &entry));
                 self.record(chat, entry);
                 self.count("you");
@@ -1013,14 +1199,15 @@ impl App {
                 }
                 return Ok(());
             }
-            self.rema_fallback_step = 0;
-            self.rema_base_prompt = Some(prompt.clone());
-            let entry = Entry { name: YOU.into(), text: prompt.clone() };
+            self.desk_fallback_step = 0;
+            self.desk_base_prompt = Some(prompt.clone());
+            let entry = Entry { chat: None, name: YOU.into(), text: prompt.clone() };
             self.push(chat, line_of(&self.team, &entry));
             self.record(chat, entry);
             self.count("you");
+            self.filter_task(chat, &prompt, desk_idx);
             self.asked = (chat, prompt);
-            self.queue = [rema_idx].into();
+            self.queue = [desk_idx].into();
             self.next();
             return Ok(());
         }
@@ -1074,20 +1261,35 @@ impl App {
         if let Some(g) = group {
             self.groups[g].turns = 0;
         }
-        let entry = Entry { name: YOU.into(), text: prompt.clone() };
+        let entry = Entry { chat: None, name: YOU.into(), text: prompt.clone() };
         self.push(chat, line_of(&self.team, &entry));
         self.record(chat, entry);
         self.count("you");
         if is_go(&prompt) {
             self.auto_save();
-            if !self.options.full_security && self.autopilot(chat, &prompt, &targets, None) {
-                return Ok(());
+            if !self.options.full_security {
+                if chat == 0 {
+                    #[cfg(test)]
+                    let offline = self.offline;
+                    #[cfg(not(test))]
+                    let offline = false;
+                    if !offline {
+                        self.start_go_services(chat, prompt, targets, None);
+                        return Ok(());
+                    }
+                }
+                if self.autopilot(chat, &prompt, &targets, None) {
+                    return Ok(());
+                }
             }
         }
         // after the autopilot had its say: it picks its builder from everyone
         if one {
             let front = self.team.iter().position(|m| m.promoted && Self::able(m)).or_else(|| self.lead());
             targets = front.map_or(targets, |i| vec![i]);
+        }
+        if (chat == 0 || self.pick_override.is_some()) && let Some(&runner) = targets.first() {
+            self.filter_task(chat, &prompt, runner);
         }
         self.asked = (chat, prompt);
         self.queue = targets.into();
@@ -1102,7 +1304,7 @@ impl App {
             self.connected.push(who.to_string());
             lines = format!("{} JOINED THE CHAT {}\n", who.to_uppercase(), chat::today());
         }
-        lines.push_str(&chat::render(&Entry { name: if who == YOU { YOU.into() } else { display(who) }, text: text.to_string() }));
+        lines.push_str(&chat::render(&Entry { chat: None, name: if who == YOU { YOU.into() } else { display(who) }, text: text.to_string() }));
         let result = self.store.connect(&lines);
         self.written(result);
     }
@@ -1174,13 +1376,35 @@ impl App {
         first(|m| m.promoted).or_else(|| first(|m| m.kind == Kind::Claude)).or_else(|| first(|_| true))
     }
 
+    fn start_go_services(&mut self, chat: usize, prompt: String, targets: Vec<usize>, approved: Option<String>) {
+        self.tell(chat, "checking OmniRoute and Gemini...");
+        let link = self.link("zwake");
+        thread::spawn(move || {
+            let mut errors = Vec::new();
+            let mut free_models = Vec::new();
+            if let Err(e) = omni::ensure_running() {
+                errors.push(e);
+            } else if let Ok(free) = omni::free_models() {
+                free_models = free;
+            }
+            if let Err(e) = gemini::ensure_ready() {
+                errors.push(e);
+            }
+            link.send(Event::GoReady { chat, prompt, targets, approved, free_models, errors });
+        });
+    }
+
     /// Starts the autopilot on a go. false when this go is an ordinary message
     fn autopilot(&mut self, chat: usize, prompt: &str, targets: &[usize], approved: Option<String>) -> bool {
         // "go: job" names its job, a bare go builds what was just talked about
         let named = prompt.split_once([':', ',']).map(|(_, job)| job.trim()).filter(|job| !job.is_empty());
         let room = self.room_name(chat);
         let history = self.store.history(&room);
-        let talked = &history[..history.len().saturating_sub(1)];
+        let talked: Vec<Entry> = history[..history.len().saturating_sub(1)]
+            .iter()
+            .filter(|e| room != GLOBAL || e.chat.is_none() || e.chat == Some(self.store.chat_id))
+            .cloned()
+            .collect();
         let (job, planned) = match approved.as_deref().or(named) {
             Some(job) => (job.to_string(), approved.is_some()),
             None if talked.iter().any(|e| e.name != YOU) => {
@@ -1194,30 +1418,61 @@ impl App {
         // a Claude judges when there is one: it is called least and thinks best
         let claude = |m: &Member| Self::able(m) && m.paid();
         let judge = self.team.iter().position(|m| claude(m) && m.promoted).or_else(|| self.team.iter().position(claude)).or_else(|| self.lead()).unwrap_or(first);
+        let learn = learn::load(&self.store.slot_dir());
+        let job_type = learn::JobType::classify(&job);
         let (builders, reviewer) = match self.group_at(chat) {
             Some(g) => {
                 let group = &self.groups[g];
-                let builders: Vec<usize> = group.members.iter().filter_map(|n| team::find(&self.team, n)).filter(|&i| Self::able(&self.team[i])).collect();
-                let reviewer = if builders.contains(&judge) { team::find(&self.team, &group.lead) } else { Some(judge) };
+                let builder_indices: Vec<usize> = group.members.iter().filter_map(|n| team::find(&self.team, n)).filter(|&i| Self::able(&self.team[i])).collect();
+                let reviewer = if builder_indices.contains(&judge) { team::find(&self.team, &group.lead) } else { Some(judge) };
+                let candidates: Vec<(String, String)> = builder_indices.iter().map(|&i| (self.team[i].name.clone(), learn::configured_model(&self.team[i]))).collect();
+                let ranked = learn.rank_builders(&candidates, job_type);
+                let builders: Vec<usize> = ranked.iter().filter_map(|n| team::find(&self.team, n)).collect();
                 (builders, reviewer)
             }
             None => {
                 // one builder keeps the tokens down, the cheaper program first, and someone else judges when there is anyone else
                 let free = |i: &usize| *i != judge;
-                let builder = if able.len() == 1 {
-                    first
+                let pool: Vec<usize> = if able.len() == 1 {
+                    vec![first]
                 } else {
-                    able.iter().copied().filter(free).find(|&i| !self.team[i].paid()).or_else(|| able.iter().copied().find(free)).unwrap_or(first)
+                    let non_paid: Vec<usize> = able.iter().copied().filter(free).filter(|&i| !self.team[i].paid()).collect();
+                    if !non_paid.is_empty() {
+                        non_paid
+                    } else {
+                        let others: Vec<usize> = able.iter().copied().filter(free).collect();
+                        if !others.is_empty() { others } else { vec![first] }
+                    }
                 };
+                let candidates: Vec<(String, String)> = pool.iter().map(|&i| (self.team[i].name.clone(), learn::configured_model(&self.team[i]))).collect();
+                let ranked = learn.rank_builders(&candidates, job_type);
+                let builder = ranked.first().and_then(|n| team::find(&self.team, n)).unwrap_or(pool[0]);
                 let other = (0..self.team.len()).find(|&i| i != builder && Self::able(&self.team[i]));
                 (vec![builder], if judge != builder { Some(judge) } else { other.or(Some(builder)) })
             }
         };
         let Some(reviewer) = reviewer.filter(|_| !builders.is_empty()) else { return false };
+        let builder_model = learn::configured_model(&self.team[builders[0]]);
         let builders: Vec<String> = builders.into_iter().map(|i| self.team[i].name.clone()).collect();
         let reviewer = self.team[reviewer].name.clone();
         self.tell(chat, &format!("autopilot: {} builds, {reviewer} reviews and scores. Esc stops it", builders.join(" then ")));
         let mut pipeline = Pipeline::new(room.clone(), job, planned, builders, reviewer, self.store.rubric());
+        pipeline.apply_learn(&learn, builder_model);
+        if chat == 0 && self.group_at(chat).is_none() && !self.free_models.is_empty() {
+            let candidates: Vec<(String, String)> = self.free_models.iter().map(|m| (m.clone(), m.clone())).collect();
+            let ranked = learn.rank_builders(&candidates, job_type);
+            pipeline.enable_swarm(ranked);
+            if pipeline.swarm_active {
+                self.tell(
+                    chat,
+                    &format!(
+                        "swarm: trying up to {} free model(s) scored by the rubric, then {} fallback",
+                        pipeline.swarm_models.len(),
+                        pipeline.fallback_model
+                    ),
+                );
+            }
+        }
         pipeline.save = save::list(&self.folder).into_iter().next();
         // every build starts with an empty head, the plan and rubric carry what matters
         for member in &mut self.team {
@@ -1237,7 +1492,7 @@ impl App {
         self.back = 0;
         self.rooms[chat].needs_you = false;
         self.clear_rings(chat);
-        let entry = Entry { name: YOU.into(), text: answer.clone() };
+        let entry = Entry { chat: None, name: YOU.into(), text: answer.clone() };
         self.push(chat, line_of(&self.team, &entry));
         self.record(chat, entry);
         self.count("you");
@@ -1256,19 +1511,51 @@ impl App {
         self.pipeline.as_ref().map(Pipeline::label)
     }
 
+    fn record_failed_swarm_models(&mut self) {
+        let Some(p) = self.pipeline.as_mut() else { return };
+        let failed = p.drain_failed_swarm_models();
+        let job_type = p.job_type;
+        for model in failed {
+            let out = learn::RunOutcome {
+                model,
+                job_type,
+                passed: false,
+                repairs: 0,
+                active_tips: Vec::new(),
+                repair_tip: None,
+            };
+            let _ = learn::record_run(&self.store.slot_dir(), &out);
+        }
+    }
+
     fn pipeline_next(&mut self, next: Next) {
-        let Some(pipeline) = self.pipeline.as_ref() else { return };
-        let Some(chat) = self.chat_of(&pipeline.room) else {
+        self.record_failed_swarm_models();
+        let swarm_note = self.pipeline.as_mut().and_then(Pipeline::take_swarm_note);
+        let Some(room) = self.pipeline.as_ref().map(|p| p.room.clone()) else { return };
+        let Some(chat) = self.chat_of(&room) else {
             self.pipeline = None;
             return;
         };
+        if let Some(note) = swarm_note {
+            self.tell(chat, &note);
+        }
+        let Some(pipeline) = self.pipeline.as_ref() else { return };
         match next {
             Next::Run(who) => {
                 let Some(index) = team::find(&self.team, &who).filter(|&i| Self::able(&self.team[i])) else {
                     self.pipeline = None;
                     return self.tell(chat, &format!("autopilot stopped, {who} can't work, F2 to see why"));
                 };
-                if let Some(why) = self.spent(index) {
+                let model_override = pipeline.active_build_model().map(str::to_string);
+                let is_free_turn = model_override.as_deref().is_some_and(|m| claude::gateway(m).is_some());
+                let limit_why = if is_free_turn {
+                    None
+                } else if model_override.as_deref().is_some_and(|m| matches!(m, "haiku" | "sonnet" | "opus")) {
+                    self.store.limiter().reached()
+                } else {
+                    self.spent(index)
+                };
+                if let Some(why) = limit_why {
                     if let Some(p) = self.pipeline.as_mut() {
                         p.held = true;
                     }
@@ -1292,10 +1579,18 @@ impl App {
                         p.changed = changed;
                     }
                 }
+                if let Some(p) = self.pipeline.as_mut() {
+                    p.note_build_started();
+                }
                 let Some(pipeline) = self.pipeline.as_ref() else { return };
                 let _ = self.store.write_stage(&pipeline.contract(), &pipeline.plan, &pipeline.rubric, None);
                 let (prompt, job, label) = (pipeline.prompt(), pipeline.job.clone(), pipeline.label());
-                self.tell(chat, &format!("{label}: {}", display(&who)));
+                let who_note = match &model_override {
+                    Some(m) => format!("{label}: {} ({m})", display(&who)),
+                    None => format!("{label}: {}", display(&who)),
+                };
+                self.tell(chat, &who_note);
+                self.piped_model_override = model_override;
                 self.asked = (chat, format!("go: {job}"));
                 self.start_turn(index, Some((prompt, key)));
             }
@@ -1307,8 +1602,10 @@ impl App {
                 self.ping("autopilot needs you");
             }
             Next::Done => {
+                let outcome = pipeline.outcome(pipeline.passed);
                 let (passed, repairs) = (pipeline.passed, pipeline.repairs);
                 self.pipeline = None;
+                let _ = learn::record_run(&self.store.slot_dir(), &outcome);
                 metrics::record(&self.store.zwake, json!({"t": "job", "passed": passed, "repairs": repairs}));
                 self.rooms[chat].needs_you |= !passed;
                 self.tell(chat, if passed { "autopilot finished, it passed. /undo takes it back" } else { "autopilot gave up, it still fails. /undo takes it back" });
@@ -1359,11 +1656,7 @@ impl App {
         if let Some(line) = output.lines().rev().find(|l| !l.trim().is_empty() && passed == Some(false)) {
             self.tell(turn.chat, &hq::short(line));
         }
-        let check_note = match passed {
-            Some(true) => "pass\n".to_string(),
-            Some(false) => format!("fail: {}\n{output}", output.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("failed")),
-            None => "skipped\n".to_string(),
-        };
+        let check_note = crate::pipeline::check_note(passed, output);
         if let Some(pipeline) = self.pipeline.as_ref() {
             let _ = self.store.write_stage(&pipeline.contract(), &pipeline.plan, &pipeline.rubric, Some(&check_note));
         }
@@ -1420,7 +1713,7 @@ impl App {
             self.worktrees.insert(room, wt);
             self.tell(chat, &wt_note);
         }
-        let entry = Entry { name: YOU.into(), text: format!("go. The approved plan:\n{plan}") };
+        let entry = Entry { chat: None, name: YOU.into(), text: format!("go. The approved plan:\n{plan}") };
         self.push(chat, line_of(&self.team, &entry));
         self.record(chat, entry);
         self.auto_save();
@@ -1435,7 +1728,7 @@ impl App {
     /// The right hand's word to you, in your private chat with it
     fn report_to_you(&mut self, lead: usize, group: &str, text: &str) {
         let chat = lead + 1;
-        let entry = Entry { name: display(&self.team[lead].name), text: format!("[{group}] {text}") };
+        let entry = Entry { chat: None, name: display(&self.team[lead].name), text: format!("[{group}] {text}") };
         self.push(chat, line_of(&self.team, &entry));
         self.record(chat, entry);
         let needs = text.contains("NEED ENG.AWNI");
@@ -1492,7 +1785,7 @@ impl App {
             }
         }
         self.rooms[chat].lines.clear();
-        self.note("fresh memory for this chat, the old text stays in its chat.md");
+        self.note(&format!("fresh memory for Chat {}, the old text stays in its chat.md", self.store.chat_id));
     }
 
     fn insert_member(&mut self, member: Member) -> usize {
@@ -1517,6 +1810,74 @@ impl App {
         let kind = member.kind;
         member.limits = self.team.iter().find(|m| m.kind == kind).map_or(Vec::new(), |m| m.limits.clone());
         self.insert_member(member);
+    }
+
+    fn resume_cmd(&mut self, args: &[&str]) {
+        if self.turn.is_some() {
+            return self.note("someone is still working, Esc stops them");
+        }
+        let wanted = match args {
+            [] => None,
+            [n] => match n.parse::<usize>().ok().filter(|&v| v >= 1) {
+                Some(id) => Some(id),
+                None => return self.note("use /resume or /resume <number>"),
+            },
+            [c, n] if c.eq_ignore_ascii_case("chat") => match n.parse::<usize>().ok().filter(|&v| v >= 1) {
+                Some(id) => Some(id),
+                None => return self.note("use /resume or /resume <number>"),
+            },
+            _ => return self.note("use /resume or /resume <number>"),
+        };
+        if let Some(target) = wanted {
+            return self.resume_slot(target);
+        }
+        let slots = self.store.resumable_slots();
+        if slots.len() > 1 || slots.iter().any(|s| s.id != self.store.chat_id) {
+            self.overlay = Overlay::Resume { row: 0, slots };
+        } else {
+            self.resume();
+        }
+    }
+
+    fn resume_slot(&mut self, target: usize) {
+        if self.turn.is_some() {
+            return self.note("someone is still working, Esc stops them");
+        }
+        if target == self.store.chat_id {
+            return self.resume();
+        }
+        match self.store.switch_slot(target) {
+            Ok(true) => {
+                for index in (0..self.team.len()).rev() {
+                    self.leave_member(index);
+                }
+                self.team.clear();
+                self.groups.clear();
+                self.rooms = vec![Room::default()];
+                self.chat = 0;
+                self.opened_at = self.store.history(GLOBAL).len();
+                self.parked = self.store.team_for_slot(target, true);
+                self.parked_groups = self.store.groups_for_slot(target);
+                self.resume();
+                self.note(&format!("now in Chat {target}"));
+            }
+            Ok(false) => {
+                let free = self.store.chat_id;
+                for index in (0..self.team.len()).rev() {
+                    self.leave_member(index);
+                }
+                self.team.clear();
+                self.groups.clear();
+                self.rooms = vec![Room::default()];
+                self.chat = 0;
+                self.opened_at = self.store.history(GLOBAL).len();
+                self.parked = self.store.team_for_slot(target, false);
+                self.parked_groups = self.store.groups_for_slot(target);
+                self.resume();
+                self.note(&format!("Chat {target} is already open in another window, using Chat {free} instead"));
+            }
+            Err(e) => self.note(&format!("could not open Chat {target}: {e}")),
+        }
     }
 
     fn resume(&mut self) {
@@ -1737,20 +2098,21 @@ impl App {
     /// Stops the one working, everyone still in line, and any background room runs
     fn stop_all(&mut self) {
         self.queue.clear();
+        self.pending_pick_rerun = None;
         self.compare = None;
         self.relay = None;
         self.stop_turn();
         self.stop_room_jobs();
     }
 
-    fn rema_chat_or_current(&self) -> usize {
-        team::find(&self.team, "rema").map_or(self.chat, |i| i + 1)
+    fn desk_chat_or_current(&self) -> usize {
+        team::find(&self.team, "desk").map_or(self.chat, |i| i + 1)
     }
 
     fn stop_room_jobs(&mut self) {
         self.room_question = None;
         self.pending_room_questions.clear();
-        self.pending_rema_wakes.clear();
+        self.pending_desk_wakes.clear();
         self.pending_asks.clear();
         if self.ask.as_ref().is_some_and(|a| team::find(&self.team, &a.who).is_none()) {
             self.ask = None;
@@ -1759,7 +2121,7 @@ impl App {
         if jobs.is_empty() {
             return;
         }
-        let chat = self.rema_chat_or_current();
+        let chat = self.desk_chat_or_current();
         self.rooms[chat].needs_you = false;
         let mut desk_changed = false;
         for job in jobs {
@@ -1811,7 +2173,7 @@ impl App {
         if let Some(handle) = job.handle {
             let _ = handle.join();
         }
-        let chat = self.rema_chat_or_current();
+        let chat = self.desk_chat_or_current();
         self.tell(chat, &format!("stopped room {}", job.room_name));
         true
     }
@@ -1907,7 +2269,7 @@ impl App {
         let chat = index + 1;
         self.show_chat(chat);
         self.compare = None;
-        let entry = Entry { name: YOU.into(), text: hq::clean(typed) };
+        let entry = Entry { chat: None, name: YOU.into(), text: hq::clean(typed) };
         self.push(chat, line_of(&self.team, &entry));
         self.record(chat, entry);
         self.asked = (chat, prompt);
@@ -2279,7 +2641,7 @@ impl App {
         match word {
             "/quit" | "/stop" => self.quit = true,
             "/kill" => self.kill(args.first().copied()),
-            "/resume" => self.resume(),
+            "/resume" => self.resume_cmd(&args),
             "/copy" => match self.copied(rest == "all") {
                 Some(text) => match clipboard::set(&text) {
                     Ok(()) => self.note("copied, paste it anywhere"),
@@ -2348,9 +2710,10 @@ impl App {
                 self.task(&line, prompt, None, Some("docs/plans"));
             }
             "/plan" => self.note("/plan what? say the job"),
+            "/pick" => self.pick_command(&args),
             "/compare" if !rest.is_empty() => self.compare(&rest),
             "/compare" => self.note("/compare what? ask a question"),
-            "/quick" => self.quick(),
+            "/quick" => self.quick(&rest),
             "/allow" => self.toggle_allow(),
             "/metrics" => self.metrics(),
             "/fullsecurity" => self.toggle_full_security(),
@@ -2364,17 +2727,13 @@ impl App {
                     #[cfg(test)]
                     let launched: Result<String, String> = Err(String::new());
                     #[cfg(not(test))]
-                    let launched = rema::launch_main_app();
+                    let launched = desk::launch_main_app();
                     match launched {
                         Ok(msg) => self.note(&msg),
                         Err(_) => self.enter_main(),
                     }
                 }
             }
-            "/rema" => match rema::launch_or_wake_rema() {
-                Ok(msg) => self.note(&msg),
-                Err(err) => self.note(&err),
-            },
             "/drop" => self.drop_command(&rest),
             "/task" => self.task_command(&rest),
             "/remind" => self.remind_command(&rest),
@@ -2382,6 +2741,7 @@ impl App {
             "/cal" => self.cal_command(&rest),
             "/room" => self.room_command(&rest),
             "/open" => self.open_room_command(&rest),
+            "/terminal" => self.open_terminal_command(&rest),
             _ => {
                 self.input = line.clone();
                 self.note("unknown command, /help lists them");
@@ -2402,20 +2762,20 @@ impl App {
         self.main_mode = true;
         self.desk_focus = DeskFocus::Chat;
         self.desk = Desk::load(&self.main_dir());
-        let rema_idx = match team::find(&self.team, "rema") {
+        let desk_idx = match team::find(&self.team, "desk") {
             Some(i) => i,
             None => {
-                let mut rema = Member::new("rema", Kind::Claude);
-                rema.alive = true;
-                rema.model = Some("sonnet".into());
-                let idx = self.insert_member(rema);
+                let mut desk_member = Member::new("desk", Kind::Claude);
+                desk_member.alive = true;
+                desk_member.model = Some("sonnet".into());
+                let idx = self.insert_member(desk_member);
                 self.save();
                 idx
             }
         };
-        self.team[rema_idx].alive = true;
-        self.team[rema_idx].muted = false;
-        self.show_chat(rema_idx + 1);
+        self.team[desk_idx].alive = true;
+        self.team[desk_idx].muted = false;
+        self.show_chat(desk_idx + 1);
         #[cfg(test)]
         let offline = self.offline;
         #[cfg(not(test))]
@@ -2438,6 +2798,7 @@ impl App {
     }
 
     pub fn tick(&mut self) {
+        self.store.touch_slot();
         self.sync_remote();
         if self.main_mode && self.timer.tick() {
             self.ping("timer finished");
@@ -2451,15 +2812,15 @@ impl App {
             return self.note("no calendar links saved, /cal add <ics-url>");
         }
         self.cal_syncing = true;
-        let link = self.link("rema");
+        let link = self.link("desk");
         thread::spawn(move || {
-            let res = rema::sync_feeds(&urls);
+            let res = desk::sync_feeds(&urls);
             link.send(Event::CalSynced(res));
         });
     }
 
     fn fetch_free_models(&self) {
-        let link = self.link("rema");
+        let link = self.link("desk");
         thread::spawn(move || {
             if let Ok(list) = omni::models("omni") {
                 let free: Vec<String> = list.into_iter().filter(|(_, hint)| hint.contains("free")).map(|(id, _)| id).collect();
@@ -2469,13 +2830,13 @@ impl App {
     }
 
     fn drop_command(&mut self, rest: &str) {
-        let paths = rema::detect_dropped_files(rest);
+        let paths = desk::detect_dropped_files(rest);
         if paths.is_empty() {
             return self.note("drop file not found, pass a valid file path");
         }
         let mut added = Vec::new();
         for p in paths {
-            match rema::copy_to_droppoint(&self.folder, &p) {
+            match desk::copy_to_droppoint(&self.folder, &p) {
                 Ok(dest) => {
                     let rel = format!("DropPoint/{}", dest.file_name().unwrap_or_default().to_string_lossy());
                     if !self.pending_drops.contains(&rel) {
@@ -2498,7 +2859,7 @@ impl App {
         match sub.as_str() {
             "add" if !arg.is_empty() => {
                 let (text, note) = arg.split_once('|').map_or((arg, ""), |(t, n)| (t.trim(), n.trim()));
-                self.desk.tasks.push(rema::TaskItem { text: text.into(), note: note.into(), state: TaskState::Empty });
+                self.desk.tasks.push(desk::TaskItem { text: text.into(), note: note.into(), state: TaskState::Empty });
                 self.task_pick = self.desk.tasks.len().saturating_sub(1);
                 self.save_desk();
                 self.note(&format!("task added: {text}"));
@@ -2507,7 +2868,7 @@ impl App {
                 let Some((target, st)) = arg.split_once(' ') else {
                     return self.note("/task state <number|text> <empty|half|done|removed>");
                 };
-                let (Some(idx), Some(state)) = (rema::find_task_index(&self.desk.tasks, target), TaskState::parse(st)) else {
+                let (Some(idx), Some(state)) = (desk::find_task_index(&self.desk.tasks, target), TaskState::parse(st)) else {
                     return self.note("task or state not recognized");
                 };
                 self.desk.tasks[idx].state = state;
@@ -2517,14 +2878,14 @@ impl App {
                 let Some((target, note)) = arg.split_once(' ') else {
                     return self.note("/task note <number|text> <note>");
                 };
-                let Some(idx) = rema::find_task_index(&self.desk.tasks, target) else {
+                let Some(idx) = desk::find_task_index(&self.desk.tasks, target) else {
                     return self.note("task not found");
                 };
                 self.desk.tasks[idx].note = note.trim().into();
                 self.save_desk();
             }
             "del" | "remove" => {
-                let Some(idx) = rema::find_task_index(&self.desk.tasks, arg) else {
+                let Some(idx) = desk::find_task_index(&self.desk.tasks, arg) else {
                     return self.note("task not found");
                 };
                 self.desk.tasks.remove(idx);
@@ -2546,12 +2907,12 @@ impl App {
             }
             "add" if !arg.is_empty() => {
                 let (when, text) = arg.split_once('|').map_or(("", arg), |(w, t)| (w.trim(), t.trim()));
-                self.desk.reminders.push(rema::ReminderItem { when: when.into(), text: text.into(), done: false });
+                self.desk.reminders.push(desk::ReminderItem { when: when.into(), text: text.into(), done: false });
                 self.desk.reminders_open = true;
                 self.save_desk();
             }
             "done" => {
-                let Some(idx) = rema::find_reminder_index(&self.desk.reminders, arg) else {
+                let Some(idx) = desk::find_reminder_index(&self.desk.reminders, arg) else {
                     return self.note("reminder not found");
                 };
                 self.desk.reminders[idx].done = true;
@@ -2579,7 +2940,7 @@ impl App {
         let arg = parts.next().unwrap_or("").trim();
         match sub.as_str() {
             "add" => {
-                if !rema::valid_ics_url(arg) {
+                if !desk::valid_ics_url(arg) {
                     return self.note("invalid calendar ICS url");
                 }
                 if !self.desk.cal_urls.iter().any(|u| u == arg) {
@@ -2635,7 +2996,7 @@ impl App {
                     r.status = status.into();
                 }
             } else {
-                self.desk.rooms.push(rema::RoomItem { name: name.into(), path: path.into(), status: status.into() });
+                self.desk.rooms.push(desk::RoomItem { name: name.into(), path: path.into(), status: status.into() });
             }
             self.save_desk();
             self.note(&format!("room saved: {name}"));
@@ -2658,14 +3019,27 @@ impl App {
         if self.offline {
             return self.note(&format!("would open {} ({})", room.name, room.path));
         }
-        match rema::launch_room(Path::new(&room.path)) {
-            Ok(()) => self.note(&format!("opened {} in a new Azaro Terminal window", room.name)),
+        match desk::launch_room(Path::new(&room.path)) {
+            Ok(desk::TerminalLaunch::AzaroTerminal) => self.note(&format!("opened {} in a new Azaro Terminal window", room.name)),
+            Ok(desk::TerminalLaunch::DefaultShell) => self.note(&format!("opened {} in default shell (Azaro Terminal not installed)", room.name)),
+            Err(e) => self.note(&e),
+        }
+    }
+
+    fn open_terminal_command(&mut self, cmd: &str) {
+        #[cfg(test)]
+        if self.offline {
+            return self.note(&format!("would open terminal in {}", self.folder.display()));
+        }
+        match desk::launch_shell(&self.folder, (!cmd.trim().is_empty()).then_some(cmd)) {
+            Ok(desk::TerminalLaunch::AzaroTerminal) => self.note("opened Azaro Terminal"),
+            Ok(desk::TerminalLaunch::DefaultShell) => self.note("opened default shell (Azaro Terminal not installed)"),
             Err(e) => self.note(&e),
         }
     }
 
     fn start_room_run(&mut self, room_query: &str, goal: &str) {
-        let chat = self.rema_chat_or_current();
+        let chat = self.desk_chat_or_current();
         let q = room_query.trim().to_ascii_lowercase();
         let found = self
             .desk
@@ -2699,7 +3073,7 @@ impl App {
         let handle = if offline {
             None
         } else {
-            let mut cfg = room_run::RoomJobConfig::from_rema(
+            let mut cfg = room_run::RoomJobConfig::from_main(
                 id,
                 room.name.clone(),
                 room_path,
@@ -2709,7 +3083,7 @@ impl App {
                 cancel.clone(),
                 self.tx.clone(),
             );
-            // inside Rema's own folder, so she can open the screenshots without asking
+            // inside the main desk folder, so screenshots can be opened without asking
             cfg.checks = self.folder.join("checks");
             Some(room_run::spawn(cfg))
         };
@@ -2726,35 +3100,35 @@ impl App {
     }
 
     fn show_room_question(&mut self, q: PausedRoomQuestion) {
-        let chat = self.rema_chat_or_current();
+        let chat = self.desk_chat_or_current();
         self.rooms[chat].needs_you = true;
         self.tell(chat, &format!("[{} · {}] {}\nReply here to answer {}, or Esc to stop it.", q.room_name, q.who, q.question, q.room_name));
         self.ping(&format!("{} needs you", q.room_name));
         self.room_question = Some(q);
     }
 
-    fn wake_rema_if_ready(&mut self) {
+    fn wake_desk_if_ready(&mut self) {
         if !self.main_mode || self.turn.is_some() || !self.queue.is_empty() {
             return;
         }
-        let Some(wake) = self.pending_rema_wakes.pop_front() else {
+        let Some(wake) = self.pending_desk_wakes.pop_front() else {
             return;
         };
-        let Some(rema_idx) = team::find(&self.team, "rema") else {
+        let Some(desk_idx) = team::find(&self.team, "desk") else {
             self.note(&format!("{}: {}", wake.room_name, wake.summary));
             return;
         };
-        let chat = rema_idx + 1;
+        let chat = desk_idx + 1;
         self.show_chat(chat);
         if !wake.confirmed {
             self.rooms[chat].needs_you = true;
         }
         self.ping(&format!("{}: {}", wake.room_name, if wake.confirmed { "ready" } else { "needs you" }));
-        let prompt = rema::wake_prompt(&wake.room_name, &wake.goal, wake.confirmed, &wake.summary);
-        self.rema_fallback_step = 0;
-        self.rema_base_prompt = Some(prompt.clone());
+        let prompt = desk::wake_prompt(&wake.room_name, &wake.goal, wake.confirmed, &wake.summary);
+        self.desk_fallback_step = 0;
+        self.desk_base_prompt = Some(prompt.clone());
         self.asked = (chat, prompt);
-        self.queue = [rema_idx].into();
+        self.queue = [desk_idx].into();
         self.next();
     }
 
@@ -2771,27 +3145,27 @@ impl App {
         self.sync_remote();
     }
 
-    fn rema_next_fallback(&mut self, index: usize) -> bool {
+    fn desk_next_fallback(&mut self, index: usize) -> bool {
         let chat = self.chat;
         let key = self.talk_of(chat);
-        match self.rema_fallback_step {
+        match self.desk_fallback_step {
             0 => {
-                self.rema_fallback_step = 1;
+                self.desk_fallback_step = 1;
                 let member = &mut self.team[index];
                 member.kind = Kind::Gemini;
                 member.model = None;
                 member.talks.entry(key).or_default().session = None;
-                self.note("Claude unavailable for Rema, switching to Gemini");
+                self.note("Claude unavailable for desk, switching to Gemini");
                 true
             }
             1 => {
-                self.rema_fallback_step = 2;
+                self.desk_fallback_step = 2;
                 let free = self.free_models.first().cloned().unwrap_or_else(|| "omni:openrouter/nvidia/nemotron-3-ultra-550b-a55b:free".into());
                 let member = &mut self.team[index];
                 member.kind = Kind::Claude;
                 member.model = Some(free.clone());
                 member.talks.entry(key).or_default().session = None;
-                self.note(&format!("Gemini unavailable for Rema, switching to {free}"));
+                self.note(&format!("Gemini unavailable for desk, switching to {free}"));
                 true
             }
             _ => false,
@@ -2953,25 +3327,45 @@ impl App {
         self.note(&format!("{provider} MCPs {} (all projects)", state(enable)));
     }
 
-    /// Z and sara in one go, running it again changes nothing
-    fn quick(&mut self) {
+    /// Z and sara in one go, optionally promoting one with /allow on
+    fn quick(&mut self, rest: &str) {
         if self.turn.is_some() {
             return self.note("someone is still working, Esc stops them");
         }
+        let (target, target_kind, enable_allow) = match rest.trim().to_ascii_lowercase().as_str() {
+            "" => ("z", Kind::Claude, false),
+            "z" => ("z", Kind::Claude, true),
+            "sara" => ("sara", Kind::Gemini, true),
+            _ => return self.note("/quick takes sara or z"),
+        };
         match team::find(&self.team, "z") {
             None => self.add("z", Some(QUICK_MODEL)),
             Some(i) if self.team[i].kind != Kind::Claude => self.note("z runs on another program here, /remove z first"),
             Some(i) if self.team[i].model.as_deref() != Some(QUICK_MODEL) => self.set_model(i, Some(QUICK_MODEL.into())),
             Some(_) => {}
         }
-        if let Some(i) = team::find(&self.team, "z").filter(|&i| self.team[i].kind == Kind::Claude && !self.team[i].promoted) {
-            self.toggle("/promote", i);
-        }
         match team::find(&self.team, "sara") {
             None => self.add("sara", Some("gemini")),
             Some(i) if self.team[i].kind != Kind::Gemini => self.note("sara runs on another program here, /remove sara first"),
             Some(_) => {}
         }
+        let Some(lead) = team::find(&self.team, target).filter(|&i| self.team[i].kind == target_kind) else {
+            return;
+        };
+        if !self.team[lead].promoted {
+            self.toggle("/promote", lead);
+        }
+        if enable_allow {
+            self.allow_on();
+        }
+    }
+
+    fn allow_on(&mut self) {
+        let Some(lead) = self.team.iter().find(|m| m.promoted) else { return self.note("/allow is about your right hand, /promote someone first") };
+        let name = display(&lead.name);
+        let workers = if lead.paid() || lead.kind == Kind::Gemini { format!("{name} answers the others") } else { "the others still ask you, a gateway model can't judge here".to_string() };
+        self.allow = true;
+        self.note(&format!("allow is on: {name} never asks, {workers}. Deleting, push, force and AI settings still come to you. /allow turns it off"));
     }
 
     fn toggle_allow(&mut self) {
@@ -2979,16 +3373,12 @@ impl App {
             self.allow = false;
             return self.note("allow is off, requests come to you again");
         }
-        let Some(lead) = self.team.iter().find(|m| m.promoted) else { return self.note("/allow is about your right hand, /promote someone first") };
-        let name = display(&lead.name);
-        let workers = if lead.paid() { format!("{name} answers the others") } else { "the others still ask you, only a Claude right hand can answer for you".to_string() };
-        self.allow = true;
-        self.note(&format!("allow is on: {name} never asks, {workers}. Deleting, push, force and AI settings still come to you. /allow turns it off"));
+        self.allow_on();
     }
 
     /// The right hand, when it can answer requests for you
     fn judge_for(&self) -> Option<usize> {
-        self.team.iter().position(|m| m.promoted && m.alive && !m.muted && !m.banned && m.paid() && !m.is_doctor())
+        self.team.iter().position(|m| m.promoted && Self::able(m) && (m.paid() || m.kind == Kind::Gemini))
     }
 
     fn compare(&mut self, question: &str) {
@@ -3002,7 +3392,7 @@ impl App {
         };
         self.show_chat(0);
         let question = hq::clean(question);
-        let entry = Entry { name: YOU.into(), text: format!("/compare {question}") };
+        let entry = Entry { chat: None, name: YOU.into(), text: format!("/compare {question}") };
         self.push(0, line_of(&self.team, &entry));
         self.record(0, entry);
         self.asked = (0, question.clone());
@@ -3356,11 +3746,11 @@ impl App {
     /// A pasted piece that must not act as keys: new lines and tabs (also catches dropped files)
     pub fn paste(&mut self, text: &str) {
         if matches!(self.overlay, Overlay::None) {
-            let dropped = rema::detect_dropped_files(text);
+            let dropped = desk::detect_dropped_files(text);
             if !dropped.is_empty() {
                 let mut copied = Vec::new();
                 for path in dropped {
-                    match rema::copy_to_droppoint(&self.folder, &path) {
+                    match desk::copy_to_droppoint(&self.folder, &path) {
                         Ok(dest) => {
                             let rel = format!("DropPoint/{}", dest.file_name().unwrap_or_default().to_string_lossy());
                             if !self.pending_drops.contains(&rel) {
@@ -3534,7 +3924,7 @@ impl App {
         if self.turn.is_some() {
             self.act(format!("{verdict}: {} {}", ask.who, ask.name));
         } else {
-            let chat = self.rema_chat_or_current();
+            let chat = self.desk_chat_or_current();
             self.tell(chat, &format!("{verdict}: {} {}", ask.who, ask.name));
         }
         if let Some(next) = self.pending_asks.pop_front() {
@@ -3811,6 +4201,19 @@ impl App {
                 KeyCode::Esc => self.overlay = Overlay::None,
                 _ => {}
             },
+            Overlay::Resume { row, slots } => match code {
+                KeyCode::Up => *row = row.saturating_sub(1),
+                KeyCode::Down => *row = (*row + 1).min(slots.len().saturating_sub(1)),
+                KeyCode::Enter => {
+                    let chosen = slots.get(*row).map(|s| s.id);
+                    self.overlay = Overlay::None;
+                    if let Some(id) = chosen {
+                        self.resume_slot(id);
+                    }
+                }
+                KeyCode::Esc => self.overlay = Overlay::None,
+                _ => {}
+            },
         }
     }
 
@@ -3878,6 +4281,12 @@ impl App {
             return self.compacted(index, chat, key, old, summary);
         }
         let reply = hq::plain(&turn.reply);
+        if piped
+            && let Some(usage) = &turn.usage
+            && let Some(pipeline) = self.pipeline.as_mut()
+        {
+            pipeline.record_swarm_tokens(usage);
+        }
         if !stopped && error.is_none() && !self.team[index].is_doctor() {
             self.remember(index, chat, &turn.reply);
         }
@@ -3906,7 +4315,7 @@ impl App {
                 }
             }
             let text = if stopped { format!("{reply} (stopped)") } else { reply.clone() };
-            self.record(chat, Entry { name: name.clone(), text });
+            self.record(chat, Entry { chat: None, name: name.clone(), text });
         }
         if !stopped && error.is_none() {
             let talk = self.team[index].talks.entry(key.clone()).or_default();
@@ -3920,10 +4329,10 @@ impl App {
         match error {
             _ if stopped => {}
             None => {
-                if self.main_mode && id == "rema" {
-                    self.rema_fallback_step = 0;
-                    self.rema_base_prompt = None;
-                    let outcome = rema::apply_reply(&turn.reply, &mut self.desk, &self.folder);
+                if self.main_mode && id == "desk" {
+                    self.desk_fallback_step = 0;
+                    self.desk_base_prompt = None;
+                    let outcome = desk::apply_reply(&turn.reply, &mut self.desk, &self.folder);
                     if outcome.changed {
                         self.save_desk();
                     }
@@ -3937,22 +4346,37 @@ impl App {
                         self.start_room_run(&room, &goal);
                     }
                 }
-                rema::write_status(&self.main_dir(), "done", &id, &format!("{name} finished"));
                 if group.is_some() || chat == 0 {
                     let length = self.store.history(&room).len();
                     self.team[index].talks.entry(key).or_default().seen = length;
                 }
             }
             Some(error) => {
-                if self.main_mode && id == "rema" && self.rema_next_fallback(index) {
-                    if let Some(base) = self.rema_base_prompt.clone() {
+                if self.main_mode && id == "desk" && self.desk_next_fallback(index) {
+                    if let Some(base) = self.desk_base_prompt.clone() {
                         self.asked = (chat, base);
                     }
                     self.queue.push_front(index);
                     self.after_turn(index);
                     return;
                 }
-                rema::write_status(&self.main_dir(), "failed", &id, &format!("{name} failed"));
+                if !piped
+                    && let Some((fb_chat, fb_prompt, fb_model)) = self.filter_fallback.take()
+                    && fb_chat == chat
+                {
+                    self.tell(chat, &format!("free OmniRoute model failed, falling back to {fb_model}"));
+                    self.picked_model = Some(fb_model);
+                    self.asked = (chat, fb_prompt);
+                    self.queue.push_front(index);
+                    self.after_turn(index);
+                    return;
+                }
+                if piped
+                    && let Some(next) = self.pipeline.as_mut().and_then(|p| p.swarm_turn_failed(&error))
+                {
+                    self.pipeline_next(next);
+                    return;
+                }
                 self.team[index].talks.entry(key).or_default().briefed = 1;
                 link::log(&format!("{id} did not finish: {error}"));
                 self.tell(chat, &format!("{name} did not finish: {error}. /new starts this chat fresh, /doctor looks into it"));
@@ -4010,8 +4434,23 @@ impl App {
         self.written(result);
         self.refresh_limits(self.team[index].kind);
         self.next();
+        if self.turn.is_none()
+            && self.queue.is_empty()
+            && let Some((tier, chat, prompt, main)) = self.pending_pick_rerun.take()
+            && main == self.main_mode
+        {
+            if !main {
+                self.show_chat(chat);
+            }
+            self.pick_override = Some(tier);
+            if let Err(why) = self.try_send(&prompt) {
+                self.pick_override = None;
+                self.note(&why);
+            }
+            return;
+        }
         self.compare_step();
-        self.wake_rema_if_ready();
+        self.wake_desk_if_ready();
     }
 
     fn show_ask(&mut self, index: usize, name: String, details: Vec<String>, reply: Sender<bool>) {
@@ -4026,19 +4465,31 @@ impl App {
         self.sync_remote();
     }
 
+    fn judge_model(member: &Member, cheaper: bool) -> Option<String> {
+        let model = member.model.clone();
+        if cheaper && member.paid() { options::cheaper(model) } else { model }
+    }
+
     fn ask_judge(&mut self, judge: usize, who: &str, name: String, details: Vec<String>, reply: Sender<bool>) {
         let stop = Stopper::default();
         let request = format!("Task Eng.Awni gave: {}\nProject folder: {}\nWorker {who} wants {name} with:\n{}", self.asked.1, self.folder.display(), details.join("\n"));
-        let model = self.team[judge].model.clone();
-        let model = if self.options.cheaper { options::cheaper(model) } else { model };
+        let kind = self.team[judge].kind;
+        let model = Self::judge_model(&self.team[judge], self.options.cheaper);
         self.act(format!("asked {}: {}", display(&self.team[judge].name), hq::short(&name)));
-        self.judging = Some(Judging { who: who.into(), name, details, reply, stop: stop.clone() });
+        self.judging = Some(Judging { who: who.into(), kind, name, details, reply, stop: stop.clone() });
         #[cfg(test)]
         if self.offline {
             return;
         }
         let link = self.link(who);
-        thread::spawn(move || link.send(Event::Judged(judge::ask(model.as_deref(), &request, &stop))));
+        thread::spawn(move || {
+            let verdict = match kind {
+                Kind::Gemini => judge::ask_gemini(model.as_deref(), &request, &stop),
+                Kind::Claude => judge::ask(model.as_deref(), &request, &stop),
+                Kind::Codex => None,
+            };
+            link.send(Event::Judged(verdict));
+        });
     }
 
     pub fn event(&mut self, who: &str, event: Event) {
@@ -4071,6 +4522,20 @@ impl App {
             self.free_models = models;
             return;
         }
+        if let Event::GoReady { chat, prompt, targets, approved, free_models, errors } = event {
+            for err in errors {
+                self.tell(chat, &err);
+            }
+            if !free_models.is_empty() {
+                self.free_models = free_models;
+            }
+            if !self.autopilot(chat, &prompt, &targets, approved) {
+                self.asked = (chat, prompt);
+                self.queue = targets.into();
+                self.next();
+            }
+            return;
+        }
         if let Event::Room { id, event: room_ev } = event {
             let Some(pos) = self.room_jobs.iter().position(|j| j.id == id) else { return };
             match room_ev {
@@ -4101,7 +4566,7 @@ impl App {
                     if let Some(handle) = job.handle {
                         let _ = handle.join();
                     }
-                    let chat = self.rema_chat_or_current();
+                    let chat = self.desk_chat_or_current();
                     if stopped {
                         if let Some(r) = self.desk.rooms.iter_mut().find(|r| r.name.eq_ignore_ascii_case(&job.room_name))
                             && r.status == "running"
@@ -4111,13 +4576,13 @@ impl App {
                         }
                         self.tell(chat, &format!("{} stopped", job.room_name));
                     } else {
-                        self.pending_rema_wakes.push_back(RoomWake {
+                        self.pending_desk_wakes.push_back(RoomWake {
                             room_name: job.room_name,
                             goal: job.goal,
                             confirmed,
                             summary,
                         });
-                        self.wake_rema_if_ready();
+                        self.wake_desk_if_ready();
                     }
                 }
             }
@@ -4257,7 +4722,7 @@ impl App {
                     return self.act(format!("allowed by /allow: {}", hq::short(&name)));
                 } else if let Some(judge) = self.judge_for().filter(|_| self.allow && !looks && !doctor) {
                     // too long to show the judge whole means you read it yourself
-                    if self.store.limiter().reached().is_some() {
+                    if self.team[judge].paid() && self.store.limiter().reached().is_some() {
                         details.insert(0, "daily Claude limit reached, so this comes to you".into());
                     } else if details.iter().map(String::len).sum::<usize>() < 6000 {
                         return self.ask_judge(judge, who, name, details, reply);
@@ -4270,7 +4735,7 @@ impl App {
             }
             Event::Judged(verdict) => {
                 let Some(judging) = self.judging.take().filter(|j| j.who == who) else { return };
-                self.refresh_limits(Kind::Claude);
+                self.refresh_limits(judging.kind);
                 let judge = self.judge_for().map_or("your right hand".to_string(), |i| display(&self.team[i].name));
                 match verdict.filter(|_| self.allow) {
                     Some((true, why)) => {
@@ -4320,7 +4785,7 @@ impl App {
             Event::Limits(_) => {}
             Event::Models(result) => self.models_arrived(index, result),
             Event::Doctor { report, problem } => self.checked(&report, &problem),
-            Event::Setup(_) | Event::Catalog(_) | Event::Told(_) | Event::CalSynced(_) | Event::FreeModels(_) | Event::Remote(_) | Event::Room { .. } => {}
+            Event::Setup(_) | Event::Catalog(_) | Event::Told(_) | Event::CalSynced(_) | Event::FreeModels(_) | Event::GoReady { .. } | Event::Remote(_) | Event::Room { .. } => {}
             Event::Usage(usage) => {
                 if let Some(turn) = self.turn.as_mut() {
                     turn.usage = Some(usage);
@@ -4851,7 +5316,75 @@ CHECK: none");
         assert!(z.promoted && z.kind == Kind::Claude && z.model.as_deref() == Some(QUICK_MODEL));
         let sara = &app.team[team::find(&app.team, "sara").unwrap()];
         assert!(sara.kind == Kind::Gemini && sara.model.is_none() && !sara.promoted);
+        assert!(!app.allow);
         assert_eq!(app.members(), 5);
+    }
+
+    #[test]
+    fn quick_sara_and_quick_z_promote_with_allow_on_and_still_ask_risks() {
+        let (mut app, _rx) = app();
+        type_line(&mut app, "/quick bob");
+        assert!(said(&app, "/quick takes sara or z") && app.members() == 3 && !app.allow);
+
+        app.pretend_turn(0, 0);
+        type_line(&mut app, "/quick sara");
+        assert!(said(&app, "someone is still working") && app.members() == 3 && !app.allow);
+        app.finished(None);
+
+        type_line(&mut app, "/quick  SARA ");
+        type_line(&mut app, "/quick sara");
+        let z = team::find(&app.team, "z").unwrap();
+        let sara = team::find(&app.team, "sara").unwrap();
+        assert!(app.allow && app.team[sara].promoted && !app.team[z].promoted && app.members() == 5);
+        assert_eq!(app.team.iter().filter(|m| m.promoted).count(), 1);
+        assert!(said(&app, "Sara never asks, Sara answers the others"));
+
+        for who in ["sara", "z"] {
+            let idx = if who == "sara" { sara } else { z };
+            app.pretend_turn(idx, 0);
+            for risky in [json!({"command": "rm a"}), json!({"command": "git push"}), json!({"command": "npm i --force"}), json!({"file_path": ".claude/settings.json"}), json!({"file_path": ".gemini/settings.json"})] {
+                let answer = ask_with(&mut app, who, risky);
+                assert!(app.judging.is_none() && app.ask.is_some() && answer.try_recv().is_err());
+                app.answer(false);
+            }
+            app.finished(None);
+        }
+
+        type_line(&mut app, "/quick z");
+        type_line(&mut app, "/quick Z");
+        assert!(app.allow && app.team[z].promoted && !app.team[sara].promoted);
+        assert_eq!(app.team.iter().filter(|m| m.promoted).count(), 1);
+        assert!(said(&app, "Z never asks, Z answers the others"));
+
+        type_line(&mut app, "/quick sara");
+        assert!(app.allow && app.team[sara].promoted && !app.team[z].promoted);
+        assert_eq!(app.team.iter().filter(|m| m.promoted).count(), 1);
+    }
+
+    #[test]
+    fn quick_named_skips_promote_and_allow_when_on_another_program() {
+        let (mut app1, _rx1) = app();
+        type_line(&mut app1, "/add sara haiku");
+        type_line(&mut app1, "/quick sara");
+        let sara = team::find(&app1.team, "sara").unwrap();
+        let z = team::find(&app1.team, "z").unwrap();
+        assert!(!app1.allow && !app1.team[sara].promoted && !app1.team[z].promoted);
+        assert!(said(&app1, "sara runs on another program here") && !said(&app1, "allow is on:"));
+
+        let (mut app2, _rx2) = app();
+        type_line(&mut app2, "/add z gemini");
+        type_line(&mut app2, "/quick z");
+        let z2 = team::find(&app2.team, "z").unwrap();
+        assert!(!app2.allow && !app2.team[z2].promoted);
+        assert!(said(&app2, "z runs on another program here") && !said(&app2, "allow is on:"));
+
+        let (mut app3, _rx3) = app();
+        app3.parked.push(Member::new("sara", Kind::Claude));
+        type_line(&mut app3, "/quick");
+        type_line(&mut app3, "/quick sara");
+        let z3 = team::find(&app3.team, "z").unwrap();
+        assert!(!app3.allow && app3.team[z3].promoted && team::find(&app3.team, "sara").is_none());
+        assert!(said(&app3, "sara runs on another program") && !said(&app3, "allow is on:"));
     }
 
     #[test]
@@ -4894,6 +5427,54 @@ CHECK: none");
         assert!(app.judging.is_none() && answer.recv().is_err(), "stopping answers no");
         type_line(&mut app, "/allow");
         assert!(!app.allow);
+    }
+
+    #[test]
+    fn gemini_right_hand_answers_allow_requests_and_respects_risks_limits_and_cheaper() {
+        let (mut app, _rx) = app();
+        type_line(&mut app, "/quick");
+        type_line(&mut app, "/promote sara");
+        type_line(&mut app, "/allow");
+        assert!(app.allow && said(&app, "Sara answers the others") && !said(&app, "only a Claude"));
+        let z = team::find(&app.team, "z").unwrap();
+        let sara = team::find(&app.team, "sara").unwrap();
+
+        app.pretend_turn(sara, 0);
+        assert_eq!(ask_with(&mut app, "sara", json!({"file_path": "a"})).try_recv(), Ok(true));
+        let answer = ask_with(&mut app, "sara", json!({"command": "rm a"}));
+        assert!(answer.try_recv().is_err() && app.ask.is_some());
+        app.answer(false);
+        app.finished(None);
+
+        app.pretend_turn(z, 0);
+        let answer = ask_with(&mut app, "z", json!({"command": "cargo build"}));
+        assert!(answer.try_recv().is_err() && app.ask.is_none() && app.judging.is_some());
+        app.event("z", Event::Judged(Some((true, "needed".into()))));
+        assert_eq!(answer.try_recv(), Ok(true));
+        let _answer = ask_with(&mut app, "z", json!({"command": "curl y"}));
+        app.event("z", Event::Judged(None));
+        assert!(app.ask.is_some(), "unclear answer falls back to Eng.Awni");
+        app.answer(false);
+        for risky in [json!({"command": "rm a"}), json!({"command": "git push"}), json!({"file_path": ".claude/settings.json"}), json!({"file_path": ".gemini/settings.json"})] {
+            let answer = ask_with(&mut app, "z", risky);
+            assert!(app.judging.is_none() && app.ask.is_some() && answer.try_recv().is_err());
+            app.answer(false);
+        }
+
+        // Daily Claude limit blocks only a Claude judge, never Sara on Gemini
+        week(&mut app, "z", 10);
+        week(&mut app, "z", 25);
+        let _answer = ask_with(&mut app, "z", json!({"command": "cargo test"}));
+        assert!(app.judging.is_some() && app.ask.is_none());
+        app.event("z", Event::Judged(Some((true, "ok".into()))));
+
+        assert_eq!(App::judge_model(&app.team[sara], true), None);
+        app.team[sara].model = Some("gemini-4-hydrogen-low".into());
+        assert_eq!(App::judge_model(&app.team[sara], true).as_deref(), Some("gemini-4-hydrogen-low"));
+        app.team[z].model = Some("opus".into());
+        assert_eq!(App::judge_model(&app.team[z], true).as_deref(), Some("sonnet"));
+        app.team[z].model = None;
+        assert_eq!(App::judge_model(&app.team[z], true).as_deref(), Some("sonnet"));
     }
 
     fn week(app: &mut App, who: &str, used: u8) {
@@ -5448,7 +6029,7 @@ CHECK: none");
     }
 
     #[test]
-    fn main_mode_runs_rema_without_limits_falls_back_and_handles_drops() {
+    fn main_mode_runs_desk_without_limits_falls_back_and_handles_drops() {
         let root = scratch();
         let (mut app, _rx) = App::for_test(&root);
         let sample = root.join("lecture.pdf");
@@ -5460,8 +6041,8 @@ CHECK: none");
         app.enter_main();
         assert!(app.main_mode);
         assert!(app.turn.is_none());
-        let rema_idx = team::find(&app.team, "rema").unwrap();
-        assert_eq!(app.spent(rema_idx), None);
+        let desk_idx = team::find(&app.team, "desk").unwrap();
+        assert_eq!(app.spent(desk_idx), None);
 
         app.input = "/task add Read paper | sec 2".into();
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -5481,11 +6062,11 @@ CHECK: none");
         assert!(app.sent.contains("DropPoint/lecture.pdf"));
 
         // Failure on Claude falls back to Gemini, then free OpenRouter
-        app.event("rema", Event::Done(Some("claude limit".into())));
-        assert_eq!(app.team[rema_idx].kind, Kind::Gemini);
-        app.event("rema", Event::Done(Some("gemini down".into())));
-        assert_eq!(app.team[rema_idx].kind, Kind::Claude);
-        assert!(app.team[rema_idx].model.as_deref().unwrap_or("").starts_with("omni:"));
+        app.event("desk", Event::Done(Some("claude limit".into())));
+        assert_eq!(app.team[desk_idx].kind, Kind::Gemini);
+        app.event("desk", Event::Done(Some("gemini down".into())));
+        assert_eq!(app.team[desk_idx].kind, Kind::Claude);
+        assert!(app.team[desk_idx].model.as_deref().unwrap_or("").starts_with("omni:"));
     }
 
     #[test]
@@ -5495,16 +6076,16 @@ CHECK: none");
         let root = scratch();
         let main_dir = root.join("test-data").join("main");
         std::fs::create_dir_all(&main_dir).unwrap();
-        let seeded_outfit = json!({"outfit": {"body": "bare", "hair_style": "ponytail"}});
-        std::fs::write(main_dir.join("desk.json"), serde_json::to_string_pretty(&seeded_outfit).unwrap()).unwrap();
+        let seeded_extra = json!({"extra_state": {"flag": true}});
+        std::fs::write(main_dir.join("desk.json"), serde_json::to_string_pretty(&seeded_extra).unwrap()).unwrap();
 
         let (mut app, _rx) = App::for_test(&root);
         app.enter_main();
         app.input = "draft text".into();
-        let rema_idx = team::find(&app.team, "rema").unwrap();
-        app.pretend_turn(rema_idx, app.chat);
-        app.event("rema", Event::Tool { label: "Read file".into(), file: None });
-        app.event("rema", Event::Say("hello".into()));
+        let desk_idx = team::find(&app.team, "desk").unwrap();
+        app.pretend_turn(desk_idx, app.chat);
+        app.event("desk", Event::Tool { label: "Read file".into(), file: None });
+        app.event("desk", Event::Say("hello".into()));
 
         let draw_at = |w: u16, h: u16, app: &mut App| {
             let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
@@ -5565,7 +6146,7 @@ CHECK: none");
         app.overlay = Overlay::None;
 
         let (reply, _rx_ans) = channel();
-        app.event("rema", Event::Ask { name: "Bash".into(), input: json!({"command": "echo hi"}), looks: false, reply });
+        app.event("desk", Event::Ask { name: "Bash".into(), input: json!({"command": "echo hi"}), looks: false, reply });
         app.click(cal_col + 6, app.desk_geom.desk_area.y + 2);
         app.drag(cal_col + 12, app.desk_geom.desk_area.y + 2);
         assert_eq!(app.desk.layout.cal_width, Some(33));
@@ -5583,7 +6164,7 @@ CHECK: none");
         draw_at(40, 12, &mut app);
         assert_eq!(app.desk.layout.desk_height, Some(19));
 
-        // Saved layout survives close/reopen and preserves Rema's outfit
+        // Saved layout survives close/reopen and preserves extra keys
         app.leave_main();
         app.enter_main();
         assert_eq!(app.desk.layout.desk_height, Some(19));
@@ -5591,7 +6172,7 @@ CHECK: none");
         assert_eq!(app.desk.layout.tasks_height, Some(9));
         assert_eq!(app.desk.layout.rooms_width, Some(start_rr + 5));
         let raw_saved: Value = serde_json::from_str(&std::fs::read_to_string(main_dir.join("desk.json")).unwrap()).unwrap();
-        assert_eq!(raw_saved["outfit"], seeded_outfit["outfit"]);
+        assert_eq!(raw_saved["extra_state"], seeded_extra["extra_state"]);
         assert!(app.mark.is_none());
     }
 
@@ -5725,7 +6306,7 @@ CHECK: none");
     }
 
     #[test]
-    fn rema_delegates_rooms_routes_questions_wakes_and_stops_cleanly() {
+    fn desk_delegates_rooms_routes_questions_wakes_and_stops_cleanly() {
         use ratatui::{Terminal, backend::TestBackend};
 
         let root = scratch();
@@ -5743,9 +6324,9 @@ CHECK: none");
         type_line(&mut app, &format!("/room add kastana => {} | todo", kastana.display()));
         type_line(&mut app, "/task add Finish kastana | pending");
         type_line(&mut app, "finish kastana");
-        assert_eq!(working(&app).as_deref(), Some("rema"));
+        assert_eq!(working(&app).as_deref(), Some("desk"));
 
-        reply(&mut app, "rema", "On it.\nRUN: kastana => finish the pending tasks");
+        reply(&mut app, "desk", "On it.\nRUN: kastana => finish the pending tasks");
         assert_eq!(app.room_jobs.len(), 1);
         assert_eq!(app.desk.rooms[0].status, "running");
         assert!(app.working());
@@ -5791,7 +6372,7 @@ CHECK: none");
         assert_eq!(prod_rx.try_recv(), Ok(Some("a".into())));
         assert!(app.room_question.is_none());
 
-        // Room finishes with head confirmation -> wakes Rema -> Rema updates desk and reports
+        // Room finishes with head confirmation -> wakes Desk -> Desk updates desk and reports
         app.event("kastana", Event::Room {
             id: job_id,
             event: RoomEvent::Finished {
@@ -5801,19 +6382,366 @@ CHECK: none");
             },
         });
         assert!(app.room_jobs.is_empty());
-        assert_eq!(working(&app).as_deref(), Some("rema"));
+        assert_eq!(working(&app).as_deref(), Some("desk"));
         assert!(app.sent.contains("all kastana tasks done") && app.sent.contains("confirmed it does the job for Eng.Awni"));
-        reply(&mut app, "rema", "TASK state: 1 => done\nROOM note: kastana => done\nKastana is finished.");
+        reply(&mut app, "desk", "TASK state: 1 => done\nROOM note: kastana => done\nKastana is finished.");
         assert_eq!(app.desk.tasks[0].state, TaskState::Done);
         assert_eq!(app.desk.rooms[0].status, "done");
 
         // Esc cancels an active background room job cleanly
         type_line(&mut app, "run kastana again");
-        reply(&mut app, "rema", "RUN: kastana => polish");
+        reply(&mut app, "desk", "RUN: kastana => polish");
         assert_eq!(app.room_jobs.len(), 1);
         let cancel_flag = app.room_jobs[0].cancel.clone();
         tap(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(cancel_flag.load(Ordering::Relaxed) && app.room_jobs.is_empty());
         assert_eq!(app.desk.rooms[0].status, "stopped");
+    }
+
+    #[test]
+    fn filter_gates_global_and_main_and_skips_go_slash_and_room_question() {
+        let root = scratch();
+        let (mut app, _rx) = App::for_test(&root);
+        app.options.full_security = false;
+        type_line(&mut app, "/add z claude-sonnet-5-5");
+        type_line(&mut app, "/promote z");
+        app.show_chat(0);
+
+        // Ordinary task in global goes through the shared filter
+        type_line(&mut app, "what files are here?");
+        assert_eq!(app.filter_calls, 1);
+        assert_eq!(app.sent_model.as_deref(), Some("haiku"));
+        reply(&mut app, "z", "just README");
+
+        // Slash commands skip the filter (both via submit and direct try_send)
+        type_line(&mut app, "/help");
+        assert_eq!(app.filter_calls, 1);
+        let _ = app.try_send("/help");
+        assert_eq!(app.filter_calls, 1);
+
+        // Bare "go" skips the filter (including autopilot go: and proposal go)
+        type_line(&mut app, "go");
+        assert_eq!(app.filter_calls, 1);
+        app.proposal = Some(("z".into(), group::proposal("TEAM t: sara=gemini").unwrap(), "plan".into(), "global".into()));
+        type_line(&mut app, "go");
+        assert_eq!(app.filter_calls, 1);
+        app.turn = None;
+        app.queue.clear();
+
+        // /main ordinary task goes through the same shared filter
+        app.enter_main();
+        type_line(&mut app, "fix the broken reminder");
+        assert_eq!(app.filter_calls, 2);
+        assert_eq!(working(&app).as_deref(), Some("desk"));
+        assert_eq!(app.sent_model.as_deref(), Some("sonnet"));
+        reply(&mut app, "desk", "fixed");
+
+        // Bare "go" and slash command in /main skip the filter
+        type_line(&mut app, "go");
+        assert_eq!(app.filter_calls, 2);
+        reply(&mut app, "desk", "ok");
+        type_line(&mut app, "/task add Check | todo");
+        assert_eq!(app.filter_calls, 2);
+
+        // Room-question answer in /main skips the filter
+        let (prod_tx, prod_rx) = channel();
+        app.room_question = Some(PausedRoomQuestion {
+            room_id: 99,
+            room_name: "kastana".into(),
+            who: "kastana/z".into(),
+            question: "pick a or b".into(),
+            reply: prod_tx,
+        });
+        type_line(&mut app, "a");
+        assert_eq!(prod_rx.try_recv(), Ok(Some("a".into())));
+        assert_eq!(app.filter_calls, 2);
+    }
+
+    #[test]
+    fn filter_rules_skip_haiku_gate_opus_fall_back_on_failure_and_allow_override() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = scratch();
+        let (mut app, _rx) = App::for_test(&root);
+        app.options.full_security = false;
+        type_line(&mut app, "/add z claude-sonnet-5-5");
+        type_line(&mut app, "/promote z");
+        app.show_chat(0);
+
+        let haiku_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = haiku_calls.clone();
+        app.pick_hook = Some(Box::new(move |_| {
+            calls_ref.fetch_add(1, Ordering::Relaxed);
+            None
+        }));
+
+        // Rule-sorted tasks make zero haiku calls
+        type_line(&mut app, "what is the status?");
+        assert_eq!(haiku_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(app.sent_model.as_deref(), Some("haiku"));
+        let note = app.rooms[0].lines.iter().rev().find(|l| l.text.starts_with("filter:")).unwrap().text.clone();
+        assert!(!note.contains('\n') && !note.contains("**") && !note.contains('`') && !note.contains('\u{2014}'));
+        assert!(note.contains("Z") && note.contains("haiku"));
+        reply(&mut app, "z", "ok");
+
+        // Explicit rule gets Opus without haiku
+        type_line(&mut app, "audit authentication security");
+        assert_eq!(haiku_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(app.sent_model.as_deref(), Some("opus"));
+        reply(&mut app, "z", "audited");
+
+        // Unsure task calls haiku once; failure (None) falls back to sonnet without blocking the message
+        type_line(&mut app, "look into the dashboard");
+        assert_eq!(haiku_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(working(&app).as_deref(), Some("z"));
+        assert!(app.sent.contains("look into the dashboard"));
+        assert_eq!(app.sent_model.as_deref(), Some("sonnet"));
+        reply(&mut app, "z", "checked");
+
+        // Unsure task where haiku answers "opus" is clamped to sonnet (Opus hard gate)
+        let calls_ref2 = haiku_calls.clone();
+        app.pick_hook = Some(Box::new(move |_| {
+            calls_ref2.fetch_add(1, Ordering::Relaxed);
+            Some("opus".into())
+        }));
+        type_line(&mut app, "work on exports");
+        assert_eq!(haiku_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(app.sent_model.as_deref(), Some("sonnet"));
+
+        // Mid-turn override stops current turn and reruns with opus on Done
+        type_line(&mut app, "/pick opus");
+        assert!(app.turn.as_ref().unwrap().stopped);
+        app.event("z", Event::Done(None));
+        assert_eq!(working(&app).as_deref(), Some("z"));
+        assert_eq!(app.sent_model.as_deref(), Some("opus"));
+        assert!(app.sent.contains("work on exports"));
+        reply(&mut app, "z", "done");
+
+        // Post-turn override with team builds group::proposal and go starts the group
+        type_line(&mut app, "/pick team");
+        assert_eq!(app.sent_model.as_deref(), Some("sonnet"));
+        assert!(app.proposal.as_ref().is_some_and(|(_, p, ..)| p.members == [("sara".into(), Some("gemini".into()))]));
+        reply(&mut app, "z", "ready");
+        type_line(&mut app, "go");
+        assert_eq!(app.groups.len(), 1);
+        app.turn = None;
+        app.queue.clear();
+        app.pipeline = None;
+
+        // Inline /pick override works in /main too, and daily limit skips haiku call cleanly
+        app.enter_main();
+        type_line(&mut app, "/pick haiku quick note");
+        assert_eq!(app.sent_model.as_deref(), Some("haiku"));
+        assert!(app.sent.contains("quick note"));
+        reply(&mut app, "desk", "noted");
+
+        let mut lim = app.store.limiter();
+        lim.set("5");
+        lim.read(10, 1000, "2026-12-16_08-00-00");
+        lim.read(16, 1000, "2026-12-16_08-05-00");
+        app.store.save_limiter(&lim).unwrap();
+        let before = haiku_calls.load(Ordering::Relaxed);
+        type_line(&mut app, "check the exports");
+        assert_eq!(haiku_calls.load(Ordering::Relaxed), before, "daily limit skips haiku call");
+        assert!(app.rooms[app.chat].lines.iter().rev().any(|l| l.text.contains("daily Claude limit reached, using sonnet")));
+        assert_eq!(app.team[team::find(&app.team, "desk").unwrap()].kind, Kind::Gemini);
+        assert!(app.sent.contains("check the exports"));
+    }
+
+    #[test]
+    fn two_windows_isolate_sessions_seen_limits_and_models_and_tag_global_chat() {
+        let root = scratch();
+        let (project, data) = (root.join("project"), root.join("data"));
+        std::fs::create_dir_all(project.join(".zwake/global")).unwrap();
+        // Legacy untagged global chat line must still load
+        std::fs::write(project.join(".zwake/global/chat.md"), "- Eng.Awni: legacy line OVERR\n").unwrap();
+
+        let open = || {
+            let (tx, _rx) = channel();
+            let mut app = App::new(project.clone(), Store::open(&project, &data).unwrap(), tx);
+            app.offline = true;
+            app.options.full_security = true;
+            app.options.ping = false;
+            app.options.sound = false;
+            app
+        };
+
+        let mut app1 = open();
+        assert_eq!(app1.chat_id(), 1);
+        assert!(app1.window_title().contains("Chat 1"));
+        type_line(&mut app1, "/add z sonnet");
+        type_line(&mut app1, "/limiter 25");
+        type_line(&mut app1, "@z build auth");
+        app1.event("z", Event::Session { id: "sess-1".into(), model: "sonnet".into() });
+        reply(&mut app1, "z", "auth done");
+
+        let slot1 = project.join(".zwake/chats/1");
+        let before_team1 = std::fs::read_to_string(slot1.join("team.json")).unwrap();
+        let before_mem1 = std::fs::read_to_string(slot1.join("z/memory.json")).unwrap();
+        let before_lim1 = std::fs::read_to_string(slot1.join("limiter.json")).unwrap();
+
+        // Second window opens on the same project: claims Chat 2, copies team without session
+        let mut app2 = open();
+        assert_eq!(app2.chat_id(), 2);
+        assert!(app2.window_title().contains("Chat 2"));
+        type_line(&mut app2, "/add z omni:qwen");
+        let z2 = team::find(&app2.team, "z").unwrap();
+        assert_eq!(app2.team[z2].model.as_deref(), Some("omni:qwen"));
+        assert!(app2.team[z2].talks.get("global").and_then(|t| t.session.as_ref()).is_none());
+
+        type_line(&mut app2, "/limiter 40");
+        type_line(&mut app2, "@z fix css");
+        assert!(app2.sent.contains("Only answer messages for Chat 2"));
+        assert!(app2.sent.contains("- Chat 1, Eng.Awni: build auth OVERR"));
+        assert!(app2.sent.contains("- Chat 1, Z: auth done OVERR"));
+        assert!(app2.sent.ends_with("Answer this message from Eng.Awni in Chat 2:\nfix css"));
+        app2.event("z", Event::Session { id: "sess-2".into(), model: "omni:qwen".into() });
+        reply(&mut app2, "z", "css done");
+
+        // Saving in Chat 2 never modifies any of Chat 1's files
+        assert_eq!(std::fs::read_to_string(slot1.join("team.json")).unwrap(), before_team1);
+        assert_eq!(std::fs::read_to_string(slot1.join("z/memory.json")).unwrap(), before_mem1);
+        assert_eq!(std::fs::read_to_string(slot1.join("limiter.json")).unwrap(), before_lim1);
+
+        let global_md = std::fs::read_to_string(project.join(".zwake/global/chat.md")).unwrap();
+        assert!(global_md.contains("- Eng.Awni: legacy line OVERR"));
+        assert!(global_md.contains("- Chat 1, Eng.Awni: build auth OVERR"));
+        assert!(global_md.contains("- Chat 2, Eng.Awni: fix css OVERR"));
+        assert!(global_md.contains("- Chat 2, Z: css done OVERR"));
+
+        let z1 = team::find(&app1.team, "z").unwrap();
+        assert_eq!(app1.team[z1].talks["global"].session.as_deref(), Some("sess-1"));
+        assert_eq!(app2.team[z2].talks["global"].session.as_deref(), Some("sess-2"));
+        assert_ne!(app1.team[z1].talks["global"].seen, app2.team[z2].talks["global"].seen);
+        assert!(app1.store.limiter().status().contains("25%"));
+        assert!(app2.store.limiter().status().contains("40%"));
+
+        app1.leave();
+        app2.leave();
+        // Legacy untagged line still loads in global on resume
+        let mut resumed = open();
+        type_line(&mut resumed, "/resume 1");
+        assert!(resumed.rooms[0].lines.iter().any(|l| l.text == "legacy line"));
+        assert!(resumed.rooms[0].lines.iter().any(|l| l.text == "build auth"));
+        resumed.leave();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resume_offers_slots_falls_back_when_open_and_new_wipes_only_own_slot() {
+        let root = scratch();
+        let (project, data) = (root.join("project"), root.join("data"));
+        let open = || {
+            let (tx, _rx) = channel();
+            let mut app = App::new(project.clone(), Store::open(&project, &data).unwrap(), tx);
+            app.offline = true;
+            app.options.full_security = true;
+            app.options.ping = false;
+            app.options.sound = false;
+            app
+        };
+
+        // Save Chat 1 with session "s1" and close
+        let mut w1 = open();
+        type_line(&mut w1, "/add z sonnet");
+        type_line(&mut w1, "@z first chat");
+        w1.event("z", Event::Session { id: "s1".into(), model: "sonnet".into() });
+        reply(&mut w1, "z", "ok1");
+        w1.leave();
+
+        // Window 1 reopens Chat 1 and resumes it; Window 2 opens as Chat 2
+        let mut app1 = open();
+        assert_eq!(app1.chat_id(), 1);
+        type_line(&mut app1, "/resume");
+        assert_eq!(app1.team[0].talks["global"].session.as_deref(), Some("s1"));
+
+        let mut app2 = open();
+        assert_eq!(app2.chat_id(), 2);
+        // /resume offers Chat 1 (open); picking it falls back to free Chat 2 without sharing session s1
+        type_line(&mut app2, "/resume");
+        let Overlay::Resume { slots, .. } = &app2.overlay else { panic!("expected Resume overlay") };
+        assert!(slots.iter().any(|s| s.id == 1 && s.open));
+        app2.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app2.chat_id(), 2);
+        assert!(said(&app2, "Chat 1 is already open in another window, using Chat 2 instead"));
+        let z2 = team::find(&app2.team, "z").unwrap();
+        assert!(app2.team[z2].talks.get("global").and_then(|t| t.session.as_ref()).is_none());
+
+        // Chat 2 gets its own session "s2"; /new wipes only Chat 2 while keeping Chat 2 number and Chat 1 intact
+        type_line(&mut app2, "@z second chat");
+        app2.event("z", Event::Session { id: "s2".into(), model: "sonnet".into() });
+        reply(&mut app2, "z", "ok2");
+        let global_before = std::fs::read_to_string(project.join(".zwake/global/chat.md")).unwrap();
+        type_line(&mut app2, "/new");
+        assert_eq!(app2.chat_id(), 2);
+        assert!(said(&app2, "fresh memory for Chat 2"));
+        assert!(app2.team[z2].talks["global"].session.is_none());
+        assert_eq!(app1.team[0].talks["global"].session.as_deref(), Some("s1"));
+        assert_eq!(std::fs::read_to_string(project.join(".zwake/global/chat.md")).unwrap(), global_before);
+
+        // When Chat 1 closes, Chat 2 can switch into Chat 1 via /resume
+        app1.leave();
+        type_line(&mut app2, "/resume");
+        let Overlay::Resume { slots, .. } = &app2.overlay else { panic!("expected Resume overlay") };
+        assert!(slots.iter().any(|s| s.id == 1 && !s.open));
+        app2.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app2.chat_id(), 1);
+        assert_eq!(app2.team[0].talks["global"].session.as_deref(), Some("s1"));
+
+        app2.leave();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn filter_sends_to_free_omni_model_and_swarm_falls_back_to_haiku_sonnet_or_opus() {
+        let root = scratch();
+        let (mut app, _rx) = App::for_test(&root);
+        app.options.full_security = false;
+        type_line(&mut app, "/add z claude-sonnet-5-5");
+        type_line(&mut app, "/promote z");
+        type_line(&mut app, "/add sara gemini");
+        app.free_models = vec!["omni:m1:free".into(), "omni:m2:free".into()];
+        app.show_chat(0);
+
+        // 1. Direct task in global routes to free OmniRoute model, and failure falls back to haiku
+        type_line(&mut app, "what files are here?");
+        assert_eq!(app.sent_model.as_deref(), Some("omni:m1:free"));
+        app.event("z", Event::Done(Some("omni timeout".into())));
+        assert_eq!(app.sent_model.as_deref(), Some("haiku"));
+        reply(&mut app, "z", "README.md");
+
+        // 2. Opus-gated security task stays on opus even when free models are available
+        type_line(&mut app, "audit authentication security");
+        assert_eq!(app.sent_model.as_deref(), Some("opus"));
+        reply(&mut app, "z", "ready for go");
+
+        // 3. GoReady shows service errors cleanly without keys, runs free-model swarm, and falls back to opus when none passes
+        app.event(
+            "zwake",
+            Event::GoReady {
+                chat: 0,
+                prompt: "go".into(),
+                targets: vec![0, 1],
+                approved: None,
+                free_models: vec!["omni:m1:free".into(), "omni:m2:free".into()],
+                errors: vec!["Gemini (agy) could not start: not found".into()],
+            },
+        );
+        assert!(said(&app, "Gemini (agy) could not start"));
+        assert!(app.pipeline.as_ref().is_some_and(|p| p.swarm_active));
+        // Review -> Build with m1 -> Check pass -> Score FAIL -> Build with m2 -> Score FAIL -> fallback to opus
+        reply(&mut app, "z", "1- auth holds\nCHECK: cargo test");
+        assert_eq!(app.sent_model.as_deref(), Some("omni:m1:free"));
+        reply(&mut app, "sara", "built 1");
+        app.event("z", Event::Checked { passed: Some(true), output: "3 passed".into() });
+        reply(&mut app, "z", "VERDICT: FAIL");
+        assert_eq!(app.sent_model.as_deref(), Some("omni:m2:free"));
+        reply(&mut app, "sara", "built 2");
+        app.event("z", Event::Checked { passed: Some(true), output: "3 passed".into() });
+        reply(&mut app, "z", "VERDICT: FAIL");
+        assert!(!app.pipeline.as_ref().unwrap().swarm_active);
+        assert_eq!(app.sent_model.as_deref(), Some("opus"));
+        assert!(said(&app, "falling back to opus"));
     }
 }

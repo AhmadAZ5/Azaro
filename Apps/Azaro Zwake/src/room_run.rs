@@ -1,14 +1,15 @@
-// Headless background room runner: executes a Rema-delegated goal in a room folder and reports back to /main
+// Headless background room runner: executes a Main-delegated goal in a room folder and reports back to /main
 use crate::app::{AUTOPILOT, MEMORY_HOWTO, run_check};
 use crate::chat::{self, Entry, YOU};
+use crate::desk;
 use crate::final_check::{self, Drive, Verdict};
 use crate::guard;
 use crate::hq;
+use crate::learn::{self, JobType, Learn};
 use crate::link::{Event, Job, Link, Msg, RoomEvent, Stopper};
 use crate::metrics;
 use crate::options;
 use crate::pipeline::{Next, Pipeline, REPAIRS, Stage};
-use crate::rema;
 use crate::save;
 use crate::store::{self, Store};
 use crate::team::{self, Kind, Member, display};
@@ -30,8 +31,8 @@ pub struct RoomJobConfig {
     pub room_path: PathBuf,
     pub data_dir: PathBuf,
     pub goal: String,
-    /// Only Rema in /main can grant allow/autopilot to a room run; never read from project files or workers
-    rema_allow: bool,
+    /// Only /main can grant allow/autopilot to a room run; never read from project files or workers
+    main_allow: bool,
     pub stop: Stopper,
     pub cancel: Arc<AtomicBool>,
     pub tx: Sender<Msg>,
@@ -42,8 +43,8 @@ pub struct RoomJobConfig {
 }
 
 impl RoomJobConfig {
-    /// Constructs a room run authorized exclusively by Rema in /main
-    pub fn from_rema(
+    /// Constructs a room run authorized exclusively by /main
+    pub fn from_main(
         id: u64,
         room_name: String,
         room_path: PathBuf,
@@ -54,8 +55,8 @@ impl RoomJobConfig {
         tx: Sender<Msg>,
     ) -> Self {
         let checks = data_dir.join("checks");
-        let terminal = rema::find_app_exe(&std::env::current_exe().unwrap_or_default(), "Azaro Terminal");
-        Self { id, room_name, room_path, data_dir, goal, rema_allow: true, stop, cancel, tx, checks, terminal }
+        let terminal = desk::find_app_exe(&std::env::current_exe().unwrap_or_default(), "Azaro Terminal");
+        Self { id, room_name, room_path, data_dir, goal, main_allow: true, stop, cancel, tx, checks, terminal }
     }
 
     #[cfg(test)]
@@ -65,12 +66,12 @@ impl RoomJobConfig {
         room_path: PathBuf,
         data_dir: PathBuf,
         goal: String,
-        rema_allow: bool,
+        main_allow: bool,
         stop: Stopper,
         cancel: Arc<AtomicBool>,
         tx: Sender<Msg>,
     ) -> Self {
-        Self { rema_allow, ..Self::from_rema(id, room_name, room_path, data_dir, goal, stop, cancel, tx) }
+        Self { main_allow, ..Self::from_main(id, room_name, room_path, data_dir, goal, stop, cancel, tx) }
     }
 
     fn send(&self, event: RoomEvent) {
@@ -121,6 +122,11 @@ pub fn resolve_team(store: &Store) -> Vec<Member> {
 
 /// Selects `(builders, reviewer, head)` for the room's team (`head` prefers `promoted`, then Claude, then first able)
 pub fn select_roles(team: &[Member]) -> Option<(Vec<String>, String, String)> {
+    select_roles_with(team, &Learn::default(), JobType::Build)
+}
+
+/// Same as `select_roles`, ranking candidate builders by learned performance for `job_type` once `MIN_RUNS` is reached
+pub fn select_roles_with(team: &[Member], learn: &Learn, job_type: JobType) -> Option<(Vec<String>, String, String)> {
     let able_indices: Vec<usize> = (0..team.len()).filter(|&i| able(&team[i])).collect();
     let &first = able_indices.first()?;
     let head = able_indices
@@ -135,16 +141,26 @@ pub fn select_roles(team: &[Member]) -> Option<(Vec<String>, String, String)> {
         .find(|&i| team[i].paid() && team[i].promoted)
         .or_else(|| able_indices.iter().copied().find(|&i| team[i].paid()))
         .unwrap_or(head);
-    let builder = if able_indices.len() == 1 {
-        first
+    let builder_indices: Vec<usize> = if able_indices.len() == 1 {
+        vec![first]
     } else {
-        able_indices
-            .iter()
-            .copied()
-            .find(|&i| i != judge && !team[i].paid())
-            .or_else(|| able_indices.iter().copied().find(|&i| i != judge))
-            .unwrap_or(first)
+        let free: Vec<usize> = able_indices.iter().copied().filter(|&i| i != judge && !team[i].paid()).collect();
+        if !free.is_empty() {
+            free
+        } else {
+            let others: Vec<usize> = able_indices.iter().copied().filter(|&i| i != judge).collect();
+            if !others.is_empty() { others } else { vec![first] }
+        }
     };
+    let candidates: Vec<(String, String)> = builder_indices
+        .iter()
+        .map(|&i| (team[i].name.clone(), learn::configured_model(&team[i])))
+        .collect();
+    let ranked = learn.rank_builders(&candidates, job_type);
+    let builder = ranked
+        .first()
+        .and_then(|name| team::find(team, name))
+        .unwrap_or(builder_indices[0]);
     let reviewer = if judge != builder {
         judge
     } else {
@@ -153,15 +169,15 @@ pub fn select_roles(team: &[Member]) -> Option<(Vec<String>, String, String)> {
     Some((vec![team[builder].name.clone()], team[reviewer].name.clone(), team[head].name.clone()))
 }
 
-/// Risky or settings-loosening actions always require Eng.Awni's approval, even under Rema-granted allow
-pub fn allow_decision(rema_allow: bool, tool: &str, input: &Value) -> Result<(), String> {
+/// Risky or settings-loosening actions always require Eng.Awni's approval, even under main-granted allow
+pub fn allow_decision(main_allow: bool, tool: &str, input: &Value) -> Result<(), String> {
     if let Some(why) = guard::risky(tool, input) {
         return Err(format!("RISKY: {why}"));
     }
     if guard::loosens(input) {
         return Err("RISKY: it changes what the AIs may do unasked".into());
     }
-    if rema_allow {
+    if main_allow {
         return Ok(());
     }
     Err("approval required".into())
@@ -188,6 +204,9 @@ pub fn parse_head_verdict(reply: &str) -> (bool, String) {
 
 fn spawn_real_turn(kind: Kind, job: Job, link: Link) {
     thread::spawn(move || {
+        if kind == Kind::Claude && job.model.as_deref().and_then(claude::gateway).is_some_and(|(by, _)| by == "omni") {
+            let _ = crate::omni::switch(Some(true));
+        }
         let res = match kind {
             Kind::Claude => claude::turn(job, &link),
             Kind::Gemini => gemini::turn(job, &link),
@@ -229,7 +248,7 @@ fn room_briefing(member: &Member, team: &[Member], store: &Store) -> String {
          Run and show things with Azaro apps (Azaro Terminal and the others), never open a cmd or PowerShell window. \
          When an Azaro app lacks something you need, add one line to {}\\<app>\\docs\\Missing features.md.\n\n{}",
         roster.join(", "),
-        rema::apps_folder(),
+        desk::apps_folder(),
         store.briefing()
     )
 }
@@ -258,7 +277,7 @@ where
     C: FnMut(&Path, &str, &Stopper) -> (Option<bool>, String),
 {
     let input = json!({ "command": command });
-    let allowed = match allow_decision(cfg.rema_allow, "Bash", &input) {
+    let allowed = match allow_decision(cfg.main_allow, "Bash", &input) {
         Ok(()) => true,
         Err(why) => {
             let mut details = hq::details(&input);
@@ -303,7 +322,9 @@ where
     };
 
     let mut team = resolve_team(&store);
-    let Some((builders, reviewer, head)) = select_roles(&team) else {
+    let learn = learn::load(&store.slot_dir());
+    let job_type = JobType::classify(&cfg.goal);
+    let Some((builders, reviewer, head)) = select_roles_with(&team, &learn, job_type) else {
         return cfg.send(RoomEvent::Finished {
             confirmed: false,
             summary: format!("no AI available in {}", cfg.room_name),
@@ -313,9 +334,15 @@ where
 
     let options = store.options();
     let save_name = save::save(&cfg.room_path, &chat::stamp(), "before go", true).ok();
-    let _ = store.connect(&chat::render(&Entry { name: YOU.into(), text: format!("go: {}", cfg.goal) }));
+    let _ = store.connect(&chat::render(&Entry { chat: Some(store.chat_id), name: YOU.into(), text: format!("go: {}", cfg.goal) }));
 
+    let builder_model = builders
+        .first()
+        .and_then(|n| team::find(&team, n))
+        .map(|i| learn::configured_model(&team[i]))
+        .unwrap_or_default();
     let mut pipeline = Pipeline::new("global".into(), cfg.goal.clone(), false, builders, reviewer, store.rubric());
+    pipeline.apply_learn(&learn, builder_model);
     pipeline.save = save_name.clone();
     for m in &mut team {
         m.talks.remove("build:global");
@@ -416,7 +443,7 @@ where
                 }
                 Event::Usage(u) => usage = Some(u),
                 Event::Ask { name: tool_name, input, looks: _, reply: ans_tx } => {
-                    match allow_decision(cfg.rema_allow, &tool_name, &input) {
+                    match allow_decision(cfg.main_allow, &tool_name, &input) {
                         Ok(()) => {
                             let _ = ans_tx.send(true);
                         }
@@ -452,8 +479,8 @@ where
             if joined.insert(name.clone()) {
                 let _ = store.append("global", &format!("{} JOINED THE CHAT {}\n", name.to_uppercase(), chat::today()));
             }
-            let _ = store.append("global", &chat::render(&Entry { name: display(&name), text: hq::plain(&reply) }));
-            let _ = store.connect(&chat::render(&Entry { name: display(&name), text: hq::clean(&reply) }));
+            let _ = store.append("global", &chat::render(&Entry { chat: Some(store.chat_id), name: display(&name), text: hq::plain(&reply) }));
+            let _ = store.connect(&chat::render(&Entry { chat: Some(store.chat_id), name: display(&name), text: hq::clean(&reply) }));
         }
         if let Some(t) = team[index].talks.get_mut(key) {
             t.summary = None;
@@ -496,11 +523,7 @@ where
                     if cfg.cancelled() {
                         return cfg.send(RoomEvent::Finished { confirmed: false, summary: "stopped".into(), stopped: true });
                     }
-                    let check_note = match passed {
-                        Some(true) => "pass\n".to_string(),
-                        Some(false) => format!("fail: {}\n{output}", output.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("failed")),
-                        None => "skipped\n".to_string(),
-                    };
+                    let check_note = crate::pipeline::check_note(passed, &output);
                     let _ = store.write_stage(&pipeline.contract(), &pipeline.plan, &pipeline.rubric, Some(&check_note));
                     next = pipeline.checked(passed, &output);
                 }
@@ -516,6 +539,7 @@ where
         }
 
         if !pipeline.passed {
+            let _ = learn::record_run(&store.slot_dir(), &pipeline.outcome(false));
             metrics::record(&store.zwake, json!({"t": "job", "passed": false, "repairs": pipeline.repairs}));
             let summary = if pipeline.failure.trim().is_empty() { last_reply } else { pipeline.failure };
             return cfg.send(RoomEvent::Finished { confirmed: false, summary, stopped: false });
@@ -535,6 +559,7 @@ where
             Err((why, stopped)) => return cfg.send(RoomEvent::Finished { confirmed: false, summary: why, stopped }),
         };
         if !confirmed {
+            let _ = learn::record_run(&store.slot_dir(), &pipeline.outcome(false));
             metrics::record(&store.zwake, json!({"t": "job", "passed": false, "repairs": pipeline.repairs}));
             return cfg.send(RoomEvent::Finished { confirmed, summary, stopped: false });
         }
@@ -564,16 +589,17 @@ where
         if cfg.cancelled() {
             return cfg.send(RoomEvent::Finished { confirmed: false, summary: "stopped".into(), stopped: true });
         }
-        let (confirmed, summary) = match verdict {
-            Verdict::Pass(note) => (true, format!("{summary}\nFinal check PASS: {note}")),
-            Verdict::NotChecked(why) => (false, format!("NOT CHECKED: {why}\nThe team says: {summary}")),
+        let (confirmed, learned_pass, summary) = match verdict {
+            Verdict::Pass(note) => (true, true, format!("{summary}\nFinal check PASS: {note}")),
+            Verdict::NotChecked(why) => (false, true, format!("NOT CHECKED: {why}\nThe team says: {summary}")),
             Verdict::Fail(why) if pipeline.repairs < REPAIRS => {
                 check_failure = why;
                 next = pipeline.failed(&format!("The final check opened the real app and it failed:\n{check_failure}"));
                 continue;
             }
-            Verdict::Fail(why) => (false, format!("Final check FAIL after {REPAIRS} repairs: {why}")),
+            Verdict::Fail(why) => (false, false, format!("Final check FAIL after {REPAIRS} repairs: {why}")),
         };
+        let _ = learn::record_run(&store.slot_dir(), &pipeline.outcome(learned_pass));
         metrics::record(&store.zwake, json!({"t": "job", "passed": confirmed, "repairs": pipeline.repairs}));
         return cfg.send(RoomEvent::Finished { confirmed, summary, stopped: false });
     }
@@ -616,7 +642,7 @@ mod tests {
     }
 
     #[test]
-    fn allow_decision_blocks_risky_and_loosens_even_with_rema_allow() {
+    fn allow_decision_blocks_risky_and_loosens_even_with_main_allow() {
         assert!(allow_decision(true, "Edit", &json!({"file_path": "src/main.rs"})).is_ok());
         assert!(allow_decision(true, "Bash", &json!({"command": "cargo test"})).is_ok());
         assert!(allow_decision(false, "Edit", &json!({"file_path": "src/main.rs"})).is_err());
@@ -662,7 +688,7 @@ mod tests {
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = Stopper::default();
-        let mut cfg = RoomJobConfig::from_rema(1, "kastana".into(), room.clone(), data.clone(), "finish kastana".into(), stop, cancel, tx);
+        let mut cfg = RoomJobConfig::from_main(1, "kastana".into(), room.clone(), data.clone(), "finish kastana".into(), stop, cancel, tx);
         cfg.terminal = Some("Azaro Terminal.exe".into());
 
         let handle = thread::spawn(move || {
@@ -700,7 +726,7 @@ shot a
                         } else {
                             let n = build_calls.fetch_add(1, Ordering::Relaxed) + 1;
                             if n == 1 {
-                                // Non-risky tool is auto-allowed under Rema allow
+                                // Non-risky tool is auto-allowed under main allow
                                 assert!(link.approve("Edit", &json!({"file_path": "src/lib.rs"}), false));
                                 // Risky delete pauses and asks Eng.Awni (we will say false)
                                 assert!(!link.approve("Bash", &json!({"command": "rm old.txt"}), false));
@@ -764,7 +790,7 @@ Final check PASS: tasks show") && summary.contains("a.png"), "{summary}");
         fs::write(room.join(".claude/settings.json"), "{}").unwrap();
 
         let (tx, rx) = channel();
-        let cfg = RoomJobConfig::from_rema(1, "untrusted".into(), room, data, "work".into(), Stopper::default(), Arc::new(AtomicBool::new(false)), tx);
+        let cfg = RoomJobConfig::from_main(1, "untrusted".into(), room, data, "work".into(), Stopper::default(), Arc::new(AtomicBool::new(false)), tx);
         let handle = thread::spawn(move || execute(cfg, |_, _, _| panic!("must not run AI"), |_, _, _| (Some(true), String::new()), fake_drive));
 
         let mut finished = None;
@@ -793,7 +819,7 @@ Final check PASS: tasks show") && summary.contains("a.png"), "{summary}");
         let (room, data) = (root.join("proj"), root.join("data"));
         fs::create_dir_all(&room).unwrap();
         let (tx, rx) = channel();
-        let cfg = RoomJobConfig::from_rema(1, "proj".into(), room, data, "fix bug".into(), Stopper::default(), Arc::new(AtomicBool::new(false)), tx);
+        let cfg = RoomJobConfig::from_main(1, "proj".into(), room, data, "fix bug".into(), Stopper::default(), Arc::new(AtomicBool::new(false)), tx);
         let handle = thread::spawn(move || {
             execute(
                 cfg,
@@ -827,7 +853,7 @@ Final check PASS: tasks show") && summary.contains("a.png"), "{summary}");
     }
 
     #[test]
-    fn non_rema_config_does_not_auto_allow_edits() {
+    fn non_main_config_does_not_auto_allow_edits() {
         let root = scratch();
         let (room, data) = (root.join("strict"), root.join("data"));
         fs::create_dir_all(&room).unwrap();
@@ -887,7 +913,7 @@ Final check PASS: tasks show") && summary.contains("a.png"), "{summary}");
         let (room, data) = (root.join("proj"), root.join("data"));
         fs::create_dir_all(&room).unwrap();
         let (tx, rx) = channel();
-        let mut cfg = RoomJobConfig::from_rema(1, "proj".into(), room.clone(), data, "add a button".into(), Stopper::default(), Arc::new(AtomicBool::new(false)), tx);
+        let mut cfg = RoomJobConfig::from_main(1, "proj".into(), room.clone(), data, "add a button".into(), Stopper::default(), Arc::new(AtomicBool::new(false)), tx);
         cfg.terminal = Some("Azaro Terminal.exe".into());
         let repairs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = repairs.clone();
@@ -939,6 +965,87 @@ shot a
     }
 
     #[test]
+    fn finished_room_run_saves_learning_and_next_run_reads_it_back() {
+        let root = scratch();
+        let (room, data) = (root.join("proj"), root.join("data"));
+        fs::create_dir_all(&room).unwrap();
+
+        let run_once = |goal: &str| {
+            let (tx, rx) = channel();
+            let mut cfg = RoomJobConfig::from_main(
+                1,
+                "proj".into(),
+                room.clone(),
+                data.clone(),
+                goal.into(),
+                Stopper::default(),
+                Arc::new(AtomicBool::new(false)),
+                tx,
+            );
+            cfg.terminal = None;
+            let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let prompts_ref = prompts.clone();
+            execute(
+                cfg,
+                move |_kind, job, link| {
+                    prompts_ref.lock().unwrap().push(job.prompt.clone());
+                    let reply = if job.prompt.contains("Write a short plan") {
+                        "Plan: ok"
+                    } else if job.prompt.contains("Review this plan") {
+                        "ok\nCHECK: none"
+                    } else if job.prompt.contains("Check the real files") {
+                        "ok\nVERDICT: PASS"
+                    } else if job.prompt.contains("does it do the job for Eng.Awni") {
+                        "YES: done"
+                    } else {
+                        "built"
+                    };
+                    link.send(Event::Say(reply.into()));
+                    link.send(Event::Done(None));
+                },
+                |_, _, _| (Some(true), String::new()),
+                |_, _, _| Ok(()),
+            );
+            let done = drain_events(&rx).into_iter().any(|e| matches!(e, RoomEvent::Finished { .. }));
+            assert!(done);
+            prompts.lock().unwrap().clone()
+        };
+
+        // Run 1 saves to .zwake/chats/1/learn.json (default team picks sara on gemini)
+        run_once("fix the login button");
+        let slot_one = room.join(".zwake/chats/1");
+        let after_one = learn::load(&slot_one);
+        let stats = after_one.stats_for("gemini", JobType::Build).unwrap();
+        assert_eq!((stats.passed, stats.failed, stats.repairs), (1, 0, 0));
+
+        // Seed up to MIN_RUNS with a proven tip and verify Run 2 reads it back from disk
+        let mut seeded = after_one;
+        seeded.record(&learn::RunOutcome {
+            model: "gemini".into(),
+            job_type: JobType::Build,
+            passed: true,
+            repairs: 1,
+            active_tips: vec![],
+            repair_tip: Some(learn::Tip::SmallerSteps),
+        });
+        seeded.record(&learn::RunOutcome {
+            model: "gemini".into(),
+            job_type: JobType::Build,
+            passed: true,
+            repairs: 0,
+            active_tips: vec![],
+            repair_tip: None,
+        });
+        learn::save(&slot_one, &seeded).unwrap();
+
+        let prompts_two = run_once("fix the footer alignment");
+        assert!(prompts_two.iter().any(|p| p.contains(learn::Tip::SmallerSteps.text())));
+        let after_two = learn::load(&slot_one);
+        assert_eq!(after_two.model_runs("gemini"), learn::MIN_RUNS + 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_job_that_was_not_checked_is_never_confirmed() {
         let (confirmed, summary, repairs) = job_with_check("NONE: only notes changed", "PASS: unused");
         assert!(!confirmed && summary.starts_with("NOT CHECKED: only notes changed") && repairs == 0, "{summary}");
@@ -952,7 +1059,7 @@ shot a
         let var = |name: &str| std::env::var(name).unwrap();
         let (room, out) = (PathBuf::from(var("ZWAKE_CHECK_ROOM")), PathBuf::from(var("ZWAKE_CHECK_OUT")));
         let (goal, stop) = (var("ZWAKE_CHECK_GOAL"), Stopper::default());
-        let terminal = rema::find_app_exe(&room.join("dist/x.exe"), "Azaro Terminal").unwrap();
+        let terminal = desk::find_app_exe(&room.join("dist/x.exe"), "Azaro Terminal").unwrap();
         let mut session = None;
         let job = final_check::Job { goal: &goal, summary: &goal, room: &room, folder: &out, since: SystemTime::UNIX_EPOCH, last_failure: "" };
         let verdict = final_check::run(

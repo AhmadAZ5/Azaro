@@ -25,10 +25,11 @@ Built 3 Dec 2026. Everything lives where the project and the app are, never forc
 
 ```
 <project>/.zwake/        made on first run, ignores itself in git
-  settings.json  rules.md  skills/
+  settings.json  groups.json  rules.md  skills/
+  chats/<n>/     lock, meta.json, team.json, groups.json, limiter.json, learn.json, <name>/memory.json
   global/chat.md
-  claude/  gemini/  codex/      chat.md (private), memory.json
-<app>/azaro-zwake-data/  options.json  limiter.json  seen.txt
+  claude/  gemini/  codex/      chat.md (private)
+<app>/azaro-zwake-data/  options.json  seen.txt
 <app>/azaro-zwake-data/shared/  rules.md  vocab.md  skills/   every project
 ```
 
@@ -89,6 +90,7 @@ Proposed, not approved yet: before starting, each AI repeats its task in one lin
 3- risky commands ask in both modes
 4- `/metrics` draws tokens, time, peak RAM, his messages, approvals and build results
 5- open: the same 3 small jobs in plain Claude Code and in Zwake, side by side, before claiming Zwake saves anything
+6- rubric and score check visible results, not only absence of errors: each requested item becomes a rubric line that must exist or show output, check commands must print proof (empty output or zero tests is unproven), Score compares the original ask against the result and flags missing items or unrequested extras, and repairs name the missed ask and say what was fixed
 
 ## 5b. Talk, hiring and tokens (4 Dec 2026)
 
@@ -97,20 +99,21 @@ Proposed, not approved yet: before starting, each AI repeats its task in one lin
 3- hiring names provider, model, job and reason
 4- the cheaper program builds and reports, Claude judges on low effort, repairs after two failures
 6- shared skills (`icm-architect`, `ponytail`, `prompt-master`, `i-have-adhd`, `unslop`, `copywriting`, `brag-slim`, `brag`, `mem-search`, `understand`) are tuned for Zwake and Azaro, seeded from `skills/` next to the app without overwriting user-edited skills or `rules.md`, and loaded only on demand; `mem-search` reads `STATUS.md` and `MEMORY.md` first before doing a three-step light search across archived logs, and `understand` maps layers and guided tours into `docs/` or standalone `docs/visuals/` HTML without external plugins
-7- `/main` and `zwake main` launch the standalone `Azaro Zwake Main` app (`Apps/Azaro Zwake Main`, sharing `azaro-zwake-data/main/` with no project folder required; `--tui` or `/main tui` keeps the terminal desk fallback) with Rema chat (plus optional `Azaro Rema` UI launch when installed), day and week planner, month calendar and ICS feeds, 4-state task list, reminders, focus timer, study tracker, room delegation, and `DropPoint` file dropping
+7- `/main` and `zwake main` launch the standalone `Azaro Zwake Main` app (`Apps/Azaro Zwake Main`, sharing `azaro-zwake-data/main/` with no project folder required; `--tui` or `/main tui` keeps the terminal desk fallback) with chat, day and week planner, month calendar and ICS feeds, 4-state task list, reminders, focus timer, study tracker, room delegation, and `DropPoint` file dropping
 
 ## 5c. Saving tokens (5 Dec 2026)
 
 1- `/limiter`: a daily Claude limit in points of the weekly allowance, starts at 15, counted from the first reading of the local day, shared by all projects
-2- at the limit no new Claude turn or judge call starts, Gemini works, autopilot waits for `go`
+2- at the limit no new Claude turn or Claude judge call starts, Gemini works, autopilot waits for `go`
 3- `/compact` swaps a long conversation for a summary, suggested once past 100 thousand tokens a message
 4- `/settings` switch, off by default: opus and default Claude run on sonnet
 5- the test command's passing and progress lines are not sent back to the AIs
+6- task filter (`pick.rs`): every ordinary task in global and `/main` passes one shared gate (skipping bare `go`, slash commands and room-question answers). Rules run free first; `opus` is hard-gated to explicit security, architecture or big refactor rules; unsure tasks run one 4s-timeout `haiku` call (counted by `/limiter`, falling back to `sonnet` on failure or limit without blocking); team picks reuse `group::proposal`; Zwake prints one plain line of who got it and why, with `/pick` to override
 
 ## 5d. Final check (8 Dec 2026)
 
 1- after the head confirms a background room job, the real app is built, driven in Azaro Terminal script mode and photographed
-2- pass: Rema gets the note and screenshot paths. Fail: back to the team, same repair limit. Cannot be checked: reported as not checked, never done
+2- pass: the desk gets the note and screenshot paths. Fail: back to the team, same repair limit. Cannot be checked: reported as not checked, never done
 3- the app under test is a fresh copy in its own folder, signed out of GitHub
 4- rooms open in Azaro Terminal, background programs get no window, gaps go in each app's `docs/Missing features.md`
 
@@ -170,8 +173,14 @@ Checked from each program's help text on 3 Dec 2026, not yet run
    Not built: members working at the same time, claimed files, `/push`, Codex
 6. v4: visual view for beginners (files light up, each step in plain words), useful for TripleA
 7. Built 7 Dec 2026: isolated git worktrees (`/worktree`, auto-created per group when git has commits), `/diff` review overlay with shared checkout guard, in-progress merge refusal, and one-step local commit / PR prep, plus `/remote` token-protected phone/browser bridge (off by default, `127.0.0.1` only for `/remote on`, plain HTTP on `/remote lan` so use only on a trusted network or Tailscale; per-question Allow/Deny ids, busy rejection, confirm + diff fingerprint guard on phone merge/discard). Adapted under MIT from T3 Code, see `docs/t3code-license.txt`; Phase 2 desktop workspace handoff recorded in Azaro Code's PRD
-8. Built 8 Dec 2026: Rema chief-of-staff room delegation in `/main` (`RUN: room => goal`): Rema stays strictly a delegator in `/main` and spawns a headless background room runner inside the target room folder (asking Eng.Awni in `/main` before trusting untrusted folders, resuming `last` members or initializing a default team), enables autopilot and Rema-only allow permissions for non-risky reads/edits/builds/tests while pausing in `/main` for risky actions (`guard::risky`, `guard::loosens`) or `NEED ENG.AWNI` product choices, asks only the room head whether it does the job for Eng.Awni, and wakes Rema to update `desk.json` and report back (stopping cleanly on `Esc`, `/kill`, or Zwake exit)
-9. Built 8 Dec 2026: `Azaro Zwake Main` standalone desktop operations app (`Apps/Azaro Zwake Main/dist/Azaro Zwake Main.exe`), with Operations Compass pixel icon (`brand/logo/apps/zwake-main`), Pixel Splash confetti intro over an ocean gradient with time-of-day briefing, optional live animated `Azaro Rema` portrait beside chat when `Azaro Rema` is installed (chat-only otherwise), quick-action chips, day and week plans with progress bar, study space, focus timer, 4-state tasks, reminders, room delegation, DropPoint drag-and-drop, and slots for Azaroify and remote control later
+8. Built 8 Dec 2026: room delegation in `/main` (`RUN: room => goal`): the desk stays strictly a delegator and spawns a headless background room runner inside the target room folder (asking Eng.Awni in `/main` before trusting untrusted folders, resuming `last` members or initializing a default team), enables autopilot and desk-only allow permissions for non-risky reads/edits/builds/tests while pausing in `/main` for risky actions (`guard::risky`, `guard::loosens`) or `NEED ENG.AWNI` product choices, asks only the room head whether it does the job for Eng.Awni, and updates `desk.json` and reports back (stopping cleanly on `Esc`, `/kill`, or Zwake exit)
+9. Built 8 Dec 2026: `Azaro Zwake Main` standalone desktop operations app (`Apps/Azaro Zwake Main/dist/Azaro Zwake Main.exe`), with Operations Compass pixel icon (`brand/logo/apps/zwake-main`), Pixel Splash confetti intro over an ocean gradient with time-of-day briefing, chat, quick-action chips, day and week plans with progress bar, study space, focus timer, 4-state tasks, reminders, room delegation, DropPoint drag-and-drop, and slots for Azaroify and remote control later
+10. Built 10 Dec 2026: phone page redone for `/remote` (Zwake colours and icon, 44px buttons, redraws only what changed, home screen icon and manifest, which are the only things served without the token). Fixed the "bad request" error: each connection has its own thread (16 at most, 5 seconds to send a request) and silent ones close without a reply. Pairing lasts until Zwake restarts. No service worker or HTTPS, so Android usually keeps the browser bar
+11. Built 13 Dec 2026: `/allow` works for any right hand (Claude, Gemini through `agy`, or gateway models); Gemini's judge runs one-shot without tools or a resumed session and is not blocked by the daily Claude limit
+12. Built 13 Dec 2026: `/quick sara` and `/quick z` bring in Z and Sara, promote Sara or Z as right hand, and turn `/allow` on (plain `/quick` still leaves `/allow` off)
+13. Built 16 Dec 2026: task filter (`src/pick.rs`, `/pick` override) gating global and `/main` with zero-cost rules first, hard-gated `opus`, short-timeout `haiku` fallback only when unsure, `group::proposal` reuse for teams, and a one-line plain pick note
+14. Built 16 Dec 2026: per-model learning (`src/learn.rs`) saving pass/fail, repair counts, and job type (`quick`, `build`, `team`, `complex`, reusing `pick::rules`) atomically in `learn.json`, with pure lookups in `pipeline.rs`, caller load/save in `app.rs` and `room_run.rs`, a minimum 3-run threshold before changing defaults, and a capped (3 notes, 120 chars) fixed menu of prompt tips dropped after 3 non-helping runs
+15. Built 16 Dec 2026: chat numbering and multi-window isolation (`store.rs`, `chat.rs`, `app.rs`, `hq.rs`, `main.rs`, `complete.rs`, `room_run.rs`): each window claims the lowest free `Chat N` slot under `.zwake/chats/<n>/` with an OS file lock plus PID/heartbeat staleness check (reclaiming crashed locks and cleaning unheld slots after 30 days). Per-chat memory, seen markers, limits, learning, and team/group entries stay in `chats/<n>/` (new chats copy Chat 1's team without sessions, and shared `settings.json`/`groups.json` use load-merge-write under lock). Global lines carry `- Chat N, Name: ... OVERR` tags (old untagged lines stay visible to every chat; AIs answer only their own chat number). `/resume` offers saved slots and falls back to a free number without sharing sessions when the target is open; `/new` wipes only its own slot while keeping `Chat N`; window title and pane show `Chat N` and screen text never says `session`
 
 ## 8a. Setup modes and study (8 Dec 2026)
 

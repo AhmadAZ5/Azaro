@@ -9,8 +9,8 @@ const SECTIONS: [(&str, &[Entry]); 8] = [
         &[
             ("", "", "Zwake opens empty"),
             ("/add", "name [model]", "new teammate, or one you had here back with their memory"),
-            ("/quick", "", "Z on Sonnet 5.5 as right hand ♛ and sara on Gemini"),
-            ("/resume", "", "the team from last time, their groups and the old chat"),
+            ("/quick", "[sara|z]", "Z on Sonnet 5.5 as right hand ♛ and sara on Gemini; /quick sara or /quick z makes them right hand with /allow on"),
+            ("/resume", "[chat]", "the team from last time, or pick Chat N"),
             ("/remove", "name", "take one off"),
             ("/model", "[name] [model]", "change a model"),
             ("/mute", "name", "again undoes"),
@@ -35,6 +35,7 @@ const SECTIONS: [(&str, &[Entry]); 8] = [
         &[
             ("", "", "autopilot: after go they review the plan, write a rubric, build, test and repair on their own"),
             ("/plan", "job", "a written plan in docs/plans, then waits for go"),
+            ("/pick", "[free|haiku|sonnet|opus|team|auto] [task]", "override the task filter for the last or next task"),
             ("/compare", "question", "each answers alone, then the answers side by side"),
         ],
     ),
@@ -73,13 +74,13 @@ const SECTIONS: [(&str, &[Entry]); 8] = [
             ("/metrics", "", "charts of tokens, time, RAM and builds"),
             ("/new", "", "fresh memory for this chat"),
             ("/main", "", "open or leave the main office desk"),
-            ("/rema", "", "open or wake the Azaro Rema desktop window"),
             ("/drop", "path", "copy a file into DropPoint and use it"),
             ("/task", "add|state|note|del", "manage tasks on the main desk"),
             ("/remind", "toggle|add|done", "show, hide or update reminders"),
             ("/timer", "[mins|pause|reset]", "focus timer on the main desk"),
             ("/cal", "add|sync|list|clear", "read-only Outlook and Google calendar feeds"),
             ("/open", "room", "open a mapped room in Zwake"),
+            ("/terminal", "[command]", "open Azaro Terminal here (or default shell if missing)"),
             ("/remote", "[on|lan|off|rotate|status]", "watch and approve from your phone or browser"),
             ("/help", "", "this list"),
             ("/stop", "", "close Zwake"),
@@ -191,6 +192,8 @@ pub fn suggest(input: &str, names: &Names) -> Vec<Suggestion> {
         ("/worktree", 1) => fixed(&["new", "list", "use", "merge", "discard", "off"], "isolated git copy"),
         ("/diff", 1) => fixed(&["pr"], "prepare a commit or PR"),
         ("/remote", 1) => fixed(&["on", "lan", "off", "rotate", "status"], "phone and browser bridge"),
+        ("/quick", 1) => fixed(&["sara", "z"], "right hand ♛ with /allow on"),
+        ("/pick", 1) => fixed(&["haiku", "sonnet", "opus", "team", "auto"], "override task filter"),
         _ => Vec::new(),
     }
 }
@@ -230,9 +233,14 @@ mod tests {
         assert!(words("hello there").is_empty() && words("").is_empty());
         assert_eq!((ghost("/add "), ghost("/help")), (Some("name [model]"), None));
         assert!(help().contains("/allow") && help().contains("/compare question"));
+        assert!(help().contains("/quick sara") && help().contains("/quick z"));
+        assert!(suggest("/quick", &names).iter().any(|s| s.word == "/quick" && s.hint.contains("/quick sara") && s.hint.contains("/quick z")));
+        assert_eq!(words("/quick "), ["sara", "z"]);
         assert!(words("/worktree ").contains(&"merge".to_string()));
         assert!(words("/remote ").contains(&"lan".to_string()));
         assert_eq!(words("/diff "), ["pr"]);
+        assert!(words("/pick ").contains(&"opus".to_string()));
+        assert!(help().contains("/pick"));
         assert_eq!((words("/setup stu"), words("/setup game pu"), words("/stu")), (vec!["studying".to_string()], vec!["public".to_string()], vec!["/study".to_string()]));
     }
 }

@@ -1,9 +1,8 @@
 // Pure operations-room state for Azaro Zwake Main, independent of the window loop so everything is unit-testable.
 
 use crate::platform;
-use crate::rema_view::{RemaAnim, RemaAssets, WardrobeLook};
+use azaro_zwake::desk::{self, CalEvent, Desk, PlanItem, ReminderItem, RoomItem, StudyItem, TaskItem, TaskState, Timer, WeekGoal};
 use azaro_zwake::link::{Event, Job, Link, Msg, RoomEvent, Stopper};
-use azaro_zwake::rema::{self, CalEvent, Desk, PlanItem, ReminderItem, RoomItem, StudyItem, TaskItem, TaskState, Timer, WeekGoal};
 use azaro_zwake::room_run::{self, RoomJobConfig};
 use azaro_zwake::store::Store;
 use azaro_zwake::team::Kind;
@@ -42,7 +41,7 @@ impl BoardTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MsgRole {
     You,
-    Rema,
+    Desk,
     System,
 }
 
@@ -113,7 +112,7 @@ pub struct ActiveRoomJob {
     pub cancel: Arc<AtomicBool>,
 }
 
-pub struct RemaTurn {
+pub struct DeskTurn {
     pub stop: Stopper,
     pub cancel: Arc<AtomicBool>,
     pub draft: String,
@@ -122,13 +121,13 @@ pub struct RemaTurn {
 
 pub enum AppMsg {
     Zwake(Msg),
-    RemaTurnChunk(String),
-    RemaTurnTool(String),
-    RemaTurnDone { reply: Result<String, String>, provider: String },
+    DeskTurnChunk(String),
+    DeskTurnTool(String),
+    DeskTurnDone { reply: Result<String, String>, provider: String },
     CalSynced(Result<Vec<CalEvent>, String>),
 }
 
-/// Resolves the shared `azaro-zwake-data` directory so Main shares state with Zwake and Rema.
+/// Resolves the shared `azaro-zwake-data` directory so Main shares state with Zwake.
 pub fn resolve_data_folder() -> std::io::Result<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         for candidate in [
@@ -222,18 +221,14 @@ pub struct MainState {
     pub board_scroll: usize,
     pub input: String,
     pub draft: Option<InlineDraft>,
-    pub rema_turn: Option<RemaTurn>,
+    pub desk_turn: Option<DeskTurn>,
     pub room_jobs: Vec<ActiveRoomJob>,
     pub next_job_id: u64,
     pub gate: Option<PendingGate>,
     pub cal_syncing: bool,
     pub status_line: String,
-    pub rema_exe: Option<PathBuf>,
     pub azaroify_exe: Option<PathBuf>,
     pub intro: IntroState,
-    pub rema_assets: RemaAssets,
-    pub rema_look: WardrobeLook,
-    pub rema_anim: RemaAnim,
     pub tx: Sender<AppMsg>,
     pub rx: Receiver<AppMsg>,
     pub offline: bool,
@@ -243,19 +238,17 @@ pub struct MainState {
 impl MainState {
     pub fn open(wake_cb: Arc<dyn Fn() + Send + Sync>) -> Self {
         let data_dir = resolve_data_folder().unwrap_or_else(|_| PathBuf::from("azaro-zwake-data"));
-        let workspace = rema::main_workspace(&data_dir);
+        let workspace = desk::main_workspace(&data_dir);
         let store = Store::open(&workspace, &data_dir).ok();
         let exe = std::env::current_exe().unwrap_or_default();
-        let rema_exe = rema::find_rema_exe(&exe);
-        let azaroify_exe = rema::find_app_exe(&exe, "Azaroify");
-        Self::with_paths(data_dir, workspace, store, rema_exe, azaroify_exe, false, wake_cb)
+        let azaroify_exe = desk::find_app_exe(&exe, "Azaroify");
+        Self::with_paths(data_dir, workspace, store, azaroify_exe, false, wake_cb)
     }
 
     pub fn with_paths(
         data_dir: PathBuf,
         workspace: PathBuf,
         store: Option<Store>,
-        rema_exe: Option<PathBuf>,
         azaroify_exe: Option<PathBuf>,
         offline: bool,
         wake_cb: Arc<dyn Fn() + Send + Sync>,
@@ -263,21 +256,16 @@ impl MainState {
         let main_dir = data_dir.join("main");
         let _ = fs::create_dir_all(&main_dir);
         let _ = fs::create_dir_all(workspace.join("DropPoint"));
-        let desk = Desk::load(&main_dir);
-        let rema_assets = RemaAssets::load_if_installed(rema_exe.as_deref(), &main_dir);
-        let rema_look = WardrobeLook::load(&main_dir);
-        let desk_mtime = fs::metadata(main_dir.join("desk.json")).and_then(|m| m.modified()).ok();
-        let mut rema_anim = RemaAnim::default();
-        rema_anim.desk_mtime = desk_mtime;
-        let (y, m, _) = rema::today_parts();
-        let selected_date = rema::today_ymd();
+        let desk_data = Desk::load(&main_dir);
+        let (y, m, _) = desk::today_parts();
+        let selected_date = desk::today_ymd();
         let (tx, rx) = channel();
         let mut s = Self {
             data_dir,
             main_dir,
             workspace,
             store,
-            desk,
+            desk: desk_data,
             timer: Timer::default(),
             tab: BoardTab::Today,
             selected_date,
@@ -288,18 +276,14 @@ impl MainState {
             board_scroll: 0,
             input: String::new(),
             draft: None,
-            rema_turn: None,
+            desk_turn: None,
             room_jobs: Vec::new(),
             next_job_id: 1,
             gate: None,
             cal_syncing: false,
             status_line: "Ready".into(),
-            rema_exe,
             azaroify_exe,
             intro: IntroState::new(),
-            rema_assets,
-            rema_look,
-            rema_anim,
             tx,
             rx,
             offline,
@@ -308,8 +292,8 @@ impl MainState {
         s.load_chat();
         if s.chat.is_empty() {
             s.chat.push(ChatMsg {
-                role: MsgRole::Rema,
-                sender: "Rema".into(),
+                role: MsgRole::Desk,
+                sender: "Desk".into(),
                 text: "Welcome to Zwake Main. Tell me what you want to plan, study, or delegate to a room.".into(),
             });
         }
@@ -333,13 +317,13 @@ impl MainState {
         for item in &items[start..] {
             let role = match item["role"].as_str().unwrap_or("") {
                 "you" => MsgRole::You,
-                "rema" => MsgRole::Rema,
+                "desk" => MsgRole::Desk,
                 _ => MsgRole::System,
             };
             let Some(text) = item["text"].as_str() else { continue };
             let sender = item["sender"].as_str().unwrap_or(match role {
                 MsgRole::You => "You",
-                MsgRole::Rema => "Rema",
+                MsgRole::Desk => "Desk",
                 MsgRole::System => "Desk",
             });
             self.chat.push(ChatMsg { role, sender: sender.into(), text: text.into() });
@@ -353,7 +337,7 @@ impl MainState {
             .map(|m| {
                 let role = match m.role {
                     MsgRole::You => "you",
-                    MsgRole::Rema => "rema",
+                    MsgRole::Desk => "desk",
                     MsgRole::System => "system",
                 };
                 json!({"role": role, "sender": m.sender, "text": m.text})
@@ -394,12 +378,8 @@ impl MainState {
         self.selected_date = format!("{:04}-{:02}-{:02}", self.cal_year, self.cal_month, day);
     }
 
-    pub fn show_rema_panel(&self) -> bool {
-        self.rema_exe.is_some() && self.rema_assets.has_layers()
-    }
-
     pub fn today_plan_counts(&self) -> (usize, usize) {
-        let today = rema::today_ymd();
+        let today = desk::today_ymd();
         let mut total = 0usize;
         let mut remaining = 0usize;
         for p in &self.desk.plans {
@@ -415,25 +395,6 @@ impl MainState {
 
     pub fn open_task_count(&self) -> usize {
         self.desk.tasks.iter().filter(|t| matches!(t.state, TaskState::Empty | TaskState::Half)).count()
-    }
-
-    pub fn tick_rema_anim(&mut self, dt: f32) -> bool {
-        if !self.show_rema_panel() {
-            return false;
-        }
-        let is_thinking = self.rema_turn.as_ref().is_some_and(|t| t.draft.trim().is_empty());
-        let is_talking = self.rema_turn.as_ref().is_some_and(|t| !t.draft.trim().is_empty());
-        let needs_you = self.gate.is_some();
-        self.rema_anim.tick(dt, is_thinking, is_talking, needs_you);
-        if self.rema_anim.poll_accum >= 1.0 {
-            self.rema_anim.poll_accum = 0.0;
-            let mtime = fs::metadata(self.main_dir.join("desk.json")).and_then(|m| m.modified()).ok();
-            if mtime != self.rema_anim.desk_mtime {
-                self.rema_anim.desk_mtime = mtime;
-                self.rema_look = WardrobeLook::load(&self.main_dir);
-            }
-        }
-        true
     }
 
     pub fn tick_timer(&mut self) -> bool {
@@ -598,7 +559,7 @@ impl MainState {
                 }
             }
             InlineKind::CalUrl => {
-                if rema::valid_ics_url(&raw) && !self.desk.cal_urls.iter().any(|u| u == &raw) {
+                if desk::valid_ics_url(&raw) && !self.desk.cal_urls.iter().any(|u| u == &raw) {
                     self.desk.cal_urls.push(raw);
                     self.save_desk();
                     self.sync_calendars();
@@ -627,7 +588,7 @@ impl MainState {
     }
 
     pub fn drop_file(&mut self, path: &Path) {
-        match rema::copy_to_droppoint(&self.workspace, path) {
+        match desk::copy_to_droppoint(&self.workspace, path) {
             Ok(dest) => {
                 let name = dest.file_name().and_then(|s| s.to_str()).unwrap_or("file");
                 self.status_line = format!("Dropped {name}");
@@ -654,7 +615,7 @@ impl MainState {
         let tx = self.tx.clone();
         let wake = self.wake_cb.clone();
         thread::spawn(move || {
-            let res = rema::sync_feeds(&urls);
+            let res = desk::sync_feeds(&urls);
             let _ = tx.send(AppMsg::CalSynced(res));
             wake();
         });
@@ -666,18 +627,9 @@ impl MainState {
             self.status_line = format!("Would open {}", room.name);
             return;
         }
-        match rema::launch_room(Path::new(&room.path)) {
-            Ok(()) => self.status_line = format!("Opened {} in Azaro Terminal", room.name),
-            Err(e) => self.status_line = e,
-        }
-    }
-
-    pub fn open_or_wake_rema_ui(&mut self) {
-        if self.rema_exe.is_none() {
-            return;
-        }
-        match rema::launch_or_wake_rema() {
-            Ok(msg) => self.status_line = msg,
+        match desk::launch_room(Path::new(&room.path)) {
+            Ok(desk::TerminalLaunch::AzaroTerminal) => self.status_line = format!("Opened {} in Azaro Terminal", room.name),
+            Ok(desk::TerminalLaunch::DefaultShell) => self.status_line = format!("Opened {} in default shell", room.name),
             Err(e) => self.status_line = e,
         }
     }
@@ -708,7 +660,7 @@ impl MainState {
                 return;
             }
         }
-        self.send_to_rema(&text);
+        self.send_to_desk(&text);
     }
 
     fn handle_slash(&mut self, rest: &str) -> bool {
@@ -736,7 +688,7 @@ impl MainState {
                 true
             }
             "drop" if !arg.is_empty() => {
-                for p in rema::detect_dropped_files(arg) {
+                for p in desk::detect_dropped_files(arg) {
                     self.drop_file(&p);
                 }
                 true
@@ -763,10 +715,10 @@ impl MainState {
     }
 
     pub fn stop_active(&mut self) {
-        if let Some(turn) = self.rema_turn.take() {
+        if let Some(turn) = self.desk_turn.take() {
             turn.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             turn.stop.stop();
-            self.status_line = "Stopped Rema".into();
+            self.status_line = "Stopped Desk".into();
             self.push_chat(MsgRole::System, "Desk", "Stopped active turn.");
         }
         if let Some(gate) = self.gate.take() {
@@ -785,18 +737,18 @@ impl MainState {
         }
     }
 
-    pub fn send_to_rema(&mut self, user_text: &str) {
-        if self.rema_turn.is_some() {
-            self.status_line = "Rema is still answering (Esc stops)".into();
+    pub fn send_to_desk(&mut self, user_text: &str) {
+        if self.desk_turn.is_some() {
+            self.status_line = "Desk is still answering (Esc stops)".into();
             return;
         }
         self.push_chat(MsgRole::You, "You", user_text);
-        self.launch_rema_prompt(user_text.to_string(), false);
+        self.launch_desk_prompt(user_text.to_string(), false);
     }
 
-    fn launch_rema_prompt(&mut self, user_prompt: String, is_wake: bool) {
-        let today = rema::today_ymd();
-        let brief = rema::briefing(&self.desk, &self.workspace, &today);
+    fn launch_desk_prompt(&mut self, user_prompt: String, is_wake: bool) {
+        let today = desk::today_ymd();
+        let brief = desk::briefing(&self.desk, &self.workspace, &today);
         let history: String = self
             .chat
             .iter()
@@ -815,20 +767,19 @@ impl MainState {
         };
         let stop = Stopper::default();
         let cancel = Arc::new(AtomicBool::new(false));
-        self.rema_turn = Some(RemaTurn {
+        self.desk_turn = Some(DeskTurn {
             stop: stop.clone(),
             cancel: cancel.clone(),
             draft: String::new(),
             activity: "Thinking...".into(),
         });
-        self.status_line = "Rema is working...".into();
-        rema::write_status(&self.main_dir, "working", "rema", "Rema is thinking");
+        self.status_line = "Working...".into();
 
         if self.offline {
             return;
         }
         let route = match &self.store {
-            Some(st) => rema::rema_route(st),
+            Some(st) => desk::desk_route(st),
             None => vec![(Kind::Gemini, None, "gemini")],
         };
         let tx = self.tx.clone();
@@ -839,7 +790,7 @@ impl MainState {
             let mut last_err = String::from("No provider succeeded");
             for (kind, model, label) in route {
                 let (ltx, lrx) = channel();
-                let link = Link { who: "rema".into(), tx: ltx };
+                let link = Link { who: "desk".into(), tx: ltx };
                 let job = Job {
                     prompt: full_prompt.clone(),
                     model,
@@ -863,16 +814,16 @@ impl MainState {
                                 reply.push('\n');
                             }
                             reply.push_str(&s);
-                            let _ = tx.send(AppMsg::RemaTurnChunk(format!("\n{s}")));
+                            let _ = tx.send(AppMsg::DeskTurnChunk(format!("\n{s}")));
                             wake();
                         }
                         Event::Chunk(c) => {
                             reply.push_str(&c);
-                            let _ = tx.send(AppMsg::RemaTurnChunk(c));
+                            let _ = tx.send(AppMsg::DeskTurnChunk(c));
                             wake();
                         }
                         Event::Tool { label: t, .. } => {
-                            let _ = tx.send(AppMsg::RemaTurnTool(hq::short(&t)));
+                            let _ = tx.send(AppMsg::DeskTurnTool(hq::short(&t)));
                             wake();
                         }
                         Event::Ask { looks, reply: answer, .. } => {
@@ -893,7 +844,7 @@ impl MainState {
                 }
                 match handle.join() {
                     Ok(Ok(())) if err_note.is_none() && !reply.trim().is_empty() => {
-                        let _ = tx.send(AppMsg::RemaTurnDone { reply: Ok(reply), provider: label.into() });
+                        let _ = tx.send(AppMsg::DeskTurnDone { reply: Ok(reply), provider: label.into() });
                         wake();
                         return;
                     }
@@ -905,7 +856,7 @@ impl MainState {
                     break;
                 }
             }
-            let _ = tx.send(AppMsg::RemaTurnDone { reply: Err(last_err), provider: "none".into() });
+            let _ = tx.send(AppMsg::DeskTurnDone { reply: Err(last_err), provider: "none".into() });
             wake();
         });
     }
@@ -942,7 +893,7 @@ impl MainState {
         let cancel = Arc::new(AtomicBool::new(false));
         if !self.offline {
             let (ztx, zrx) = channel();
-            let mut cfg = RoomJobConfig::from_rema(id, room.name.clone(), room_path, self.data_dir.clone(), goal.to_string(), stop.clone(), cancel.clone(), ztx);
+            let mut cfg = RoomJobConfig::from_main(id, room.name.clone(), room_path, self.data_dir.clone(), goal.to_string(), stop.clone(), cancel.clone(), ztx);
             cfg.checks = self.workspace.join("checks");
             room_run::spawn(cfg);
             let tx = self.tx.clone();
@@ -971,26 +922,26 @@ impl MainState {
         while let Ok(msg) = self.rx.try_recv() {
             changed = true;
             match msg {
-                AppMsg::RemaTurnChunk(c) => {
-                    if let Some(t) = self.rema_turn.as_mut() {
+                AppMsg::DeskTurnChunk(c) => {
+                    if let Some(t) = self.desk_turn.as_mut() {
                         t.draft.push_str(&c);
                     }
                 }
-                AppMsg::RemaTurnTool(tool) => {
-                    if let Some(t) = self.rema_turn.as_mut() {
+                AppMsg::DeskTurnTool(tool) => {
+                    if let Some(t) = self.desk_turn.as_mut() {
                         t.activity = tool;
                     }
                 }
-                AppMsg::RemaTurnDone { reply, provider } => {
-                    self.rema_turn = None;
+                AppMsg::DeskTurnDone { reply, provider } => {
+                    self.desk_turn = None;
                     match reply {
                         Ok(raw) => {
-                            let outcome = rema::apply_reply(&raw, &mut self.desk, &self.workspace);
+                            let outcome = desk::apply_reply(&raw, &mut self.desk, &self.workspace);
                             if outcome.changed {
                                 self.save_desk();
                             }
                             let plain = hq::plain(&raw);
-                            self.push_chat(MsgRole::Rema, "Rema", &plain);
+                            self.push_chat(MsgRole::Desk, "Desk", &plain);
                             for note in outcome.notes {
                                 self.push_chat(MsgRole::System, "Desk", &note);
                             }
@@ -1002,16 +953,11 @@ impl MainState {
                             for (room, goal) in outcome.run_jobs {
                                 self.start_room_run(&room, &goal);
                             }
-                            rema::write_status(&self.main_dir, "done", &provider, "Rema replied");
-                            self.rema_anim.on_reply_ok();
-                            self.rema_look = WardrobeLook::load(&self.main_dir);
                             self.status_line = format!("Ready ({provider})");
                         }
                         Err(err) => {
-                            rema::write_status(&self.main_dir, "failed", &provider, &err);
-                            self.rema_anim.on_reply_err();
-                            self.push_chat(MsgRole::System, "Rema", &format!("Could not finish: {err}"));
-                            self.status_line = "Rema error".into();
+                            self.push_chat(MsgRole::System, "Desk", &format!("Could not finish: {err}"));
+                            self.status_line = "Desk error".into();
                         }
                     }
                 }
@@ -1075,9 +1021,9 @@ impl MainState {
                     self.push_chat(MsgRole::System, &job.room_name, "Background run stopped.");
                     self.status_line = format!("{} stopped", job.room_name);
                 } else {
-                    let msg = rema::wake_prompt(&job.room_name, &job.goal, confirmed, &summary);
-                    if self.rema_turn.is_none() && !self.offline {
-                        self.launch_rema_prompt(msg, true);
+                    let msg = desk::wake_prompt(&job.room_name, &job.goal, confirmed, &summary);
+                    if self.desk_turn.is_none() && !self.offline {
+                        self.launch_desk_prompt(msg, true);
                     } else {
                         self.push_chat(MsgRole::System, &job.room_name, &summary);
                     }
@@ -1104,7 +1050,7 @@ mod tests {
         let root = scratch();
         let data = root.join("data");
         let ws = data.join("main").join("workspace");
-        let mut s = MainState::with_paths(data.clone(), ws.clone(), None, None, None, true, Arc::new(|| {}));
+        let mut s = MainState::with_paths(data.clone(), ws.clone(), None, None, true, Arc::new(|| {}));
 
         s.draft = Some(InlineDraft { kind: InlineKind::DayPlan, text: "18:00 | Submit Adalo Lab".into() });
         s.submit_draft();
@@ -1124,7 +1070,7 @@ mod tests {
         s.toggle_study(0);
         s.push_chat(MsgRole::You, "You", "plan my day");
 
-        let reloaded = MainState::with_paths(data, ws, None, None, None, true, Arc::new(|| {}));
+        let reloaded = MainState::with_paths(data, ws, None, None, true, Arc::new(|| {}));
         assert_eq!(reloaded.desk.plans.len(), 1);
         assert!(reloaded.desk.plans[0].done);
         assert_eq!(reloaded.desk.plans[0].slot, "18:00");
@@ -1146,7 +1092,7 @@ mod tests {
         let src_file = root.join("brief.txt");
         fs::write(&src_file, "specs").unwrap();
 
-        let mut s = MainState::with_paths(data, ws, None, None, None, true, Arc::new(|| {}));
+        let mut s = MainState::with_paths(data, ws, None, None, true, Arc::new(|| {}));
         s.drop_file(&src_file);
         assert_eq!(s.droppoint_files(), vec!["brief.txt"]);
 
@@ -1190,7 +1136,7 @@ mod tests {
         let root = scratch();
         let data = root.join("data");
         let ws = data.join("main").join("workspace");
-        let mut s = MainState::with_paths(data, ws, None, None, None, true, Arc::new(|| {}));
+        let mut s = MainState::with_paths(data, ws, None, None, true, Arc::new(|| {}));
         assert_eq!(s.today_plan_counts(), (0, 0));
 
         s.draft = Some(InlineDraft { kind: InlineKind::DayPlan, text: "09:00 | Morning review".into() });
@@ -1203,70 +1149,27 @@ mod tests {
     }
 
     #[test]
-    fn rema_panel_gating_and_mood_transitions() {
-        use crate::rema_view::{BodyKind, HairColor, HairStyle, OutfitKind, RemaMood};
-
+    fn desk_turn_updates_state_and_survives_reload() {
         let root = scratch();
         let data = root.join("data");
-        let main_dir = data.join("main");
-        let ws = main_dir.join("workspace");
-        let maeve_dir = main_dir.join("maeve");
-        fs::create_dir_all(&maeve_dir).unwrap();
+        let ws = data.join("main").join("workspace");
+        let mut s = MainState::with_paths(data, ws, None, None, true, Arc::new(|| {}));
 
-        // Create tiny valid 1x1 PNGs for head.png and body_clothed.png in main_dir/maeve
-        let mut pm = tiny_skia::Pixmap::new(1, 1).unwrap();
-        pm.data_mut().copy_from_slice(&[200, 120, 80, 255]);
-        let png = pm.encode_png().unwrap();
-        fs::write(maeve_dir.join("head.png"), &png).unwrap();
-        fs::write(maeve_dir.join("body_clothed.png"), &png).unwrap();
-        fs::write(
-            main_dir.join("desk.json"),
-            r#"{"outfit":{"body":"clothed","hair_style":"ponytail","hair_color":"raven","outfit":"turtleneck","coat":"trench"}}"#,
-        )
-        .unwrap();
-
-        // Even with maeve PNGs on disk, rema_exe = None must keep the Rema panel hidden
-        let without_exe = MainState::with_paths(data.clone(), ws.clone(), None, None, None, true, Arc::new(|| {}));
-        assert!(!without_exe.show_rema_panel());
-
-        // With rema_exe = Some and no layers anywhere, panel stays hidden
-        let empty_root = scratch();
-        let empty_data = empty_root.join("data");
-        let empty_ws = empty_data.join("main").join("workspace");
-        let fake_exe = empty_root.join("Azaro Rema").join("dist").join("Azaro Rema.exe");
-        let missing_art = MainState::with_paths(empty_data, empty_ws, None, Some(fake_exe), None, true, Arc::new(|| {}));
-        assert!(!missing_art.show_rema_panel());
-
-        // With rema_exe = Some and valid layers, panel is shown and loads saved wardrobe look
-        let installed_exe = root.join("Azaro Rema").join("dist").join("Azaro Rema.exe");
-        let mut with_exe = MainState::with_paths(data, ws, None, Some(installed_exe), None, true, Arc::new(|| {}));
-        assert!(with_exe.show_rema_panel());
-        assert_eq!(with_exe.rema_look.body, BodyKind::Clothed);
-        assert_eq!(with_exe.rema_look.hair_style, HairStyle::Ponytail);
-        assert_eq!(with_exe.rema_look.hair_color, HairColor::Raven);
-        assert_eq!(with_exe.rema_look.outfit, OutfitKind::Turtleneck);
-        assert!(with_exe.rema_look.hat);
-
-        // Mood state machine transitions
-        assert_eq!(with_exe.rema_anim.mood, RemaMood::Calm);
-        with_exe.rema_turn = Some(RemaTurn {
+        assert!(s.chat.iter().all(|m| !m.sender.to_ascii_lowercase().contains("rema")));
+        s.desk_turn = Some(DeskTurn {
             stop: Stopper::default(),
             cancel: Arc::new(AtomicBool::new(false)),
             draft: String::new(),
             activity: "thinking".into(),
         });
-        assert!(with_exe.tick_rema_anim(0.1));
-        assert_eq!(with_exe.rema_anim.mood, RemaMood::Thinking);
-        with_exe.rema_turn.as_mut().unwrap().draft = "Hello".into();
-        with_exe.tick_rema_anim(0.1);
-        assert_eq!(with_exe.rema_anim.mood, RemaMood::Talking);
+        s.tx.send(AppMsg::DeskTurnDone { reply: Ok("TASK add: Check build | ci".into()), provider: "test".into() }).unwrap();
+        s.drain_messages();
+        assert!(s.desk_turn.is_none());
+        assert_eq!(s.desk.tasks.len(), 1);
+        assert_eq!(s.status_line, "Ready (test)");
 
-        with_exe.tx.send(AppMsg::RemaTurnDone { reply: Ok("All good.".into()), provider: "test".into() }).unwrap();
-        with_exe.drain_messages();
-        assert_eq!(with_exe.rema_anim.mood, RemaMood::Happy);
-
-        with_exe.tx.send(AppMsg::RemaTurnDone { reply: Err("timeout".into()), provider: "test".into() }).unwrap();
-        with_exe.drain_messages();
-        assert_eq!(with_exe.rema_anim.mood, RemaMood::Worried);
+        s.tx.send(AppMsg::DeskTurnDone { reply: Err("timeout".into()), provider: "test".into() }).unwrap();
+        s.drain_messages();
+        assert_eq!(s.status_line, "Desk error");
     }
 }
