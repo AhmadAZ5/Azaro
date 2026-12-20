@@ -1,7 +1,7 @@
 // Clipboard, chime alert, and opening folders/apps on Windows and Linux.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[cfg(windows)]
 const CF_UNICODETEXT: usize = 13;
@@ -84,7 +84,7 @@ pub fn open_folder(path: &Path) {
         return;
     }
     #[cfg(windows)]
-    let _ = Command::new("explorer").arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let _ = azaro_zwake::link::new_hidden("explorer").arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     #[cfg(not(windows))]
-    let _ = Command::new("xdg-open").arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let _ = azaro_zwake::link::new_hidden("xdg-open").arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
 }

@@ -243,7 +243,7 @@ fn room_briefing(member: &Member, team: &[Member], store: &Store) -> String {
     let roster: Vec<String> = team.iter().filter(|m| able(m)).map(|m| format!("{} ({}, {})", display(&m.name), m.role(), m.model_label())).collect();
     format!(
         "You are {me}, working in Azaro Zwake. This is the global chat, other AIs read it too.\n{crown}{AUTOPILOT}{MEMORY_HOWTO}The team: {}.\n\
-         Eng.Awni uses slash commands (/plan, /save, /undo, /setup, /fullsecurity, /help); do not run them yourself.\n\
+         Eng.Awni uses slash commands (/plan, /save, /undo, /setup, /fullsecurity, /model name model, /pick free|haiku|sonnet|opus|team, /help); do not run them yourself. They are Zwake's own commands, never Claude Code commands, and Zwake is a multi AI chat, not a Claude Code wrapper.\n\
          Read AGENTS.md first if present. Never open or change another AI's folder inside .zwake.\n\
          Run and show things with Azaro apps (Azaro Terminal and the others), never open a cmd or PowerShell window. \
          When an Azaro app lacks something you need, add one line to {}\\<app>\\docs\\Missing features.md.\n\n{}",

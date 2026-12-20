@@ -26,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 const GLOBAL: &str = "global";
 
-/// What /quick brings in. The full id keeps Z on 5.5 when newer Sonnets come out
+/// What /quick brings in. Sonnet for the right hand that plans; workers on haiku
 const QUICK_MODEL: &str = "claude-sonnet-5-5";
 
 const TEAM_HOWTO: &str = "When a job needs more than you, propose the smallest team for the least tokens and time, say why, and end with one line:\n\
@@ -362,18 +362,18 @@ const CHECK_TIME: Duration = Duration::from_secs(900);
 
 /// Runs the check command in the project folder: did it pass, and the end of what it printed
 pub(crate) fn run_check(folder: &Path, command: &str, stop: &Stopper) -> (Option<bool>, String) {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     // brackets so the errors of every part are caught, not only of the last one
     #[cfg(windows)]
     let mut shell = {
-        let mut shell = Command::new("cmd");
+        let mut shell = link::new_hidden("cmd");
         // as written: Rust's own quoting is not how cmd reads a line
         std::os::windows::process::CommandExt::raw_arg(shell.args(["/D", "/S", "/C"]), format!("\"({command}) 2>&1\""));
         shell
     };
     #[cfg(not(windows))]
     let mut shell = {
-        let mut shell = Command::new("sh");
+        let mut shell = link::new_hidden("sh");
         shell.args(["-c", &format!("exec 2>&1
 {command}")]);
         shell
@@ -456,7 +456,7 @@ fn open_page(path: &Path) {
     }
     // explorer takes the path as it is, a shell would read & and friends inside it
     let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
-    let _ = std::process::Command::new(program).arg(path).spawn();
+    let _ = crate::link::new_hidden(program).arg(path).spawn();
 }
 
 impl App {
@@ -1007,7 +1007,7 @@ impl App {
         };
         let autopilot = if self.options.full_security { "" } else { AUTOPILOT };
         format!(
-            "You are {me}, working in Azaro Zwake. This is {place}.\n{crown}{autopilot}{MEMORY_HOWTO}{}\nEng.Awni uses slash commands (/plan, /save, /undo, /setup, /fullsecurity, /help); do not run them yourself.\nRead AGENTS.md first if present. Never open or change another AI's folder inside .zwake.\n\n{}",
+            "You are {me}, working in Azaro Zwake. This is {place}.\n{crown}{autopilot}{MEMORY_HOWTO}{}\nEng.Awni uses slash commands (/plan, /save, /undo, /setup, /fullsecurity, /model name model, /pick free|haiku|sonnet|opus|team, /help); do not run them yourself. They are Zwake's own commands, never Claude Code commands, and Zwake is a multi AI chat, not a Claude Code wrapper.\nRead AGENTS.md first if present. Never open or change another AI's folder inside .zwake.\n\n{}",
             self.team_line(),
             self.store.briefing()
         )
@@ -3021,7 +3021,6 @@ impl App {
         }
         match desk::launch_room(Path::new(&room.path)) {
             Ok(desk::TerminalLaunch::AzaroTerminal) => self.note(&format!("opened {} in a new Azaro Terminal window", room.name)),
-            Ok(desk::TerminalLaunch::DefaultShell) => self.note(&format!("opened {} in default shell (Azaro Terminal not installed)", room.name)),
             Err(e) => self.note(&e),
         }
     }
@@ -3033,7 +3032,6 @@ impl App {
         }
         match desk::launch_shell(&self.folder, (!cmd.trim().is_empty()).then_some(cmd)) {
             Ok(desk::TerminalLaunch::AzaroTerminal) => self.note("opened Azaro Terminal"),
-            Ok(desk::TerminalLaunch::DefaultShell) => self.note("opened default shell (Azaro Terminal not installed)"),
             Err(e) => self.note(&e),
         }
     }
@@ -6180,7 +6178,7 @@ CHECK: none");
     fn worktree_diff_and_remote_commands_work_end_to_end() {
         let root = scratch();
         let run = |args: &[&str]| {
-            std::process::Command::new("git").arg("-C").arg(&root).args(args).output().unwrap();
+            crate::link::new_hidden("git").arg("-C").arg(&root).args(args).output().unwrap();
         };
         run(&["init"]);
         run(&["config", "user.email", "test@azaro.dev"]);
@@ -6220,7 +6218,7 @@ CHECK: none");
     fn remote_guards_asks_busy_and_stale_diffs_end_to_end() {
         let root = scratch();
         let run = |args: &[&str]| {
-            std::process::Command::new("git").arg("-C").arg(&root).args(args).output().unwrap();
+            crate::link::new_hidden("git").arg("-C").arg(&root).args(args).output().unwrap();
         };
         run(&["init"]);
         run(&["config", "user.email", "test@azaro.dev"]);

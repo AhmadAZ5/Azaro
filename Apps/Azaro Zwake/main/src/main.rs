@@ -20,7 +20,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
-const FONT_PX: f32 = 14.0;
+const FONT_PX: f32 = 15.0;
 const TITLE: &str = "Azaro Zwake Main";
 
 #[derive(Debug)]
@@ -95,10 +95,17 @@ impl App {
             HitAction::SendInput => self.state.send_input(),
             HitAction::GateAllow => self.state.answer_gate_bool(true),
             HitAction::GateDeny => self.state.answer_gate_bool(false),
+            HitAction::ToggleMenu => self.state.menu_open = !self.state.menu_open,
+            HitAction::Noop => {}
+            HitAction::PlanYes => self.state.plan_answer(true),
+            HitAction::PlanNo => self.state.plan_answer(false),
+            HitAction::WelcomeDone => self.state.finish_welcome(),
             HitAction::SelectTab(tab) => {
                 self.state.tab = tab;
                 self.state.board_scroll = 0;
+                self.state.menu_open = true;
             }
+            HitAction::PickTheme(i) => self.state.pick_theme(i),
             HitAction::PrevMonth => self.state.prev_month(),
             HitAction::NextMonth => self.state.next_month(),
             HitAction::SelectDay(day) => self.state.select_day(day),
@@ -130,6 +137,13 @@ impl App {
     fn handle_key(&mut self, key: &winit::event::KeyEvent) {
         if self.state.intro.active() {
             if apply_intro_key(&mut self.state, &key.logical_key) {
+                self.redraw();
+            }
+            return;
+        }
+        if self.state.welcome {
+            if matches!(&key.logical_key, Key::Named(NamedKey::Enter | NamedKey::Space | NamedKey::Escape)) {
+                self.state.finish_welcome();
                 self.redraw();
             }
             return;
@@ -166,7 +180,9 @@ impl App {
 
         match &key.logical_key {
             Key::Named(NamedKey::Escape) => {
-                if self.state.draft.is_some() {
+                if self.state.menu_open {
+                    self.state.menu_open = false;
+                } else if self.state.draft.is_some() {
                     self.state.draft = None;
                 } else {
                     self.state.stop_active();
@@ -226,14 +242,14 @@ impl ApplicationHandler<AppEvent> for App {
         let attrs = {
             use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
             use winit::window::Icon;
-            // Icon 1 is brand/logo/apps/zwake-main/azaro-zwake-main.ico, embedded by build.rs
+            // Icon 1 is the Zwake logo (docs/icon/azaro-zwake.ico), embedded by build.rs
             attrs
                 .with_window_icon(Icon::from_resource(1, None).ok())
                 .with_taskbar_icon(Icon::from_resource(1, None).ok())
         };
         #[cfg(not(windows))]
         let attrs = {
-            let png = include_bytes!("../../../brand/logo/apps/zwake-main/hicolor/48x48/apps/azaro-zwake-main.png");
+            let png = include_bytes!("../../docs/icon/azaro-zwake-48.png");
             let icon = tiny_skia::Pixmap::decode_png(png)
                 .ok()
                 .and_then(|p| winit::window::Icon::from_rgba(p.data().to_vec(), p.width(), p.height()).ok());

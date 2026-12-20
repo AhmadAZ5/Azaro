@@ -1,7 +1,7 @@
-// Puts brand/logo/apps/zwake-main/azaro-zwake-main.ico into the Windows exe as icon 1 (CLAUDE.md rule 6 & 7)
+// Puts Zwake Main's own glyph (brand/logo/apps/zwake-main) into the Windows exe as icon 1 (CLAUDE.md rule 6 & 7)
 use std::{env, path::PathBuf, process::Command};
 
-const ICO: &str = "../../brand/logo/apps/zwake-main/azaro-zwake-main.ico";
+const ICO: &str = "../../../brand/logo/apps/zwake-main/azaro-zwake-main.ico";
 const NAME: &str = "Azaro Zwake Main";
 
 fn version_info() -> String {

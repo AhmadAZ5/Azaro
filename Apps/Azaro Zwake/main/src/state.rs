@@ -4,8 +4,10 @@ use crate::platform;
 use azaro_zwake::desk::{self, CalEvent, Desk, PlanItem, ReminderItem, RoomItem, StudyItem, TaskItem, TaskState, Timer, WeekGoal};
 use azaro_zwake::link::{Event, Job, Link, Msg, RoomEvent, Stopper};
 use azaro_zwake::room_run::{self, RoomJobConfig};
+use azaro_zwake::options::Options;
 use azaro_zwake::store::Store;
 use azaro_zwake::team::Kind;
+use azaro_zwake::theme;
 use azaro_zwake::{chat, claude, gemini, hq};
 use serde_json::{Value, json};
 use std::fs;
@@ -29,10 +31,10 @@ impl BoardTab {
 
     pub fn label(self) -> &'static str {
         match self {
-            BoardTab::Today => "Day & Week",
-            BoardTab::Tasks => "Tasks & Remind",
-            BoardTab::Study => "Study & Timer",
-            BoardTab::Rooms => "Rooms & Drop",
+            BoardTab::Today => "Calendar",
+            BoardTab::Tasks => "Tasks",
+            BoardTab::Study => "Study",
+            BoardTab::Rooms => "Projects",
             BoardTab::More => "More",
         }
     }
@@ -150,6 +152,9 @@ pub fn resolve_data_folder() -> std::io::Result<PathBuf> {
     azaro_zwake::store::data_folder()
 }
 
+/// Seconds the sun takes to come up, the same as Zwake in the terminal
+const INTRO_RISE: f32 = 4.0;
+
 #[derive(Debug, Clone)]
 pub struct IntroState {
     pub done: bool,
@@ -173,7 +178,7 @@ impl IntroState {
         }
         self.elapsed += dt.clamp(0.0, 0.25);
         if !self.skipped {
-            self.rise = (self.elapsed / 1.4).clamp(0.0, 1.0);
+            self.rise = (self.elapsed / INTRO_RISE).clamp(0.0, 1.0);
         }
     }
 
@@ -185,7 +190,7 @@ impl IntroState {
         if self.rise < 1.0 {
             self.rise = 1.0;
             self.skipped = true;
-            self.elapsed = self.elapsed.max(1.4);
+            self.elapsed = self.elapsed.max(INTRO_RISE);
         } else {
             self.done = true;
         }
@@ -193,16 +198,9 @@ impl IntroState {
     }
 }
 
-pub fn local_hour() -> u16 {
-    chat::local()[3]
-}
-
-pub fn time_of_day_greeting(hour: u16) -> &'static str {
-    match hour {
-        5..=11 => "Good morning",
-        12..=17 => "Good afternoon",
-        _ => "Good evening",
-    }
+/// The settings file the terminal app shares, an empty value when it is missing or damaged
+fn options_file(data_dir: &Path) -> Value {
+    fs::read_to_string(data_dir.join("options.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
 }
 
 pub struct MainState {
@@ -232,6 +230,14 @@ pub struct MainState {
     pub tx: Sender<AppMsg>,
     pub rx: Receiver<AppMsg>,
     pub offline: bool,
+    /// Room jobs the desk asked for, waiting for your yes or no
+    pub pending_runs: Vec<(String, String)>,
+    /// The first-run card that explains what to do, shown once per install
+    pub welcome: bool,
+    /// The menu drawer with the calendar, tasks, study and projects
+    pub menu_open: bool,
+    /// Saved colour theme name, empty or unknown means the default theme
+    pub theme_name: String,
     wake_cb: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -242,7 +248,27 @@ impl MainState {
         let store = Store::open(&workspace, &data_dir).ok();
         let exe = std::env::current_exe().unwrap_or_default();
         let azaroify_exe = desk::find_app_exe(&exe, "Azaroify");
-        Self::with_paths(data_dir, workspace, store, azaroify_exe, false, wake_cb)
+        let mut s = Self::with_paths(data_dir, workspace, store, azaroify_exe, false, wake_cb);
+        // tests build the state through with_paths, so only a real launch shows the card
+        s.welcome = !s.main_dir.join("first-run.done").exists();
+        s
+    }
+
+    /// Closes the first-run card and remembers it, so it never comes back
+    pub fn finish_welcome(&mut self) {
+        self.welcome = false;
+        let _ = fs::write(self.main_dir.join("first-run.done"), "shown\n");
+    }
+
+    /// Picks one of the named colour themes and saves it with the other settings
+    pub fn pick_theme(&mut self, index: usize) {
+        let Some(theme) = theme::THEMES.get(index) else { return };
+        self.theme_name = theme.name.into();
+        let mut options = Options::from_json(&options_file(&self.data_dir));
+        options.theme_name = self.theme_name.clone();
+        if let Err(e) = fs::write(self.data_dir.join("options.json"), options.to_json().to_string()) {
+            self.status_line = format!("could not save the theme: {e}");
+        }
     }
 
     pub fn with_paths(
@@ -260,6 +286,7 @@ impl MainState {
         let (y, m, _) = desk::today_parts();
         let selected_date = desk::today_ymd();
         let (tx, rx) = channel();
+        let theme_name = Options::from_json(&options_file(&data_dir)).theme_name;
         let mut s = Self {
             data_dir,
             main_dir,
@@ -287,6 +314,10 @@ impl MainState {
             tx,
             rx,
             offline,
+            pending_runs: Vec::new(),
+            welcome: false,
+            menu_open: false,
+            theme_name,
             wake_cb,
         };
         s.load_chat();
@@ -391,10 +422,6 @@ impl MainState {
             }
         }
         (remaining, total)
-    }
-
-    pub fn open_task_count(&self) -> usize {
-        self.desk.tasks.iter().filter(|t| matches!(t.state, TaskState::Empty | TaskState::Half)).count()
     }
 
     pub fn tick_timer(&mut self) -> bool {
@@ -629,7 +656,6 @@ impl MainState {
         }
         match desk::launch_room(Path::new(&room.path)) {
             Ok(desk::TerminalLaunch::AzaroTerminal) => self.status_line = format!("Opened {} in Azaro Terminal", room.name),
-            Ok(desk::TerminalLaunch::DefaultShell) => self.status_line = format!("Opened {} in default shell", room.name),
             Err(e) => self.status_line = e,
         }
     }
@@ -655,12 +681,40 @@ impl MainState {
             }
             return;
         }
+        if !self.pending_runs.is_empty() {
+            let answer = text.to_ascii_lowercase();
+            if matches!(answer.as_str(), "y" | "yes" | "go" | "ok") {
+                return self.plan_answer(true);
+            }
+            if matches!(answer.as_str(), "n" | "no") {
+                return self.plan_answer(false);
+            }
+            // any other message is a new talk, the old plan is dropped
+            self.pending_runs.clear();
+        }
         if let Some(rest) = text.strip_prefix('/') {
             if self.handle_slash(rest) {
                 return;
             }
         }
         self.send_to_desk(&text);
+    }
+
+    /// The Yes and No on the plan: yes starts every job, no asks the desk what to change
+    pub fn plan_answer(&mut self, yes: bool) {
+        if self.pending_runs.is_empty() {
+            return;
+        }
+        self.push_chat(MsgRole::You, "You", if yes { "Yes, start" } else { "No" });
+        let jobs = std::mem::take(&mut self.pending_runs);
+        if yes {
+            for (room, goal) in jobs {
+                self.start_room_run(&room, &goal);
+            }
+        } else {
+            self.status_line = "Plan dropped".into();
+            self.send_to_desk("Eng.Awni said no to that plan. Ask him what to change, then make a new plan.");
+        }
     }
 
     fn handle_slash(&mut self, rest: &str) -> bool {
@@ -950,8 +1004,13 @@ impl MainState {
                                     self.open_room_in_terminal(idx);
                                 }
                             }
-                            for (room, goal) in outcome.run_jobs {
-                                self.start_room_run(&room, &goal);
+                            // work waits for your yes, nothing starts from the desk alone
+                            if !outcome.run_jobs.is_empty() {
+                                let count = outcome.run_jobs.len();
+                                self.pending_runs = outcome.run_jobs;
+                                self.push_chat(MsgRole::System, "Desk", &format!("{count} job(s) ready. Type yes to start, no to redo."));
+                                self.status_line = "Plan waiting: yes or no".into();
+                                continue;
                             }
                             self.status_line = format!("Ready ({provider})");
                         }
@@ -1046,6 +1105,22 @@ mod tests {
     }
 
     #[test]
+    fn the_picked_theme_is_saved_and_a_bad_saved_name_falls_back_to_the_default() {
+        let root = scratch();
+        let data = root.join("data");
+        let ws = data.join("main").join("workspace");
+        let mut s = MainState::with_paths(data.clone(), ws.clone(), None, None, true, Arc::new(|| {}));
+        assert_eq!(theme::resolve(&s.theme_name).name, theme::THEMES[0].name);
+        s.pick_theme(2);
+        s.pick_theme(99);
+        let again = MainState::with_paths(data.clone(), ws.clone(), None, None, true, Arc::new(|| {}));
+        assert_eq!(again.theme_name, theme::THEMES[2].name);
+        fs::write(data.join("options.json"), r#"{"theme_name":"Neon Pink"}"#).unwrap();
+        let bad = MainState::with_paths(data, ws, None, None, true, Arc::new(|| {}));
+        assert_eq!(theme::resolve(&bad.theme_name).name, theme::THEMES[0].name);
+    }
+
+    #[test]
     fn crud_plans_week_tasks_reminders_study_and_persistence() {
         let root = scratch();
         let data = root.join("data");
@@ -1125,14 +1200,7 @@ mod tests {
     }
 
     #[test]
-    fn intro_greeting_and_today_plan_counts() {
-        assert_eq!(time_of_day_greeting(5), "Good morning");
-        assert_eq!(time_of_day_greeting(11), "Good morning");
-        assert_eq!(time_of_day_greeting(12), "Good afternoon");
-        assert_eq!(time_of_day_greeting(17), "Good afternoon");
-        assert_eq!(time_of_day_greeting(21), "Good evening");
-        assert_eq!(time_of_day_greeting(2), "Good evening");
-
+    fn today_plan_counts() {
         let root = scratch();
         let data = root.join("data");
         let ws = data.join("main").join("workspace");
@@ -1171,5 +1239,27 @@ mod tests {
         s.tx.send(AppMsg::DeskTurnDone { reply: Err("timeout".into()), provider: "test".into() }).unwrap();
         s.drain_messages();
         assert_eq!(s.status_line, "Desk error");
+    }
+
+    #[test]
+    fn desk_run_waits_for_yes_and_no_drops_it() {
+        let root = scratch();
+        let data = root.join("data");
+        let ws = data.join("main").join("workspace");
+        let mut s = MainState::with_paths(data, ws, None, None, true, Arc::new(|| {}));
+
+        s.tx.send(AppMsg::DeskTurnDone { reply: Ok("RUN: uni => finish lab 3\nYou want the uni lab done, right?".into()), provider: "test".into() }).unwrap();
+        s.drain_messages();
+        assert_eq!(s.pending_runs, vec![("uni".to_string(), "finish lab 3".to_string())]);
+        assert!(s.room_jobs.is_empty(), "nothing starts before yes");
+
+        s.input = "no".into();
+        s.send_input();
+        assert!(s.pending_runs.is_empty());
+
+        s.pending_runs = vec![("uni".to_string(), "finish lab 3".to_string())];
+        s.input = "yes".into();
+        s.send_input();
+        assert!(s.pending_runs.is_empty());
     }
 }
