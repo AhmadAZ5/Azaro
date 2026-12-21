@@ -2,7 +2,7 @@
 use crate::{claude, gemini};
 use crate::link::{self, Stopper};
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 const SYSTEM: &str = "You decide whether a worker AI may run one request, for Eng.Awni, who made you their right hand. \
 Allow what the task plausibly needs. Refuse what the task does not need, what sends private data or secrets out, what changes things outside the project without reason, and anything that deletes. \
@@ -22,7 +22,7 @@ pub fn read(answer: &str) -> Option<(bool, String)> {
 }
 
 pub fn ask(model: Option<&str>, request: &str, stop: &Stopper) -> Option<(bool, String)> {
-    let mut command = Command::new(claude::program());
+    let mut command = crate::link::new_hidden(claude::program());
     // no tools, no MCP, no settings: it can only answer
     command
         .args(["-p", "--output-format", "text", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence", "--disable-slash-commands"])

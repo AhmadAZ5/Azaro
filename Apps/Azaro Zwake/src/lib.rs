@@ -31,6 +31,7 @@ pub mod setup;
 pub mod skills;
 pub mod store;
 pub mod team;
+pub mod theme;
 pub mod threats;
 pub mod web;
 pub mod worktree;

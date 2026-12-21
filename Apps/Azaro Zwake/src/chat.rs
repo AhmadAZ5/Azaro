@@ -107,10 +107,33 @@ pub fn local() -> [u16; 6] {
     }
     #[cfg(not(windows))]
     {
-        let out = std::process::Command::new("date").arg("+%Y %m %d %H %M %S").output();
-        let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        let mut parts = text.split_whitespace().map(|p| p.parse().unwrap_or(0));
-        std::array::from_fn(|_| parts.next().unwrap_or(0))
+        // std already links libc, so calling its own localtime_r adds no dependency
+        #[repr(C)]
+        #[derive(Default)]
+        struct Tm {
+            sec: i32,
+            min: i32,
+            hour: i32,
+            day: i32,
+            month: i32,
+            year: i32,
+            wday: i32,
+            yday: i32,
+            isdst: i32,
+            gmtoff: i64,
+            zone: *const i8,
+        }
+        unsafe extern "C" {
+            fn localtime_r(time: *const i64, out: *mut Tm) -> *mut Tm;
+        }
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let mut now = Tm::default();
+        // SAFETY: Tm has the layout of libc's tm, localtime_r fills it from a valid time
+        unsafe { localtime_r(&secs, &mut now) };
+        [now.year as u16 + 1900, now.month as u16 + 1, now.day as u16, now.hour as u16, now.min as u16, now.sec as u16]
     }
 }
 
@@ -136,6 +159,15 @@ mod tests {
 
     fn tagged(chat: usize, name: &str, text: &str) -> Entry {
         Entry { chat: Some(chat), name: name.into(), text: text.into() }
+    }
+
+    #[test]
+    fn the_stamp_is_the_clock_here_without_starting_a_program() {
+        let [year, month, day, hour, minute, second] = local();
+        assert!((2024..2200).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day));
+        assert!(hour < 24 && minute < 60 && second < 61);
+        let stamp = stamp();
+        assert!(stamp.starts_with(&format!("{year}-{month:02}-{day:02}_")) && stamp.len() == 19, "{stamp}");
     }
 
     #[test]

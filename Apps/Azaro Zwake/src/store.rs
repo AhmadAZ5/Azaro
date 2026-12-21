@@ -428,7 +428,7 @@ fn install_skills(skills_dir: &Path) -> Result<()> {
 pub fn hide_dir(path: &Path) {
     #[cfg(windows)]
     if path.exists() {
-        let _ = std::process::Command::new("attrib")
+        let _ = crate::link::new_hidden("attrib")
             .arg("+h")
             .arg(path)
             .stdin(std::process::Stdio::null())
@@ -490,6 +490,7 @@ impl Store {
         install_skills(&shared.join("skills"))?;
         create_if_missing(&shared.join("ZWAKE.md"), ZWAKE_RULES)?;
         create_if_missing(&shared.join("rules.md"), SHARED_RULES)?;
+        create_if_missing(&shared.join("ZWAKE.md"), ZWAKE_RULES)?;
         create_if_missing(&shared.join("vocab.md"), "")?;
         create_if_missing(&shared.join("rubric.md"), SHARED_RUBRIC)?;
         for name in ["skills", "global"] {

@@ -2,7 +2,7 @@
 use crate::{chat, save};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 pub struct Mode {
     pub word: &'static str,
@@ -127,7 +127,7 @@ pub struct Plan {
 }
 
 fn run_in(folder: &Path, program: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(program).args(args).current_dir(folder).stdin(Stdio::null()).output().map_err(|e| format!("{program}: {e}"))?;
+    let out = crate::link::new_hidden(program).args(args).current_dir(folder).stdin(Stdio::null()).output().map_err(|e| format!("{program}: {e}"))?;
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }

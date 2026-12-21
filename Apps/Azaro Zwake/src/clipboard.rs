@@ -1,9 +1,9 @@
 // /copy: hands text to the system clipboard through the tool each system already has
 use std::io::{Error, Result, Write};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 fn feed(program: &str, args: &[&str], bytes: &[u8]) -> Result<()> {
-    let mut child = Command::new(program).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    let mut child = crate::link::new_hidden(program).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
     child.stdin.take().ok_or_else(|| Error::other("no input pipe"))?.write_all(bytes)?;
     if child.wait()?.success() { Ok(()) } else { Err(Error::other(format!("{program} failed"))) }
 }
@@ -26,7 +26,10 @@ mod tests {
     #[ignore]
     fn text_comes_back_as_it_went() {
         set("one مرحبا ♛\ntwo").unwrap();
-        let out = Command::new("powershell").args(["-NoProfile", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw"]).output().unwrap();
+        let out = crate::link::new_hidden("powershell")
+            .args(["-NoProfile", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw"])
+            .output()
+            .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end().replace('\r', ""), "one مرحبا ♛\ntwo");
     }
 }

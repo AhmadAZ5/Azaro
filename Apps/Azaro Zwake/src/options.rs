@@ -1,4 +1,5 @@
 // What /settings changes. Kept next to the app, so a project folder can never loosen your approvals
+use crate::theme;
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -16,7 +17,7 @@ const AFTER_GO: [(AfterGo, &str, &str); 3] = [
 
 const MODELS: [&str; 4] = ["", "opus", "sonnet", "haiku"];
 
-pub const ROWS: usize = 8;
+pub const ROWS: usize = 9;
 
 /// What the cheaper switch runs instead: opus and the program default become sonnet, the rest stay
 pub fn cheaper(model: Option<String>) -> Option<String> {
@@ -46,12 +47,14 @@ pub struct Options {
     pub gemini_mcp: bool,
     /// Claude teammates on opus or the program default run on sonnet, their saved model stays
     pub cheaper: bool,
+    /// saved colour theme name, empty is the default theme
+    pub theme_name: String,
 }
 
 impl Default for Options {
     fn default() -> Self {
         // all: Eng.Awni's pick, 3 Dec 2026
-        Self { ping: true, sound: true, rings: true, after_go: AfterGo::All, new_model: String::new(), doctor_model: "sonnet".into(), group_turns: 30, full_security: false, claude_mcp: true, gemini_mcp: false, cheaper: false }
+        Self { ping: true, sound: true, rings: true, after_go: AfterGo::All, new_model: String::new(), doctor_model: "sonnet".into(), group_turns: 30, full_security: false, claude_mcp: true, gemini_mcp: false, cheaper: false, theme_name: String::new() }
     }
 }
 
@@ -76,12 +79,13 @@ impl Options {
             claude_mcp: flag("claude_mcp"),
             gemini_mcp: saved["gemini_mcp"].as_bool().unwrap_or(false),
             cheaper: saved["cheaper"].as_bool().unwrap_or(false),
+            theme_name: saved["theme_name"].as_str().map_or(String::new(), String::from),
         }
     }
 
     pub fn to_json(&self) -> Value {
         let after_go = AFTER_GO.iter().find(|(go, ..)| *go == self.after_go).map_or("ask", |(_, id, _)| id);
-        json!({"ping": self.ping, "sound": self.sound, "rings": self.rings, "after_go": after_go, "new_model": self.new_model, "doctor_model": self.doctor_model, "group_turns": self.group_turns, "full_security": self.full_security, "claude_mcp": self.claude_mcp, "gemini_mcp": self.gemini_mcp, "cheaper": self.cheaper})
+        json!({"ping": self.ping, "sound": self.sound, "rings": self.rings, "after_go": after_go, "new_model": self.new_model, "doctor_model": self.doctor_model, "group_turns": self.group_turns, "full_security": self.full_security, "claude_mcp": self.claude_mcp, "gemini_mcp": self.gemini_mcp, "cheaper": self.cheaper, "theme_name": self.theme_name})
     }
 
     /// The line /settings shows for row `row`
@@ -96,6 +100,7 @@ impl Options {
             4 => format!("model for new teammates                  {}", model(&self.new_model)),
             5 => format!("doctor model                             {}", model(&self.doctor_model)),
             6 => format!("a group pauses after                     {} turns", self.group_turns),
+            7 => format!("colour theme                            {}", theme::resolve(&self.theme_name).name),
             _ => format!("opus and default Claude run on sonnet    {}", on(self.cheaper)),
         }
     }
@@ -115,9 +120,16 @@ impl Options {
                 let at = TURNS.iter().position(|t| *t == self.group_turns).unwrap_or(1);
                 self.group_turns = TURNS[(at + 1) % TURNS.len()];
             }
+            7 => self.theme_name = next_theme(&self.theme_name),
             _ => self.cheaper = !self.cheaper,
         }
     }
+}
+
+/// Cycle the theme through the six named themes, falling back to the default on an unknown name
+fn next_theme(current: &str) -> String {
+    let at = crate::theme::THEMES.iter().position(|t| t.name == current).unwrap_or(0);
+    crate::theme::THEMES[(at + 1) % crate::theme::THEMES.len()].name.into()
 }
 
 #[cfg(test)]
@@ -133,7 +145,7 @@ mod tests {
             assert_eq!(run(dear).as_deref(), Some("sonnet"));
         }
         assert_eq!(run(Some("haiku")).as_deref(), Some("haiku"));
-        (0..ROWS).for_each(|row| options.change(row));
+        (0..9).for_each(|row| options.change(row));
         options.claude_mcp = true;
         options.gemini_mcp = true;
         let back = Options::from_json(&options.to_json());
@@ -141,5 +153,8 @@ mod tests {
         assert_eq!((back.new_model.as_str(), back.doctor_model.as_str()), ("opus", "haiku"));
         assert_eq!(back.group_turns, 60);
         assert!(back.claude_mcp && back.gemini_mcp && back.cheaper);
+        assert_eq!(back.theme_name, theme::THEMES[1].name);
+        assert!(back.label(7).contains("Midnight") && back.label(8).contains("sonnet"));
+        assert!(Options::from_json(&json!({"theme_name": "Neon"})).label(7).contains(theme::THEMES[0].name), "unknown name shows the default");
     }
 }

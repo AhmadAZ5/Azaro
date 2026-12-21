@@ -180,7 +180,7 @@ impl Stopper {
 
 /// The whole tree: killing only the AI would leave the command it started running
 fn kill_tree(pid: u32) {
-    let mut command = if cfg!(windows) { Command::new("taskkill") } else { Command::new("kill") };
+    let mut command = if cfg!(windows) { new_hidden("taskkill") } else { new_hidden("kill") };
     if cfg!(windows) {
         command.args(["/T", "/F", "/PID", &pid.to_string()]);
     } else {
@@ -189,7 +189,8 @@ fn kill_tree(pid: u32) {
     let _ = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
-/// A command that never opens a console window when started from Zwake Main
+/// A command that never opens a console window. Zwake Main is a windowed app with no console, so every
+/// console program it starts (claude, agy, omniroute, curl, powershell) would otherwise pop up its own cmd window.
 pub fn new_hidden(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(program);
     #[cfg(windows)]
@@ -205,4 +206,35 @@ pub fn own_group(command: &mut Command) -> &mut Command {
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(command, 0);
     command
+}
+
+#[cfg(test)]
+mod spawn_tests {
+    use std::fs;
+    use std::path::Path;
+
+    fn scan(dir: &Path, bare: &str, found: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                scan(&path, bare, found);
+            } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("src/link.rs") && !path.ends_with("src\\link.rs") {
+                let text = fs::read_to_string(&path).unwrap_or_default();
+                for (n, line) in text.lines().enumerate().filter(|(_, l)| l.contains(bare)) {
+                    found.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
+                }
+            }
+        }
+    }
+
+    /// A bare process spawn opens a cmd window on every call from the windowed app, so all go through new_hidden
+    #[test]
+    fn every_process_spawn_goes_through_the_hidden_helper() {
+        let bare = ["Command", "::new("].concat();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut found = Vec::new();
+        scan(&root.join("src"), &bare, &mut found);
+        scan(&root.join("main/src"), &bare, &mut found);
+        assert!(found.is_empty(), "use link::new_hidden instead:\n{}", found.join("\n"));
+    }
 }

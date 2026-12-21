@@ -865,6 +865,7 @@ impl MainState {
                     mcp: false,
                     cwd: Some(ws.clone()),
                     stop: stop.clone(),
+                    system: None,
                 };
                 let handle = thread::spawn(move || match kind {
                     Kind::Claude => claude::turn(job, &link),

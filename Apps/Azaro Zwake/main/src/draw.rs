@@ -1439,6 +1439,7 @@ mod tests {
         let mut s = MainState::with_paths(data, ws, None, None, true, Arc::new(|| {}));
         s.intro.done = true;
         s.tab = BoardTab::Ops;
+        s.menu_open = true;
         s.refresh_cards();
         assert_eq!(s.cards.len(), 2);
         let mut buf = vec![0u32; 1180 * 760];
