@@ -239,13 +239,13 @@ mod tests {
 
     #[test]
     fn attach_system_uses_flag_when_short_and_prompt_when_large() {
-        let mut short_cmd = Command::new("x");
+        let mut short_cmd = crate::link::new_hidden("x");
         let p = attach_system(&mut short_cmd, "hello", Some("rule 1"));
         let args: Vec<String> = short_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(p, "hello");
         assert!(args.windows(2).any(|w| w[0] == "--append-system-prompt" && w[1] == "rule 1"));
 
-        let mut big_cmd = Command::new("x");
+        let mut big_cmd = crate::link::new_hidden("x");
         let big = "r".repeat(21_000);
         let p = attach_system(&mut big_cmd, "hello", Some(&big));
         assert!(p.contains(&big) && p.ends_with("hello"));
