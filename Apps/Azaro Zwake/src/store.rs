@@ -34,6 +34,68 @@ const SHARED_RULES: &str = "# Rules for every AI, in every project
 15- Reply for focus: lead with what works or the next action, state cause and fix flatly on errors, no filler or recap, keep rule 12 plain chat on top
 ";
 
+/// Raised well past the old 6,000 cap so ZWAKE.md, vocab and judge details are not silently truncated
+pub const MAX_BRIEF_CHARS: usize = 200_000;
+
+/// Starter ZWAKE.md: a short core sent on every turn, then full Vision and Vocab under ## Details
+const ZWAKE_RULES: &str = "# ZWAKE.md, Eng.Awni's general rules and pipeline
+
+Read before anything else. Applies to every agent and project Zwake opens.
+
+1- never install, download, or write anything on the C drive, always use the D drive. If something can only install to C, stop and ask first
+2- this project lives in `D:\\AZ\\Azaro`. Tools, toolchains, caches and build output go under D too (for example `D:\\Dev\\rustup`, `D:\\Dev\\cargo`)
+3- Rust: set `RUSTUP_HOME=D:\\Dev\\rustup` and `CARGO_HOME=D:\\Dev\\cargo` before installing or running rustup or cargo. Keep `CARGO_TARGET_DIR` on D
+4- when an installer offers a path, choose a D path
+5- never use em dashes. Documents and files are black and white only. Keep documents short unless they are implementation PRDs
+6- use Azaro logo files from `brand/logo` (read its README; per-app glyph from `brand/logo/apps/<app>`, fallback `app/azaro.ico`, `brand/logo/bw` on white). Never draw a new icon; edit `brand/logo/make-logo.py` to change sizes
+7- ship every app exe under its product name with spaces (`Azaro Reader.exe`), matching `NAME` in `build.rs`; keep cargo package names lowercase with hyphens
+8- every update to an app bumps its version (patch for small changes, minor for bigger changes) in `Cargo.toml` and `Cargo.lock`, and rewrites its one-line what's new note (`NEWS` in `src/hq.rs` for Zwake)
+
+## Pipeline
+1- Plan: show the plan and wait for go
+2- Review: a reviewer checks the plan and writes the rubric
+3- Build: the builder builds and reports what it did
+4- Test: Zwake runs the test command itself, nobody can just say it passed
+5- Repair: a failed test or score goes back to the builder, up to 3 repairs, then it asks Eng.Awni
+6- Report: a short report about the product, including what was fixed when repairs ran
+
+## Core principles
+- stop and go always work at every level: stop finishes safely and writes dropoff, go approves the plan
+- rules are doors enforced in code (blocking actions, bouncing bad replies, picking models, scoping tools), not suggestions
+- Zwake is a provider-neutral pipeline: say agent, never a brand name; each provider is only a plug
+- an agent may run with its own asking off; Zwake's doors are the only gate before any action runs
+- full Vision, Vocab, scenario answers and plan format follow under ## Details
+
+## Details
+
+### Vision, Eng.Awni's idea for Zwake (every AI reads this every time)
+1- Zwake exists to multiply Eng.Awni's productivity. Work is parallel inside every session, never one AI after another, in order only where a step needs the one before it (plan before build, build before test)
+2- three levels: Eng.Awni oversees Zwake Main, Zwake Main watches every Foreman and never works, each Foreman runs its own sub agents in parallel. Only the level above talks to the level below, and Eng.Awni is pulled in only when truly needed
+3- Eng.Awni never hops between sessions chasing pings. Zwake Main shows him everything, and a session only pulls him in when it truly needs him
+4- every idea Eng.Awni gives for Zwake is written here and said back to him in one short line to confirm. Before building a feature, search online for who already does it, then ask him how, never assume
+
+### Vocab, the words Eng.Awni uses for Zwake
+1- Zwake session: one terminal with Zwake open. Same folder opened three times is three sessions, another folder is another session
+2- what a session is for: one big project or a big area of life, opened at its top folder, not a small piece (the university folder, not one subject. Also TripleA, research, work, an app)
+3- agents and sub agents: inside a session there is an agent per part (one per subject in university), and each agent can have its own sub agents, all working in parallel
+4- Zwake Main: Eng.Awni's room of operations. One place that shows every session running on the laptop and what each is doing
+5- Foreman: the one lead agent of a session. Zwake Main talks only to it, and it talks to the sub agents it opens
+6- sub agents: opened by the Foreman, work in parallel and talk to each other through md files. They live only until their task is done. An autopilot plan ends them when the plan is finished. If it is not finished after 3 tries they stop and report, so no time or limits are wasted
+7- Zwake Main only watches and checks, with its own pipeline. It can talk to a Foreman but never works or edits, to save tokens. Eng.Awni oversees Zwake Main and does not oversee each session
+8- opening a session: Eng.Awni tells Zwake Main a name and a folder. Zwake Main reads the folder, says back what it understood, then starts the session and talks only to its head
+9- when a session needs Eng.Awni: it asks Zwake Main first. If the case is one Eng.Awni already said Zwake Main may answer, it answers. Otherwise Eng.Awni decides
+10- stop and go always work, at every level. stop: finish the current step safely and write the dropoff. go: approval to do the plan
+11- if Zwake Main dies, the sessions keep working until their task is done and report to their head. The head holds its report and pings Zwake Main every 30 to 60 seconds. After 10 pings with no answer, the head writes a dropoff and stops
+12- what Zwake Main may answer for Eng.Awni: edits inside the session's own folder yes. A push yes, but never to main, only to another branch (fix/name, production), main only through Eng.Awni's pull request. Two sessions on one file, Zwake Main decides the order. A session that failed autopilot 3 times, Zwake Main tries to answer itself and asks Eng.Awni only when it does not know. A delete always goes to Eng.Awni. Anything not on this list goes to Eng.Awni. More cases are added by asking him yes or no on scenarios
+13- Zwake Main is one exe (the old one is weak and will be redone) with two tabs. Chat tab: a normal chat to talk to Zwake Main and get ideas. Operations tab: a card for each open session (12 or more), each showing its Foreman and what it is doing, click a card to see its chat, where it is and what is happening now
+14- every question for Eng.Awni is one plain readable line saying which session wants what (for example: university wants to delete notes-old.md), never a long command or code, so he can answer yes or no at a glance
+15- Eng.Awni's answers to the scenarios: installing a program is yes, a session may install directly. A command running over 10 minutes is yes. A session may not open a new Foreman, Zwake Main opens it. A Foreman may open its own sub agents, beyond 5 is fine, even 10, but always cheap and always look at the cost. Reading outside its own folder is yes
+16- how Eng.Awni wants every plan written: 1) a short specific name for the plan first, 2) the title, 3) a full summary in the AI's own words of what he asked, as a numbered list, 4) what was found online (open source tools, docs) and what is worth borrowing, 5) the plan itself with scenarios A, B, C for what could be found or go wrong (these are called contingencies, if this then that), 6) the standard headings Goal, Steps, Files to Create, Files to Modify, Reusability Notes, Comments Plan, 7) end by asking for go. Always search online first for open source work that already does the job (for example Hermes Agent) and say what can be reused. Use your own words, never repeat his speech back as it was said
+17- Eng.Awni's rules are doors, not guidelines. Wherever possible Zwake enforces them in code (blocking a tool call, refusing a reply that breaks the format and sending it back, picking the model itself, removing tools from a role), so no AI can read a rule and ignore it. This is for productivity, not only security
+18- Zwake is a pipeline, not tied to one provider. Say agent, never a brand name, in every plan, reply and rule. Any model works, paid, free, local or one Eng.Awni trains himself. Each provider is only a plug that the pipeline loads, so adding one never changes the rules
+19- an agent may run with its own asking switched off, so it never stops to ask Eng.Awni. Zwake is then the only gate: every action passes Zwake's doors before it runs, and the doors are the rules, not the agent's own prompts
+";
+
 const SHARED_RUBRIC: &str = "1- does what Eng.Awni asked, nothing missing and nothing extra
 2- it builds, tests ran and passed (count shown), new logic has a test that fails without the change
 3- the smallest change that does it, reusing what is there, no new dependency for a few lines
@@ -285,8 +347,8 @@ fn create_if_missing(file: &Path, content: &str) -> Result<()> {
 }
 
 fn read(file: &Path) -> String {
-    // a huge file must not be pushed into every conversation
-    std::fs::read_to_string(file).unwrap_or_default().trim_start_matches('\u{feff}').chars().take(20_000).collect::<String>().trim().into()
+    // capped high so long rule files arrive whole while still guarding against runaway files
+    std::fs::read_to_string(file).unwrap_or_default().trim_start_matches('\u{feff}').chars().take(MAX_BRIEF_CHARS).collect::<String>().trim().into()
 }
 
 const ICM_FILES: [(&str, &str); 5] = [
@@ -426,6 +488,7 @@ impl Store {
         let shared = data.join("shared");
         std::fs::create_dir_all(shared.join("skills"))?;
         install_skills(&shared.join("skills"))?;
+        create_if_missing(&shared.join("ZWAKE.md"), ZWAKE_RULES)?;
         create_if_missing(&shared.join("rules.md"), SHARED_RULES)?;
         create_if_missing(&shared.join("vocab.md"), "")?;
         create_if_missing(&shared.join("rubric.md"), SHARED_RUBRIC)?;
@@ -752,7 +815,31 @@ impl Store {
         memory::apply(&self.notes_file(target), target, ops)
     }
 
-    /// What every AI is told: shared rules and vocab, then this project's extras and the skills of both
+    /// Returns the core section before `## Details` so every turn carries the rules cheaply;
+    /// if a custom ZWAKE.md has no `## Details` marker, the whole file is kept so nothing is dropped.
+    pub fn split_core(text: &str) -> &str {
+        let mut offset = 0;
+        for line in text.split_inclusive('\n') {
+            if line.trim() == "## Details" {
+                return text[..offset].trim();
+            }
+            offset += line.len();
+        }
+        text.trim()
+    }
+
+    /// Full ZWAKE.md text, never truncated at the old 6,000-character limit.
+    pub fn zwake_rules(&self) -> String {
+        read(&self.data.join("shared").join("ZWAKE.md"))
+    }
+
+    /// Short core of ZWAKE.md sent as system instructions on every turn.
+    pub fn zwake_core(&self) -> String {
+        let full = self.zwake_rules();
+        Self::split_core(&full).to_string()
+    }
+
+    /// What every AI is told: ZWAKE.md rules, shared rules and vocab, then this project's extras and the skills of both
     pub fn briefing(&self) -> String {
         let shared = self.data.join("shared");
         let raw_vocab = read(&shared.join("vocab.md"));
@@ -762,8 +849,8 @@ impl Store {
         } else {
             (None, raw_vocab)
         };
-        if vocab.chars().count() > 6_000 {
-            let trimmed: String = vocab.chars().take(6_000).collect();
+        if vocab.chars().count() > MAX_BRIEF_CHARS {
+            let trimmed: String = vocab.chars().take(MAX_BRIEF_CHARS).collect();
             let note = vocab_path.as_deref().map_or("...".to_string(), |p| format!("...\n(full note: {p})"));
             vocab = format!("{trimmed}{note}");
         }
@@ -779,6 +866,7 @@ impl Store {
         }
         skills.sort();
         let parts = [
+            ("ZWAKE.md rules", self.zwake_rules()),
             ("Rules", read(&shared.join("rules.md"))),
             ("Rules of this project", read(&self.zwake.join("rules.md"))),
             ("How Eng.Awni writes and talks, answer the same way", vocab),
@@ -801,6 +889,45 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         folder
+    }
+
+    #[test]
+    fn zwake_md_seeds_once_splits_core_and_never_cuts_past_6000() {
+        assert!(!ZWAKE_RULES.contains('\u{2014}'), "no em dashes in ZWAKE.md");
+        let root = scratch();
+        let (project, data) = (root.join("project"), root.join("data"));
+        std::fs::create_dir_all(&project).unwrap();
+        let file = data.join("shared/ZWAKE.md");
+        let store = Store::open(&project, &data).unwrap();
+        let starter = store.briefing();
+        assert!(file.is_file() && starter.starts_with("## ZWAKE.md rules\n") && starter.contains("## Pipeline"));
+        assert!(starter.contains("### Vision") && starter.contains("### Vocab") && starter.contains("19- an agent may run"));
+        let core = store.zwake_core();
+        assert!(core.contains("1- never install") && core.contains("## Pipeline") && !core.contains("### Vocab"));
+        assert!(core.lines().count() <= 30, "core should stay short, got {} lines", core.lines().count());
+
+        std::fs::write(&file, "my own rule").unwrap();
+        let edited = Store::open(&project, &data).unwrap().briefing();
+        assert!(edited.starts_with("## ZWAKE.md rules\nmy own rule") && !edited.contains("## Pipeline"), "an edited file is kept");
+
+        for blank in ["", "  \n"] {
+            std::fs::write(&file, blank).unwrap();
+            assert!(!store.briefing().contains("ZWAKE.md rules"), "empty means no section");
+            assert!(store.zwake_core().is_empty());
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert!(!store.briefing().contains("ZWAKE.md rules"), "missing means no section");
+
+        let long_rules = format!("{}TAIL-END-MARKER", "r".repeat(12_000));
+        std::fs::write(&file, &long_rules).unwrap();
+        assert_eq!(store.zwake_rules(), long_rules);
+        assert_eq!(store.zwake_core(), long_rules);
+        assert!(store.briefing().contains("TAIL-END-MARKER") && !store.briefing().contains("shortened"));
+
+        let long_vocab = format!("{}VOCAB-TAIL", "v".repeat(12_000));
+        std::fs::write(data.join("shared/vocab.md"), &long_vocab).unwrap();
+        assert!(store.briefing().contains("VOCAB-TAIL"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

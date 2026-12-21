@@ -136,7 +136,8 @@ impl Turn<'_> {
         // "default" mode asks before edits and commands, so every one passes through Zwake's guard
         self.call("session/set_mode", json!({"sessionId": session, "modeId": "default"}))?;
         self.showing = true;
-        let done = self.call("session/prompt", json!({"sessionId": session, "prompt": [{"type": "text", "text": job.prompt}]}))?;
+        let prompt = with_system(&job.prompt, job.system.as_deref());
+        let done = self.call("session/prompt", json!({"sessionId": session, "prompt": [{"type": "text", "text": prompt}]}))?;
         if let Some(usage) = crate::metrics::acp_usage(&done) {
             self.link.send(Event::Usage(usage));
         }
@@ -223,6 +224,13 @@ pub fn ask(model: Option<&str>, prompt: &str, stop: &Stopper) -> Option<String> 
     answer
 }
 
+fn with_system(prompt: &str, system: Option<&str>) -> String {
+    match system.filter(|s| !s.is_empty()) {
+        Some(sys) => format!("<zwake>\n{sys}\n</zwake>\n\n{prompt}"),
+        None => prompt.to_string(),
+    }
+}
+
 fn session_params(session: Option<&str>, cwd: &std::path::Path, mcp: bool) -> Value {
     let mut params = json!({"cwd": cwd});
     if let Some(id) = session {
@@ -252,6 +260,13 @@ mod tests {
         assert_eq!(permission_choice(&options, false)["outcome"]["optionId"], "deny");
         let only_always = json!([{"optionId": "always", "kind": "allow_always"}]);
         assert_eq!(permission_choice(&only_always, true)["outcome"]["outcome"], "cancelled");
+    }
+
+    #[test]
+    fn with_system_prepends_only_when_non_empty() {
+        assert_eq!(with_system("hi", None), "hi");
+        assert_eq!(with_system("hi", Some("")), "hi");
+        assert_eq!(with_system("hi", Some("core rules")), "<zwake>\ncore rules\n</zwake>\n\nhi");
     }
 
     #[test]

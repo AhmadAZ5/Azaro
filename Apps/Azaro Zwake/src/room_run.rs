@@ -402,7 +402,8 @@ where
         (talk.briefed, talk.roster) = (version, roster);
         let session = talk.session.clone();
 
-        let job = Job { prompt: full_prompt, model, session, effort, mcp, cwd: Some(cfg.room_path.clone()), stop: cfg.stop.clone() };
+        let system = Some(store.zwake_core()).filter(|s| !s.is_empty());
+        let job = Job { prompt: full_prompt, system, model, session, effort, mcp, cwd: Some(cfg.room_path.clone()), stop: cfg.stop.clone() };
         let (turn_tx, turn_rx) = channel();
         let link = Link { who: name.clone(), tx: turn_tx };
         let started = Instant::now();
@@ -1066,7 +1067,7 @@ shot a
             &job,
             |prompt| {
                 let (tx, rx) = channel();
-                let turn = Job { prompt, model: Some("sonnet".into()), session: session.clone(), effort: Some("low"), mcp: false, cwd: Some(room.clone()), stop: stop.clone() };
+                let turn = Job { prompt, system: None, model: Some("sonnet".into()), session: session.clone(), effort: Some("low"), mcp: false, cwd: Some(room.clone()), stop: stop.clone() };
                 spawn_real_turn(Kind::Claude, turn, Link { who: "head".into(), tx });
                 let mut reply = String::new();
                 while let Ok(Msg::From(_, event)) = rx.recv() {

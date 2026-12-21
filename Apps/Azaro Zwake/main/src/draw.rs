@@ -34,6 +34,8 @@ pub const AQUA_SHADE: u32 = 0x00A8A2;
 pub const AQUA_DARK: u32 = 0x00706C;
 pub const DANGER: u32 = 0xE5604F;
 pub const GREEN: u32 = 0x78B27A;
+/// Background of a dead session's card
+const RED_CARD: u32 = 0x6B2323;
 pub const RED: u32 = 0xFF4D5E;
 
 pub const COMPASS_32: &str = include_str!("../../docs/icon/zwake32.txt");
@@ -948,6 +950,7 @@ fn draw_board_pane(c: &mut Canvas, fonts: &mut Fonts, hits: &mut HitMap, state: 
         BoardTab::Tasks => draw_tasks_tab(c, fonts, hits, state, content, mouse, lh),
         BoardTab::Study => draw_study_tab(c, fonts, hits, state, content, mouse, lh),
         BoardTab::Rooms => draw_rooms_tab(c, fonts, hits, state, content, mouse, lh),
+        BoardTab::Ops => draw_ops_tab(c, fonts, state, content, lh),
         BoardTab::More => draw_more_tab(c, fonts, hits, state, content, lh),
     }
 
@@ -1244,6 +1247,36 @@ fn draw_rooms_tab(c: &mut Canvas, fonts: &mut Fonts, hits: &mut HitMap, state: &
     }
 }
 
+fn draw_ops_tab(c: &mut Canvas, fonts: &mut Fonts, state: &MainState, area: Rect, lh: i32) {
+    let mut y = area.y + 8 - (state.board_scroll as i32 * lh);
+    let clip = Rect { x: area.x + 2, y: area.y + 2, w: area.w - 4, h: area.h - 4 };
+    c.text(fonts, "Operations (every session and its Foreman)", area.x + 10, y, pal().accent, true, clip);
+    y += lh + 10;
+    if state.cards.is_empty() {
+        draw_empty_line(c, fonts, clip, area.x + 12, y, "No sessions yet. A card appears when a Foreman starts.", lh);
+        return;
+    }
+    for card in &state.cards {
+        let row = Rect { x: area.x + 8, y, w: area.w - 16, h: lh * 3 + 14 };
+        if row.y + row.h > area.y && row.y < area.y + area.h {
+            c.round_rect(row, 8, if card.is_red() { RED_CARD } else { pal().surface_alt });
+            let col = match card.state.as_str() {
+                "running" => GREEN,
+                "waiting" => pal().accent,
+                "dead" => pal().fg,
+                _ => pal().muted,
+            };
+            c.rect(Rect { x: row.x + 10, y: row.y + 11, w: 6, h: 6 }, col);
+            let inner = Rect { w: row.w - 20, ..clip };
+            c.text(fonts, &format!("{}  ·  {}  ·  {}", card.name, card.foreman, card.state), row.x + 22, row.y + 6, pal().accent, true, inner);
+            c.text(fonts, &card.task, row.x + 22, row.y + 8 + lh, pal().fg, false, inner);
+            let line = if card.wants_you() { format!("Needs you: {}", card.needs_you) } else { format!("{}  ·  {}", card.folder, card.cost) };
+            c.text(fonts, &line, row.x + 22, row.y + 10 + lh * 2, if card.wants_you() { pal().accent } else { pal().muted }, false, inner);
+        }
+        y += row.h + 6;
+    }
+}
+
 fn draw_more_tab(c: &mut Canvas, fonts: &mut Fonts, hits: &mut HitMap, state: &MainState, area: Rect, lh: i32) {
     let mut y = area.y + 12;
     let clip = Rect { x: area.x + 2, y: area.y + 2, w: area.w - 4, h: area.h - 4 };
@@ -1394,6 +1427,26 @@ mod tests {
         let _ = min_hits;
     }
 
+    #[test]
+    fn operations_tab_draws_a_card_per_status_file() {
+        let Some(mut fonts) = Fonts::load(14.0) else { return };
+        let tmp = std::env::temp_dir().join(format!("azaro-main-ops-{}", std::process::id()));
+        let data = tmp.join("data");
+        let ws = data.join("main").join("workspace");
+        std::fs::create_dir_all(data.join("status")).unwrap();
+        std::fs::write(data.join("status").join("azaro"), crate::board::tests::FIXTURE_A).unwrap();
+        std::fs::write(data.join("status").join("uni"), "state: dead").unwrap();
+        let mut s = MainState::with_paths(data, ws, None, None, true, Arc::new(|| {}));
+        s.intro.done = true;
+        s.tab = BoardTab::Ops;
+        s.refresh_cards();
+        assert_eq!(s.cards.len(), 2);
+        let mut buf = vec![0u32; 1180 * 760];
+        render(&mut buf, 1180, 760, &mut fonts, &mut s, (0, 0));
+        assert!(buf.contains(&RED_CARD), "the dead session shows a red card");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     fn save_png(buf: &[u32], w: u32, h: u32, name: &str) -> std::path::PathBuf {
         let rgba: Vec<u8> = buf.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
         let pixmap = tiny_skia::Pixmap::from_vec(rgba, tiny_skia::IntSize::from_wh(w, h).unwrap()).unwrap();
@@ -1424,7 +1477,7 @@ mod tests {
         }
         let (w, h) = (1180usize, 760usize);
         let mut buf = vec![0u32; w * h];
-        for (tab, name) in [(BoardTab::Today, "calendar"), (BoardTab::Tasks, "tasks"), (BoardTab::Study, "study"), (BoardTab::Rooms, "projects"), (BoardTab::More, "more")] {
+        for (tab, name) in [(BoardTab::Today, "calendar"), (BoardTab::Tasks, "tasks"), (BoardTab::Study, "study"), (BoardTab::Rooms, "projects"), (BoardTab::Ops, "operations"), (BoardTab::More, "more")] {
             s.tab = tab;
             render(&mut buf, w, h, &mut fonts, &mut s, (0, 0));
             // the content under the tab strip: no outline colour anywhere, so no box is drawn

@@ -106,6 +106,18 @@ fn permission_reply(event: &Value, allow: bool) -> Value {
     reply(&event["request_id"], decision)
 }
 
+/// Short system instructions use --append-system-prompt; oversized ones ride in stdin to stay under Windows argv limits
+fn attach_system(command: &mut Command, prompt: &str, system: Option<&str>) -> String {
+    match system.filter(|s| !s.is_empty()) {
+        Some(sys) if sys.len() <= 20_000 => {
+            command.args(["--append-system-prompt", sys]);
+            prompt.to_string()
+        }
+        Some(sys) => format!("<zwake>\n{sys}\n</zwake>\n\n{prompt}"),
+        None => prompt.to_string(),
+    }
+}
+
 pub fn turn(job: Job, link: &Link) -> Result<()> {
     let mut command = command_for(job.mcp);
     if let Some(cwd) = &job.cwd {
@@ -131,11 +143,12 @@ pub fn turn(job: Job, link: &Link) -> Result<()> {
     if let Some(session) = &job.session {
         command.args(["--resume", session]);
     }
+    let prompt = attach_system(&mut command, &job.prompt, job.system.as_deref());
     let mut child = link::own_group(&mut command).stderr(link::error_output()).spawn()?;
     job.stop.started(child.id());
     let mut to_claude = child.stdin.take().ok_or_else(|| Error::other("no input pipe"))?;
     let output = child.stdout.take().ok_or_else(|| Error::other("no output pipe"))?;
-    writeln!(to_claude, "{}", json!({"type": "user", "message": {"role": "user", "content": job.prompt}}))?;
+    writeln!(to_claude, "{}", json!({"type": "user", "message": {"role": "user", "content": prompt}}))?;
 
     let mut finished = false;
     for line in BufReader::new(output).lines() {
@@ -222,6 +235,21 @@ mod tests {
         assert_eq!(reroute(&mut command, "omni", "glm"), "glm");
         let env: std::collections::HashMap<_, _> = command.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.is_some())).collect();
         assert!(env["ANTHROPIC_AUTH_TOKEN"] && env["ANTHROPIC_BASE_URL"] && !env["ANTHROPIC_API_KEY"] && !env["CLAUDE_CODE_OAUTH_TOKEN"]);
+    }
+
+    #[test]
+    fn attach_system_uses_flag_when_short_and_prompt_when_large() {
+        let mut short_cmd = Command::new("x");
+        let p = attach_system(&mut short_cmd, "hello", Some("rule 1"));
+        let args: Vec<String> = short_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(p, "hello");
+        assert!(args.windows(2).any(|w| w[0] == "--append-system-prompt" && w[1] == "rule 1"));
+
+        let mut big_cmd = Command::new("x");
+        let big = "r".repeat(21_000);
+        let p = attach_system(&mut big_cmd, "hello", Some(&big));
+        assert!(p.contains(&big) && p.ends_with("hello"));
+        assert!(!big_cmd.get_args().any(|a| a == "--append-system-prompt"));
     }
 
     #[test]

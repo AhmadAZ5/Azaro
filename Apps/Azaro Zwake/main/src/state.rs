@@ -23,11 +23,12 @@ pub enum BoardTab {
     Tasks,
     Study,
     Rooms,
+    Ops,
     More,
 }
 
 impl BoardTab {
-    pub const ALL: [BoardTab; 5] = [BoardTab::Today, BoardTab::Tasks, BoardTab::Study, BoardTab::Rooms, BoardTab::More];
+    pub const ALL: [BoardTab; 6] = [BoardTab::Today, BoardTab::Tasks, BoardTab::Study, BoardTab::Rooms, BoardTab::Ops, BoardTab::More];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -35,6 +36,7 @@ impl BoardTab {
             BoardTab::Tasks => "Tasks",
             BoardTab::Study => "Study",
             BoardTab::Rooms => "Projects",
+            BoardTab::Ops => "Operations",
             BoardTab::More => "More",
         }
     }
@@ -211,6 +213,8 @@ pub struct MainState {
     pub desk: Desk,
     pub timer: Timer,
     pub tab: BoardTab,
+    /// One card per session status file, refreshed while the Operations tab is open
+    pub cards: Vec<crate::board::Card>,
     pub selected_date: String,
     pub cal_year: i32,
     pub cal_month: u32,
@@ -295,6 +299,7 @@ impl MainState {
             desk: desk_data,
             timer: Timer::default(),
             tab: BoardTab::Today,
+            cards: Vec::new(),
             selected_date,
             cal_year: y,
             cal_month: m,
@@ -424,7 +429,14 @@ impl MainState {
         (remaining, total)
     }
 
+    pub fn refresh_cards(&mut self) {
+        self.cards = crate::board::load_cards(&crate::board::status_dir(&self.data_dir));
+    }
+
     pub fn tick_timer(&mut self) -> bool {
+        if self.tab == BoardTab::Ops {
+            self.refresh_cards();
+        }
         if self.timer.tick() {
             platform::chime();
             self.status_line = "Timer finished".into();

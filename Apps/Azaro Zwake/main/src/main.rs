@@ -1,6 +1,7 @@
 // Azaro Zwake Main: standalone interactive room of operations outside the terminal.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod board;
 mod draw;
 mod font;
 mod platform;
@@ -102,6 +103,7 @@ impl App {
             HitAction::WelcomeDone => self.state.finish_welcome(),
             HitAction::SelectTab(tab) => {
                 self.state.tab = tab;
+                self.state.refresh_cards();
                 self.state.board_scroll = 0;
                 self.state.menu_open = true;
             }
@@ -192,7 +194,8 @@ impl App {
             Key::Named(NamedKey::F2) => self.handle_action(HitAction::SelectTab(BoardTab::Tasks)),
             Key::Named(NamedKey::F3) => self.handle_action(HitAction::SelectTab(BoardTab::Study)),
             Key::Named(NamedKey::F4) => self.handle_action(HitAction::SelectTab(BoardTab::Rooms)),
-            Key::Named(NamedKey::F5) => self.handle_action(HitAction::SelectTab(BoardTab::More)),
+            Key::Named(NamedKey::F5) => self.handle_action(HitAction::SelectTab(BoardTab::Ops)),
+            Key::Named(NamedKey::F6) => self.handle_action(HitAction::SelectTab(BoardTab::More)),
             Key::Named(NamedKey::Enter) => {
                 if self.state.draft.is_some() {
                     self.state.submit_draft();

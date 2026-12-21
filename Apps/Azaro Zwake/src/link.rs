@@ -78,6 +78,8 @@ pub enum Msg {
 
 pub struct Job {
     pub prompt: String,
+    /// Core rules sent on every turn so long conversations never drift from ZWAKE.md
+    pub system: Option<String>,
     pub model: Option<String>,
     pub session: Option<String>,
     /// how hard to think, None is the program's own
@@ -185,6 +187,14 @@ fn kill_tree(pid: u32) {
         command.args(["-KILL", "--", &format!("-{pid}")]);
     }
     let _ = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+/// A command that never opens a console window when started from Zwake Main
+pub fn new_hidden(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000); // CREATE_NO_WINDOW
+    command
 }
 
 /// On Linux the program gets its own process group, so it and what it starts can be killed together.

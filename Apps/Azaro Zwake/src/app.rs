@@ -324,6 +324,8 @@ pub struct App {
     #[cfg(test)]
     sent_model: Option<String>,
     #[cfg(test)]
+    sent_system: Option<String>,
+    #[cfg(test)]
     filter_calls: usize,
     #[cfg(test)]
     pick_hook: Option<Box<dyn Fn(&str) -> Option<String>>>,
@@ -549,6 +551,8 @@ impl App {
             pending_pick_rerun: None,
             #[cfg(test)]
             sent_model: None,
+            #[cfg(test)]
+            sent_system: None,
             #[cfg(test)]
             filter_calls: 0,
             #[cfg(test)]
@@ -947,12 +951,14 @@ impl App {
             Kind::Codex => false,
         };
         let cwd = self.worktrees.get(&self.room_name(chat)).map(|w| w.path.clone());
-        let job = Job { prompt, model, session, effort, mcp, cwd, stop: stop.clone() };
+        let system = (!self.team[index].is_doctor()).then(|| self.store.zwake_core()).filter(|s| !s.is_empty());
+        let job = Job { prompt, system, model, session, effort, mcp, cwd, stop: stop.clone() };
         self.turns_started += 1;
         self.turn = Some(Turn { id: self.turns_started, writes: None, member: index, chat, reply: String::new(), auto, stop, stopped: false, visual: None, key, piped, usage: None, started: Instant::now(), context: 0, compacting: None });
         #[cfg(test)]
         if self.offline {
             self.sent_model = job.model;
+            self.sent_system = job.system;
             self.sent = job.prompt;
             return;
         }
@@ -3021,6 +3027,7 @@ impl App {
         }
         match desk::launch_room(Path::new(&room.path)) {
             Ok(desk::TerminalLaunch::AzaroTerminal) => self.note(&format!("opened {} in a new Azaro Terminal window", room.name)),
+            Ok(desk::TerminalLaunch::DefaultShell) => self.note(&format!("opened {} in the default terminal", room.name)),
             Err(e) => self.note(&e),
         }
     }
@@ -3032,6 +3039,7 @@ impl App {
         }
         match desk::launch_shell(&self.folder, (!cmd.trim().is_empty()).then_some(cmd)) {
             Ok(desk::TerminalLaunch::AzaroTerminal) => self.note("opened Azaro Terminal"),
+            Ok(desk::TerminalLaunch::DefaultShell) => self.note("opened default terminal"),
             Err(e) => self.note(&e),
         }
     }
@@ -4722,7 +4730,7 @@ impl App {
                     // too long to show the judge whole means you read it yourself
                     if self.team[judge].paid() && self.store.limiter().reached().is_some() {
                         details.insert(0, "daily Claude limit reached, so this comes to you".into());
-                    } else if details.iter().map(String::len).sum::<usize>() < 6000 {
+                    } else if details.iter().map(String::len).sum::<usize>() < crate::store::MAX_BRIEF_CHARS {
                         return self.ask_judge(judge, who, name, details, reply);
                     }
                 } else if auto_allows(auto, &self.room_folder(chat), &name, &input) || writes.is_some_and(|dir| auto_allows(AfterGo::Edits, &dir, &name, &input)) {
@@ -4886,6 +4894,25 @@ mod tests {
 
     fn tap(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
         app.key(KeyEvent::new(code, modifiers));
+    }
+
+    #[test]
+    fn long_zwake_md_reaches_agent_whole_on_turn_one_and_turn_two() {
+        let (mut app, _rx) = app();
+        let file = app.store.data.join("shared/ZWAKE.md");
+        let long_rules = format!("{}TAIL-RULE-CHECK", "x".repeat(8_000));
+        std::fs::write(&file, &long_rules).unwrap();
+
+        type_line(&mut app, "@claude first");
+        assert!(app.sent.contains(&long_rules), "turn 1 prompt must carry full ZWAKE.md");
+        assert_eq!(app.sent_system.as_deref(), Some(long_rules.as_str()), "turn 1 system must carry full ZWAKE.md");
+
+        app.event("claude", Event::Session { id: "s1".into(), model: "m".into() });
+        reply(&mut app, "claude", "ok");
+
+        type_line(&mut app, "@claude second");
+        assert_eq!(app.sent_system.as_deref(), Some(long_rules.as_str()), "turn 2 system must carry full ZWAKE.md");
+        assert!(!app.sent.contains("<zwake>\nYou are"), "turn 2 prompt still skips full briefing");
     }
 
     #[test]
