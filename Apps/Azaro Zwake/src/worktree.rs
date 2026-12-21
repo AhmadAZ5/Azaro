@@ -2,7 +2,7 @@
 use crate::setup::looks_secret;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreeInfo {
@@ -65,7 +65,7 @@ impl DiffReport {
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
+    let out = crate::link::new_hidden("git")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -480,7 +480,7 @@ pub fn pr_prep(folder: &Path) -> Result<String, String> {
     let dirty = dirty_count(&repo);
     let remote = run_git(&repo, &["remote", "get-url", "origin"]).ok().map(|s| s.trim().to_string());
     let ahead = run_git(&repo, &["log", "--oneline", "-n", "5"]).unwrap_or_default();
-    let has_gh = Command::new("gh").arg("--version").stdin(Stdio::null()).output().is_ok_and(|o| o.status.success());
+    let has_gh = crate::link::new_hidden("gh").arg("--version").stdin(Stdio::null()).output().is_ok_and(|o| o.status.success());
 
     let mut lines = vec![format!("Branch: {branch}")];
     if dirty > 0 {

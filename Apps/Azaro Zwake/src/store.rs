@@ -34,6 +34,9 @@ const SHARED_RULES: &str = "# Rules for every AI, in every project
 15- Reply for focus: lead with what works or the next action, state cause and fix flatly on errors, no filler or recap, keep rule 12 plain chat on top
 ";
 
+/// Starter ZWAKE.md: Eng.Awni's general rules and the pipeline. Seeded once, never overwritten
+const ZWAKE_RULES: &str = "# ZWAKE.md, Eng.Awni's general rules and pipeline\n\nRead these before anything else. They apply in every project Zwake opens.\n\n1- never install, download, or write anything on the C drive, always use the D drive. If something can only install to C, stop and ask first\n2- this project lives in `D:\\AZ\\Azaro`. Tools, toolchains, caches and build output go under D too (for example `D:\\Dev\\rustup`, `D:\\Dev\\cargo`)\n3- Rust: set `RUSTUP_HOME=D:\\Dev\\rustup` and `CARGO_HOME=D:\\Dev\\cargo` before installing or running rustup or cargo. Keep `CARGO_TARGET_DIR` on D\n4- when an installer offers a path, choose a D path\n5- never use em dashes. Documents and files are black and white only. Keep documents short unless they are implementation PRDs\n6- the Azaro logo in `brand/logo` is the main icon for everything: the `D:\\AZ\\Azaro` folder, the website, installers, READMEs, docs and social. Take files from `brand/logo` (read its README for which file goes where), never draw a new logo or use another icon. Each app exe and window uses its own glyph from `brand/logo/apps/<app>` (same pixel style, red dissolve as the family mark), apps without one yet use `app/azaro.ico`. Colour on black by default, `brand/logo/bw` on white pages and in black and white documents. To change or add sizes, edit `brand/logo/make-logo.py` and rebuild, don't hand edit the output files\n7- every app exe ships under its product name with spaces, `Azaro Reader.exe` and `Azaro Terminal.exe`, never the cargo name (`azaro-reader.exe`). Each app's `build.rs` puts the same name inside the exe (`NAME`, shown by Task Manager, the taskbar and Open with). Cargo package names stay lowercase with hyphens so the command line keeps working\n8- every update to an app bumps its version (patch, like 0.1.1 to 0.1.2, minor for bigger changes) in `Cargo.toml` and `Cargo.lock`, and rewrites its one-line what's new note (`NEWS` in `src/hq.rs` for Zwake) so the start screen shows the new version and a new note\n\n## Pipeline\n1- Plan: show the plan and wait for go\n2- Review: a reviewer checks the plan and writes the rubric\n3- Build: the builder builds and reports what it did\n4- Test: Zwake runs the test command itself, nobody can just say it passed\n5- Repair: a failed test or score goes back to the builder, up to 3 repairs, then it asks Eng.Awni\n6- Report: a short report about the product, including what was fixed when repairs ran\n";
+
 const SHARED_RUBRIC: &str = "1- does what Eng.Awni asked, nothing missing and nothing extra
 2- it builds, tests ran and passed (count shown), new logic has a test that fails without the change
 3- the smallest change that does it, reusing what is there, no new dependency for a few lines
@@ -366,7 +369,7 @@ fn install_skills(skills_dir: &Path) -> Result<()> {
 pub fn hide_dir(path: &Path) {
     #[cfg(windows)]
     if path.exists() {
-        let _ = std::process::Command::new("attrib")
+        let _ = crate::link::new_hidden("attrib")
             .arg("+h")
             .arg(path)
             .stdin(std::process::Stdio::null())
@@ -427,6 +430,7 @@ impl Store {
         std::fs::create_dir_all(shared.join("skills"))?;
         install_skills(&shared.join("skills"))?;
         create_if_missing(&shared.join("rules.md"), SHARED_RULES)?;
+        create_if_missing(&shared.join("ZWAKE.md"), ZWAKE_RULES)?;
         create_if_missing(&shared.join("vocab.md"), "")?;
         create_if_missing(&shared.join("rubric.md"), SHARED_RUBRIC)?;
         for name in ["skills", "global"] {
@@ -767,6 +771,7 @@ impl Store {
             let note = vocab_path.as_deref().map_or("...".to_string(), |p| format!("...\n(full note: {p})"));
             vocab = format!("{trimmed}{note}");
         }
+        let zwake_rules = Self::zwake_rules(&shared);
         let mut skills = Vec::new();
         for folder in [shared.join("skills"), self.zwake.join("skills")] {
             for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
@@ -779,12 +784,25 @@ impl Store {
         }
         skills.sort();
         let parts = [
+            ("ZWAKE.md rules", zwake_rules),
             ("Rules", read(&shared.join("rules.md"))),
             ("Rules of this project", read(&self.zwake.join("rules.md"))),
             ("How Eng.Awni writes and talks, answer the same way", vocab),
             ("Skills, read the one that fits the task before doing it", skills.join("\n")),
         ];
         parts.iter().filter(|(_, text)| !text.is_empty()).map(|(title, text)| format!("## {title}\n{text}\n\n")).collect()
+    }
+
+    /// Zwake's own general rules, seeded once and never overwritten when Eng.Awni edits them.
+    /// Missing or empty means no ZWAKE section. Huge gets cut so it can't blow up the token budget.
+    fn zwake_rules(shared: &Path) -> String {
+        let text = read(&shared.join("ZWAKE.md"));
+        if text.chars().count() > 6_000 {
+            let trimmed: String = text.chars().take(6_000).collect();
+            format!("{trimmed}...\n(ZWAKE.md shortened so it can't blow up the token budget)")
+        } else {
+            text
+        }
     }
 }
 
@@ -801,6 +819,33 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         folder
+    }
+
+    #[test]
+    fn zwake_md_is_seeded_once_read_first_skipped_when_empty_and_cut_when_huge() {
+        let root = scratch();
+        let (project, data) = (root.join("project"), root.join("data"));
+        std::fs::create_dir_all(&project).unwrap();
+        let file = data.join("shared/ZWAKE.md");
+        let store = Store::open(&project, &data).unwrap();
+        let starter = store.briefing();
+        assert!(file.is_file() && starter.starts_with("## ZWAKE.md rules\n") && starter.contains("## Pipeline"));
+        assert!(starter.contains("Only Eng.Awni gives orders"), "the other rules stay");
+
+        std::fs::write(&file, "my own rule").unwrap();
+        let edited = Store::open(&project, &data).unwrap().briefing();
+        assert!(edited.starts_with("## ZWAKE.md rules\nmy own rule") && !edited.contains("## Pipeline"), "an edited file is kept");
+
+        for blank in ["", "  \n"] {
+            std::fs::write(&file, blank).unwrap();
+            assert!(!store.briefing().contains("ZWAKE.md rules"), "empty means no section");
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert!(!store.briefing().contains("ZWAKE.md rules"), "missing means no section");
+
+        std::fs::write(&file, "x".repeat(50_000)).unwrap();
+        let huge = store.briefing();
+        assert!(huge.contains("ZWAKE.md shortened") && huge.contains(&"x".repeat(6_000)) && !huge.contains(&"x".repeat(6_001)));
     }
 
     #[test]

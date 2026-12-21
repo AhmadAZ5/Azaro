@@ -461,6 +461,7 @@ fn open_page(path: &Path) {
 
 impl App {
     pub fn new(folder: PathBuf, store: Store, tx: Sender<Msg>) -> Self {
+        metrics::begin(store.chat_id);
         let parked = store.team();
         let parked_groups = store.groups();
         let opened_at = store.history(GLOBAL).len();
@@ -600,6 +601,18 @@ impl App {
 
     pub fn group_at(&self, chat: usize) -> Option<usize> {
         chat.checked_sub(1 + self.team.len()).filter(|&g| g < self.groups.len())
+    }
+
+    /// The model this chat's AI is set to, and what it last ran on when that differs (the filter can switch one turn)
+    pub fn chat_model_tag(&self) -> Option<String> {
+        let member = match self.group_at(self.chat_id()) {
+            Some(g) => self.team.iter().find(|m| m.name == self.groups[g].lead)?,
+            None => self.team.get(self.chat_id().checked_sub(1)?)?,
+        };
+        Some(match member.model.as_deref() {
+            Some(set) if !member.used_model.is_empty() && member.used_model != set => format!("{set}, ran {}", member.used_model),
+            _ => member.model_label().to_string(),
+        })
     }
 
     fn room_name(&self, chat: usize) -> String {
@@ -1091,6 +1104,7 @@ impl App {
         };
 
         self.last_filtered = Some((chat, prompt.to_string(), self.main_mode));
+        metrics::record(&self.store.zwake, json!({"t": "pick", "model": chosen.effective_model(), "free": chosen.free_model.is_some(), "reason": chosen.reason}));
         if let Some(free_id) = &chosen.free_model {
             self.picked_model = Some(free_id.clone());
             self.filter_fallback = Some((chat, prompt.to_string(), chosen.fallback_model.to_string()));
@@ -1563,6 +1577,7 @@ impl App {
                     self.tell(chat, &format!("autopilot is waiting: {why}. Then say go here and it carries on"));
                     return self.ping("autopilot needs you");
                 }
+                metrics::record(&self.store.zwake, json!({"t": "step", "stage": pipeline.label(), "who": who}));
                 let key = format!("{}:{}", if pipeline.judging() { "check" } else { "build" }, pipeline.room);
                 if let (Stage::Score, Some(name)) = (pipeline.stage, pipeline.save.clone()) {
                     let changed = save::changes(&self.folder, &name)
@@ -1594,7 +1609,10 @@ impl App {
                 self.asked = (chat, format!("go: {job}"));
                 self.start_turn(index, Some((prompt, key)));
             }
-            Next::Check(command) => self.start_check(chat, command),
+            Next::Check(command) => {
+                metrics::record(&self.store.zwake, json!({"t": "step", "stage": pipeline.label()}));
+                self.start_check(chat, command)
+            }
             Next::Pause => {
                 self.paused = true;
                 self.rooms[chat].needs_you = true;
@@ -1785,6 +1803,7 @@ impl App {
             }
         }
         self.rooms[chat].lines.clear();
+        metrics::begin(self.store.chat_id);
         self.note(&format!("fresh memory for Chat {}, the old text stays in its chat.md", self.store.chat_id));
     }
 
@@ -1848,6 +1867,7 @@ impl App {
         }
         match self.store.switch_slot(target) {
             Ok(true) => {
+                metrics::begin(target);
                 for index in (0..self.team.len()).rev() {
                     self.leave_member(index);
                 }
@@ -2061,10 +2081,31 @@ impl App {
     }
 
     fn set_model(&mut self, index: usize, model: Option<String>) {
+        self.set_program(index, self.team[index].kind, model);
+    }
+
+    fn set_program(&mut self, index: usize, kind: Kind, model: Option<String>) {
+        let switched = self.team[index].kind != kind;
+        let limits = switched
+            .then(|| self.team.iter().find(|m| !m.is_doctor() && m.kind == kind && !m.limits.is_empty()).map_or(Vec::new(), |m| m.limits.clone()));
         let member = &mut self.team[index];
-        member.set_model(model);
-        let said = format!("{} is on {} from the next turn", display(&member.name), member.model_label());
+        let reset = member.set_program(kind, model);
+        if let Some(found) = limits {
+            member.limits = found;
+        }
+        let said = if switched {
+            format!("{} switched to {} ({}) and starts fresh from the next turn", display(&member.name), kind.name(), member.model_label())
+        } else {
+            format!("{} is on {} from the next turn", display(&member.name), member.model_label())
+        };
         self.save();
+        if reset {
+            let result = self.store.save_memory(&self.team[index]);
+            self.written(result);
+        }
+        if switched {
+            self.refresh_limits(kind);
+        }
         self.note(&said);
     }
 
@@ -2087,8 +2128,14 @@ impl App {
         match word {
             "/remove" => self.remove(index),
             "/model" => match args.get(1) {
-                Some(&id) if Kind::of_model(id) != self.team[index].kind => self.note("that model belongs to another program, /add a new teammate for it"),
-                Some(&id) => self.set_model(index, team::real_model(id).map(String::from)),
+                Some(&id) => {
+                    // "default" keeps the current program, a model or program name switches to it
+                    let kind = if id == "default" { self.team[index].kind } else { Kind::of_model(id) };
+                    if !kind.wired() {
+                        return self.note("codex is not wired yet");
+                    }
+                    self.set_program(index, kind, team::real_model(id).map(String::from));
+                }
                 None => self.pick_model(index),
             },
             _ => self.toggle(word, index),
@@ -5277,8 +5324,11 @@ CHECK: none");
         assert!(app.team[z].promoted && app.team[z].alive && app.team[z].model.as_deref() == Some("opus"));
         assert!(app.team[sara].muted && app.team[sara].kind == Kind::Gemini);
         type_line(&mut app, "/model z gemini-4-hydrogen-low");
-        assert_eq!(app.team[z].model.as_deref(), Some("opus"), "wrong program");
+        assert_eq!(app.team[z].kind, Kind::Gemini);
+        assert_eq!(app.team[z].model.as_deref(), Some("gemini-4-hydrogen-low"));
         type_line(&mut app, "/model z haiku");
+        assert_eq!(app.team[z].kind, Kind::Claude);
+        assert_eq!(app.team[z].model.as_deref(), Some("haiku"));
         type_line(&mut app, "/remove sara");
         type_line(&mut app, "/remove claude");
         assert!(app.members() == 2 && app.rooms.len() == 3, "claude can be removed too, codex is not saved");
@@ -5303,6 +5353,57 @@ CHECK: none");
         reply(&mut app, "claude", "first\nsecond");
         assert_eq!(app.copied(false).as_deref(), Some("first\nsecond"));
         assert!(app.copied(true).unwrap().contains("Eng.Awni: a"));
+    }
+
+    #[test]
+    fn model_switches_program_and_starts_fresh_session() {
+        let folder = scratch();
+        let (mut app, _rx) = App::for_test(&folder);
+        type_line(&mut app, "/add z claude");
+        type_line(&mut app, "/add sara gemini");
+        let rooms = app.rooms.len();
+        let claude_limit = crate::limits::Limit { label: "5h".into(), left: 88, resets: 0 };
+        let z = team::find(&app.team, "z").unwrap();
+        app.team[z].limits.push(claude_limit.clone());
+
+        let sara = team::find(&app.team, "sara").unwrap();
+        let talk = app.team[sara].talks.entry(GLOBAL.into()).or_default();
+        talk.session = Some("gem-old".into());
+        talk.briefed = 3;
+        talk.roster = 7;
+        talk.nudged = true;
+        app.team[sara].used_model = "gemini-old".into();
+        app.team[sara].limits.push(crate::limits::Limit { label: "day".into(), left: 45, resets: 0 });
+
+        type_line(&mut app, "/model sara default");
+        assert_eq!(app.team[sara].kind, Kind::Gemini);
+        assert_eq!(app.team[sara].talks[GLOBAL].session.as_deref(), Some("gem-old"));
+
+        type_line(&mut app, "/model sara codex");
+        assert_eq!(app.team[sara].kind, Kind::Gemini);
+        assert!(said(&app, "codex is not wired yet"));
+
+        type_line(&mut app, "/model sara sonnet");
+        assert_eq!(app.rooms.len(), rooms);
+        assert_eq!(app.team[sara].kind, Kind::Claude);
+        assert_eq!(app.team[sara].model.as_deref(), Some("sonnet"));
+        assert!(app.team[sara].used_model.is_empty());
+        assert_eq!(app.team[sara].limits, vec![claude_limit]);
+        let talk = &app.team[sara].talks[GLOBAL];
+        assert!(talk.session.is_none() && talk.briefed == 0 && talk.roster == 0 && !talk.nudged);
+        assert!(said(&app, "Sara switched to claude (sonnet) and starts fresh from the next turn"));
+        drop(app);
+
+        let (mut app, _rx) = App::for_test(&folder);
+        let sara = team::find(&app.team, "sara").unwrap();
+        assert_eq!(app.team[sara].kind, Kind::Claude);
+        assert_eq!(app.team[sara].model.as_deref(), Some("sonnet"));
+        assert!(app.team[sara].talks.get(GLOBAL).is_none_or(|t| t.session.is_none()));
+
+        type_line(&mut app, "/model sara gemini");
+        assert_eq!(app.team[sara].kind, Kind::Gemini);
+        assert!(app.team[sara].model.is_none());
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

@@ -51,7 +51,7 @@ pub fn base() -> Command {
 }
 
 pub fn command_for(mcp: bool) -> Command {
-    let mut command = Command::new(program());
+    let mut command = crate::link::new_hidden(program());
     command
         .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
         .env_remove("CLAUDECODE")
@@ -218,7 +218,7 @@ mod tests {
     fn a_gateway_model_never_gets_the_claude_sign_in() {
         assert_eq!(gateway("ollama:qwen2.5-coder:7b"), Some(("ollama", "qwen2.5-coder:7b")));
         assert!(gateway("opus").is_none() && gateway("ollama:").is_none() && gateway("other:x").is_none());
-        let mut command = Command::new("x");
+        let mut command = crate::link::new_hidden("x");
         assert_eq!(reroute(&mut command, "omni", "glm"), "glm");
         let env: std::collections::HashMap<_, _> = command.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.is_some())).collect();
         assert!(env["ANTHROPIC_AUTH_TOKEN"] && env["ANTHROPIC_BASE_URL"] && !env["ANTHROPIC_API_KEY"] && !env["CLAUDE_CODE_OAUTH_TOKEN"]);

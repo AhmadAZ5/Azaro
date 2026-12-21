@@ -6,7 +6,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -170,7 +170,7 @@ fn detect_lan_ip() -> Option<String> {
 }
 
 fn detect_tailscale_ip() -> Option<String> {
-    let out = Command::new("tailscale").args(["ip", "-4"]).stdin(Stdio::null()).output().ok()?;
+    let out = crate::link::new_hidden("tailscale").args(["ip", "-4"]).stdin(Stdio::null()).output().ok()?;
     if !out.status.success() {
         return None;
     }

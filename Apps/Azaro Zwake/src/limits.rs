@@ -127,7 +127,7 @@ pub fn fetch(kind: Kind) -> Result<Vec<Limit>> {
             })
         }
         Kind::Codex => {
-            let mut command = Command::new(if cfg!(windows) { "codex.cmd" } else { "codex" });
+            let mut command = crate::link::new_hidden(if cfg!(windows) { "codex.cmd" } else { "codex" });
             command.arg("app-server");
             let requests = [
                 json!({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "zwake", "version": env!("CARGO_PKG_VERSION")}}}),
@@ -137,7 +137,7 @@ pub fn fetch(kind: Kind) -> Result<Vec<Limit>> {
             ask_json(command, &requests, |event| (event["id"] == 2).then(|| from_codex(&event["result"]["rateLimits"])))
         }
         Kind::Gemini => {
-            let out = Command::new(crate::gemini::program()).arg("usage").stdin(Stdio::null()).output()?;
+            let out = crate::link::new_hidden(crate::gemini::program()).arg("usage").stdin(Stdio::null()).output()?;
             Ok(from_agy(&String::from_utf8_lossy(&out.stdout)))
         }
     }

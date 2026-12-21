@@ -6,6 +6,8 @@ A team of AI coding agents in one terminal, with one set of rules and a chat you
 
 v0.1: autopilot, talk between AIs, hiring, `/metrics`, editor keys and mouse. Claude and Gemini work, any number of teammates. Codex can be set up but does not run yet. [PRD](docs/Azaro%20Zwake%20Product%20Requirements%20Document.md)
 
+ZWAKE.md (in `azaro-zwake-data/shared`) holds your general rules and the pipeline, written once and never overwritten. It is added to every AI's briefing. If missing or empty, Zwake skips it. If huge, Zwake cuts it to a set size so it can't blow up the token budget.
+
 ## Use
 
 ```
@@ -22,7 +24,7 @@ Right click a folder and pick `Open in Zwake` (Windows 11: under `Show more opti
 4. In global everyone alive answers, one after the other (the right hand first), and each reads what the others said as information, not orders. Global lines carry a chat tag (`- Chat 2, Eng.Awni: ... OVERR`); an AI only answers messages for its own chat number and reads other chats and older untagged lines as information. `@name` anywhere in a message wakes only those tagged. A private chat is never handed to anyone else
 5. `NEED ENG.AWNI`: `y` allows, `n` refuses. `y` only counts once the end of the request has been on screen and your line is empty. Reading and read only commands run without asking. A message that is `go`, `go a`, `go: ...` or `go, ...` lets Claude run without asking in the turns that answer it (`/settings` can narrow that to file edits or turn it off). "go check this" does not count
 6. Each desk shows what is left of its limits and when they reset: 5 hours and week for Claude and Gemini, Codex's free plan only has a 30 day one. Checked on start, after every turn and with `/limits`, no message is sent to a model
-7. **Gemini does not bother you**: Zwake says yes for you to what it asks, except what is risky. Its desk says `ASKS IF RISKY`. It is not limited to this folder, and allow rules in your own `agy` settings never reach Zwake. Claude's user settings are not loaded
+7. **Gemini does not bother you**: it runs with skip permissions, so it never asks, and Zwake only warns when a call looks risky, it cannot stop it. Its desk says `WARNS IF RISKY`. It is not limited to this folder, and allow rules in your own `agy` settings never reach Zwake. Claude's user settings are not loaded
 A paste of several lines stays one message, `Enter` sends it
 
 ## Typing and reading
@@ -193,7 +195,7 @@ Every mode adds AGENTS.md (with CLAUDE.md and GEMINI.md pointing to it), README.
 ## Other
 
 ```
-/settings               ping, sound, rings, what go allows, default models, group turn limit, cheaper Claude models
+/settings               ping, sound, rings, what go allows, default models, group turn limit, colour theme, cheaper Claude models
 /metrics                charts of tokens, time, RAM and builds
 /fullsecurity           autopilot off or on
 /mcp [enable|disable claude|gemini]   Claude gets only the Supabase MCP (on by default), Gemini none, saved for all projects
@@ -235,6 +237,8 @@ In your project, made on first run and used after that. It ignores itself in git
 ```
 
 Next to the app, for every project: `azaro-zwake-data/shared/` with `rules.md`, `vocab.md`, `rubric.md`, `USER.md` and `skills/` (seeded from `skills/` next to the app: `icm-architect`, `ponytail`, `prompt-master`, `i-have-adhd`, `unslop`, `copywriting`, `brag-slim`, `brag`, `mem-search`, `understand`, and `codixel` (pixel art from a reference image, by mankidev, MIT), all tuned for Zwake and Azaro; skills load only on demand). Existing skills and an already-edited `rules.md` are never overwritten, so use a new data folder or remove `rules.md` to pick up new default rules. If `vocab.md` is just the path of a file, that file is read
+
+Colour themes (Default, Midnight, Paper, Amber, Forest): pick one in Azaro Zwake Main under Menu, More, Colour theme, or in `/settings`. Both save it in `options.json`, and an unknown name uses Default. Design notes and rendered frames are in `docs/research/`.
 
 `azaro-zwake-data/options.json` keeps `/settings`, outside the project so a project folder can't loosen your approvals. `limiter.json` beside it keeps the daily limit and today's count, and `seen.txt` marks which version's what's new note was already shown in the chat welcome
 

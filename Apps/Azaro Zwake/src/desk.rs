@@ -508,7 +508,7 @@ pub fn sync_feeds(urls: &[String]) -> Result<Vec<CalEvent>, String> {
         } else {
             "ICS"
         };
-        let out = Command::new("curl")
+        let out = crate::link::new_hidden("curl")
             .args(["-sL", "-m", "15", url])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -839,54 +839,26 @@ pub fn apply_reply(reply: &str, desk: &mut Desk, workspace: &Path) -> ApplyOutco
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TerminalLaunch {
     AzaroTerminal,
-    DefaultShell,
 }
 
-#[cfg(windows)]
-fn ps_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
-/// Builds the command to open a terminal in `folder`, using Azaro Terminal when installed
-/// and falling back to the OS default shell when `terminal` is `None`.
+/// Builds the command to open a terminal in `folder` inside Azaro Terminal. There is no other terminal:
+/// when Azaro Terminal is missing this says so instead of opening a cmd or PowerShell window.
 pub fn launch_terminal_command(terminal: Option<&Path>, folder: &Path, program: Option<&Path>, args: &[&str]) -> Result<(Command, TerminalLaunch), String> {
     if !folder.is_dir() {
         return Err(format!("folder missing: {}", folder.display()));
     }
-    let (mut cmd, kind) = if let Some(term) = terminal {
-        let mut c = Command::new(term);
-        if let Some(prog) = program {
-            c.arg(prog).args(args);
-        }
-        (c, TerminalLaunch::AzaroTerminal)
-    } else {
-        #[cfg(windows)]
-        let c = {
-            let mut c = Command::new("powershell");
-            c.arg("-NoExit");
-            if let Some(prog) = program {
-                let mut parts = vec![ps_quote(&prog.to_string_lossy())];
-                parts.extend(args.iter().map(|a| ps_quote(a)));
-                c.arg("-Command").arg(format!("& {}", parts.join(" ")));
-            }
-            c
-        };
-        #[cfg(not(windows))]
-        let c = {
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".to_string());
-            let mut c = Command::new(shell);
-            if let Some(prog) = program {
-                c.arg("-lc").arg("exec \"$@\"").arg("sh").arg(prog).args(args);
-            }
-            c
-        };
-        (c, TerminalLaunch::DefaultShell)
+    let Some(term) = terminal else {
+        return Err("Azaro Terminal.exe not found, build Apps/Azaro Terminal first".into());
     };
+    let mut cmd = crate::link::new_hidden(term);
+    if let Some(prog) = program {
+        cmd.arg(prog).args(args);
+    }
     cmd.current_dir(folder).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    Ok((cmd, kind))
+    Ok((cmd, TerminalLaunch::AzaroTerminal))
 }
 
-/// Rooms open in Azaro Terminal when installed, or fall back to the default shell
+/// Rooms open in Azaro Terminal
 pub fn launch_room_command(terminal: &Path, exe: &Path, room_path: &Path) -> Result<Command, String> {
     let room_str = room_path.to_string_lossy();
     let (cmd, _) = launch_terminal_command(Some(terminal), room_path, Some(exe), &["--folder", &room_str])?;
@@ -902,7 +874,7 @@ pub fn launch_room(room_path: &Path) -> Result<TerminalLaunch, String> {
     Ok(kind)
 }
 
-/// Opens a shell (or command) inside Azaro Terminal when installed, falling back to the default shell.
+/// Opens a shell (or command) inside Azaro Terminal.
 pub fn launch_shell(folder: &Path, command: Option<&str>) -> Result<TerminalLaunch, String> {
     let terminal = std::env::current_exe().ok().and_then(|exe| find_app_exe(&exe, "Azaro Terminal"));
     let trimmed = command.map(str::trim).filter(|s| !s.is_empty());
@@ -1018,7 +990,7 @@ pub fn briefing(desk: &Desk, workspace: &Path, today: &str) -> String {
             DROP: filename => room_name\n\
             OPEN: room_name\n\
             RUN: room_name => clear goal for the room team\n\
-         4- When you emit RUN:, Zwake runs that room's team in the background inside its folder with autopilot and main-only allow permissions, brings only risky steps or product choices to Eng.Awni, asks the room head alone whether it does the job for Eng.Awni, then opens the real app and checks it with screenshots, and wakes you to update the desk and report back in plain words.\n\
+         4- Before any RUN: lines, say in one plain sentence what you will do for each room, end with asking Eng.Awni if that is right, and write nothing else. Zwake shows that as a plan and starts it only after he types yes. When he says no, ask what to change and make a new plan. When a room runs, its team works inside its folder with autopilot and main-only allow permissions, brings only risky steps or product choices to Eng.Awni, asks the room head alone whether it does the job for Eng.Awni, then opens the real app and checks it with screenshots, and wakes you to update the desk and report back in plain words.\n\
          5- What the Azaro apps still lack is listed per app in {}\\<app>\\docs\\Missing features.md. Read those when Eng.Awni asks what is missing.\n\
          Today: {today}.\n\
          DropPoint files: {}\n\
@@ -1064,7 +1036,7 @@ pub fn launch_main_app() -> Result<String, String> {
     let Some(main_exe) = find_zwake_main_exe(&exe) else {
         return Err("Azaro Zwake Main.exe not found yet, build Apps/Azaro Zwake Main first".into());
     };
-    Command::new(&main_exe).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("could not launch Zwake Main: {e}"))?;
+    crate::link::new_hidden(&main_exe).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("could not launch Zwake Main: {e}"))?;
     Ok("opened Azaro Zwake Main".into())
 }
 
@@ -1088,6 +1060,10 @@ pub fn find_app_exe(current_exe: &Path, app: &str) -> Option<PathBuf> {
         candidates.push(dir.join(&file));
         candidates.push(dir.join("..").join(app).join("dist").join(&file));
         candidates.push(dir.join("..").join("..").join(app).join("dist").join(&file));
+    }
+    // Zwake Main lives inside Zwake, in its main folder
+    if app == "Azaro Zwake Main" {
+        candidates.push(Path::new(r"D:\AZ\Azaro\Apps\Azaro Zwake\main\dist").join(&file));
     }
     candidates.push(Path::new(r"D:\AZ\Azaro\Apps").join(app).join("dist").join(&file));
     candidates.into_iter().find(|p| p.is_file())
@@ -1237,7 +1213,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_launch_uses_azaro_terminal_and_falls_back_to_default_shell() {
+    fn terminal_launch_uses_azaro_terminal_and_never_falls_back_to_a_shell() {
         let dir = std::env::temp_dir();
         let (azaro_cmd, kind) = launch_terminal_command(
             Some(Path::new("Azaro Terminal.exe")),
@@ -1249,15 +1225,7 @@ mod tests {
         assert_eq!(kind, TerminalLaunch::AzaroTerminal);
         assert_eq!(azaro_cmd.get_program(), std::ffi::OsStr::new("Azaro Terminal.exe"));
 
-        let (fallback_cmd, kind) = launch_terminal_command(
-            None,
-            &dir,
-            Some(Path::new("Azaro Zwake.exe")),
-            &["--folder", "."],
-        )
-        .unwrap();
-        assert_eq!(kind, TerminalLaunch::DefaultShell);
-        let prog = fallback_cmd.get_program().to_string_lossy().to_ascii_lowercase();
-        assert!(prog.contains("powershell") || prog.contains("sh"));
+        let err = launch_terminal_command(None, &dir, Some(Path::new("Azaro Zwake.exe")), &["--folder", "."]).err().unwrap();
+        assert!(err.contains("Azaro Terminal.exe not found"), "no cmd or PowerShell window as a fallback");
     }
 }
