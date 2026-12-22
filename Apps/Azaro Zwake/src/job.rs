@@ -105,7 +105,8 @@ impl Log {
     fn add(&self, who: &str, what: &str, try_n: u32) {
         let line = json!({"t_ms": self.start.elapsed().as_millis() as u64, "who": who, "what": what, "try": try_n}).to_string();
         if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&self.events) {
-            let _ = writeln!(f, "{line}");
+            // one write per line: agents log at the same time and pieces would interleave
+            let _ = f.write_all(format!("{line}\n").as_bytes());
         }
     }
 }
