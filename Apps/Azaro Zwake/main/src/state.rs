@@ -96,6 +96,8 @@ pub struct ActiveRoomJob {
     pub started: u64,
     /// (unix seconds, what happened), the story shown when the card is opened
     pub log: Vec<(u64, String)>,
+    /// product questions Zwake already answered for him in this job
+    pub answered: u32,
 }
 
 /// A job that ended, kept so its card and result stay readable and go can run it again
@@ -178,6 +180,11 @@ const CHECK_RULES: &str = "6- To look at folders without changing anything, prop
 
 const HELP: &str = "/model shows or changes who works in each room\n/check <folder> <question> reads a folder with several agents\n\
     /timer <minutes> starts a focus timer\n/sync reads your calendars again\n/drop <path> saves a file\n/clear empties this chat";
+
+/// He asked for results, not questions. After this many in one job something is off and it goes to him
+const AUTO_ANSWERS: u32 = 3;
+const AUTO_ANSWER: &str = "Zwake answering for Eng.Awni: take the option you recommend (the safest one if you recommend none) and carry on. \
+    Never delete, submit, send, push to main, spend money or use saved keys or passwords. List every choice you made this way in your final report.";
 
 /// Marks a proposed job that only reads
 const CHECK: &str = "check: ";
@@ -1060,6 +1067,7 @@ impl MainState {
             cancel,
             started: unix_now(),
             log: vec![(unix_now(), "Started".into())],
+            answered: 0,
         });
         self.push_chat(MsgRole::System, &room.name, &format!("Started: {goal}"));
         true
@@ -1170,6 +1178,12 @@ impl MainState {
             }
             RoomEvent::AskProduct { who, question, reply } => {
                 self.room_jobs[pos].log.push((unix_now(), format!("{who} asked: {question}")));
+                if self.room_jobs[pos].answered < AUTO_ANSWERS {
+                    self.room_jobs[pos].answered += 1;
+                    self.push_chat(MsgRole::System, &room_name, "The team had a question. I told it to take its own recommended choice, you will see it in the report.");
+                    let _ = reply.send(Some(AUTO_ANSWER.into()));
+                    return;
+                }
                 self.push_chat(MsgRole::System, &room_name, &format!("{who} asks: {question}"));
                 self.ask_you(id, PendingGate::Product { room: room_name, who, question, reply });
             }
@@ -1402,6 +1416,10 @@ pub mod tests {
         s.send_input("yes");
         assert!(got_a.recv().unwrap() && !got_b.recv().unwrap());
 
+        let (auto, got_auto) = channel();
+        room_event(&mut s, id, RoomEvent::AskProduct { who: "zaid".into(), question: "a or b".into(), reply: auto });
+        assert!(got_auto.recv().unwrap().unwrap().contains("recommend"), "Zwake answers for him");
+        s.room_jobs[0].answered = AUTO_ANSWERS;
         let (c, got_c) = channel();
         room_event(&mut s, id, RoomEvent::AskProduct { who: "zaid".into(), question: "a or b".into(), reply: c });
         s.send_input("b please");
