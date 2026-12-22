@@ -182,7 +182,7 @@ pub fn sunrise(area: Rect, buffer: &mut Buffer, rise: f32, time: f32) {
 }
 
 pub const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
-pub const NEWS: &str = "group members now work in parallel, each in its own worktree";
+pub const NEWS: &str = "Enter is instant, parallel agents get your rules, and zwake foreman runs cheap agents at once";
 
 /// Keyed on both the version and line so either a bump or a rewording shows once
 pub fn seen_key() -> String {

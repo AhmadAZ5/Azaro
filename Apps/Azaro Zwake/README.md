@@ -4,7 +4,7 @@ A team of AI coding agents in one terminal, with one set of rules and a chat you
 
 ## Status
 
-v0.3.0: when the right hand hands tasks to two or more group members, each works at once in its own worktree (group-member), the right hand hears back once all are done, and /worktree merge decides what is kept. v0.2.1: /par runs a teammate in parallel in its own worktree, a plan missing sections is sent back up to 3 times, the Foreman writes its status file and obeys stop from Zwake Main. v0.2.0: neutral agent plug (`src/agent.rs`), parallel turns in separate worktrees, enforced doors (`src/doors.rs`, answer-list policy in `docs/answer-list-policy.md`), Foreman status registry (`src/registry.rs`, `src/foreman.rs`), full `ZWAKE.md` rules delivery (core every turn, raised cap), and Operations tab cards in Zwake Main. Claude and Gemini work, any number of teammates. Codex can be set up but does not run yet. [PRD](docs/Azaro%20Zwake%20Product%20Requirements%20Document.md)
+v0.4.0: Enter shows your message at once (the task filter runs in the background) and you can queue more while someone works. Parallel agents now get your full rules, settings edits always ask, and pings from Zwake Main count once per interval. New: `zwake foreman <folder> <goal>` runs one cheap agent per sub folder at the same time, read only, checks every SOURCE line by code, gives 3 tries then one Foreman try, and writes one report. v0.3.0: when the right hand hands tasks to two or more group members, each works at once in its own worktree (group-member), the right hand hears back once all are done, and /worktree merge decides what is kept. v0.2.1: /par runs a teammate in parallel in its own worktree, a plan missing sections is sent back up to 3 times, the Foreman writes its status file and obeys stop from Zwake Main. v0.2.0: neutral agent plug (`src/agent.rs`), parallel turns in separate worktrees, enforced doors (`src/doors.rs`, answer-list policy in `docs/answer-list-policy.md`), Foreman status registry (`src/registry.rs`, `src/foreman.rs`), full `ZWAKE.md` rules delivery (core every turn, raised cap), and Operations tab cards in Zwake Main. Claude and Gemini work, any number of teammates. Codex can be set up but does not run yet. [PRD](docs/Azaro%20Zwake%20Product%20Requirements%20Document.md)
 
 ZWAKE.md (in `azaro-zwake-data/shared`) holds your general rules and the pipeline, written once and never overwritten. Its short core is sent as system instructions on every turn, and the full file arrives whole in the briefing with no 6,000-character cut. If missing or empty, Zwake skips it.
 
@@ -13,6 +13,7 @@ ZWAKE.md (in `azaro-zwake-data/shared`) holds your general rules and the pipelin
 ```
 cd your-project
 zwake            opens HQ in the terminal you are in
+zwake foreman "D:\Uni\Y3S1" "what is missing"   one report from parallel read only agents
 zwake main       opens Azaro Zwake Main (standalone operations room; --tui for terminal desk)
 ```
 
