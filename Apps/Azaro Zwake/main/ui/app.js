@@ -102,7 +102,7 @@ function showWork() {
   $('doing').textContent = (t.doing || (t.text ? 'Writing' : 'Thinking')) + (took > 4 ? `, ${length(took)}` : '') + (t.queued ? `. ${many(t.queued, 'message')} waiting` : '');
 }
 function sizeStart() {
-  $('start').style.minHeight = `${$('log').clientHeight - 12}px`;
+  $('start').style.minHeight = `${$('log').clientHeight - 36}px`;
 }
 new ResizeObserver(() => { const stay = atEnd() || !$('start').hidden; sizeStart(); if (stay) toEnd(); }).observe($('log'));
 $('log').addEventListener('scroll', () => { $('jump').hidden = atEnd(); }, { passive: true });
@@ -502,11 +502,45 @@ $('intro').onclick = endIntro;
 function fitPixels() {
   const fit = (node, art, want) => { node.style.width = `${art * Math.max(1, Math.round((want / art) * devicePixelRatio)) / devicePixelRatio}px`; node.style.height = 'auto'; };
   fit(document.querySelector('.brand img'), 32, 32);
-  fit(document.querySelector('#start img'), 32, innerHeight <= 600 ? 64 : 96);
+  fit($('hero'), 48, innerHeight <= 600 ? 96 : 144);
   fit($('intro').firstElementChild, 96, 480);
 }
 addEventListener('resize', fitPixels);
 fitPixels();
+
+/** The start logo, alive: the Z is the icon's own pixels, the two waves are redrawn so they flow, the red pixels drift off */
+function hero() {
+  const INK = { W: '#fffba0', Y: '#fff601', y: '#d9a400', d: '#9c7400', A: '#a0fff9', C: '#00f1e7', c: '#00a8a2', e: '#00706c', R: '#ff4d5e' };
+  const c = $('hero').getContext('2d');
+  fetch('zwake48.txt').then((r) => r.text()).then((text) => {
+    const rows = text.trim().split(/\s+/);
+    const pixel = (x, y, ink) => { c.fillStyle = INK[ink]; c.fillRect(x, y, 1, 1); };
+    const spray = [];
+    rows.forEach((row, y) => [...row].forEach((ink, x) => { if (y >= 31 && x >= 34 && ink !== '.') spray.push({ x, y, ink }); }));
+    let beat = 0;
+    const draw = () => {
+      c.clearRect(0, 0, 48, 48);
+      rows.slice(0, 31).forEach((row, y) => [...row].forEach((ink, x) => { if (ink !== '.') pixel(x, y, ink); }));
+      // same height, length and thickness as the icon's waves (zwake-icon.py), only the phase moves
+      for (const [from, top] of [[2, 33], [9, 41]]) {
+        for (let x = from; x <= 34; x++) {
+          const y = top + Math.floor(2.1 * Math.sin((x - beat) * Math.PI / 9) + 0.5);
+          pixel(x, y, 'A'); pixel(x, y + 1, 'C'); pixel(x, y + 2, 'C'); pixel(x, y + 3, 'e');
+        }
+      }
+      for (const p of spray) {
+        const gone = (beat + p.x * 3 + p.y) % 12;
+        c.globalAlpha = 1 - gone / 14;
+        pixel(p.x + Math.floor(gone / 2), p.y - Math.floor(gone / 6), p.ink);
+      }
+      c.globalAlpha = 1;
+    };
+    draw();
+    // nothing to draw when the start screen is out of sight or Windows has animations off
+    setInterval(() => { if (!calm && !document.hidden && $('hero').offsetParent) { beat++; draw(); } }, 100);
+  });
+}
+hero();
 
 /* what Rust calls */
 const show = {

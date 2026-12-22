@@ -115,7 +115,7 @@ fn build_window(el: &tao::event_loop::EventLoop<Ui>) -> Result<Window, String> {
     #[cfg(windows)]
     let builder = {
         use tao::platform::windows::{IconExtWindows, WindowBuilderExtWindows};
-        // icon 1 is brand/logo/apps/zwake-main, put in the exe by build.rs
+        // icon 1 is Zwake's glyph, put in the exe by build.rs
         let icon = tao::window::Icon::from_resource(1, None).ok();
         builder.with_window_icon(icon.clone()).with_taskbar_icon(icon)
     };

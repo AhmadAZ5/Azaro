@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// One line about this version, on the start screen (CLAUDE.md rule 8)
-pub const NEWS: &str = "Say what you work on today: Zwake proposes a check per folder, and on your yes a Foreman takes each.";
+pub const NEWS: &str = "The Zwake logo is back, its waves flow, and the whole window moves and has colour.";
 
 /// Longer than any real message, short enough that a broken page can't fill the memory
 const MAX_COMMAND: usize = 4_000_000;
@@ -366,13 +366,14 @@ pub fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/" | "/index.html" => ("text/html; charset=utf-8", include_bytes!("../ui/index.html")),
         "/app.css" => ("text/css; charset=utf-8", include_bytes!("../ui/app.css")),
         "/app.js" => ("text/javascript; charset=utf-8", include_bytes!("../ui/app.js")),
-        "/mark.png" => ("image/png", include_bytes!("../../../../brand/logo/apps/zwake-main/hicolor/32x32/apps/azaro-zwake-main.png")),
+        "/mark.png" => ("image/png", include_bytes!("../../docs/icon/azaro-zwake-32.png")),
+        "/zwake48.txt" => ("text/plain; charset=utf-8", include_bytes!("../../docs/icon/zwake48.txt")),
         "/wordmark.svg" => ("image/svg+xml", include_bytes!("../../../../brand/logo/svg/wordmark.svg")),
         _ => return None,
     })
 }
 
-pub const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+pub const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /// The page itself and nothing on the internet. Windows serves zwake://localhost as http://zwake.localhost
 pub fn is_own_page(url: &str) -> bool {
