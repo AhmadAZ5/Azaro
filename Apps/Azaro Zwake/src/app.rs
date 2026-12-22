@@ -279,6 +279,7 @@ pub struct App {
     handout: Option<Handout>,
     foreman: crate::foreman::Foreman,
     foreman_beat: Instant,
+    main_seen: bool,
     bouncer: crate::doors::Bouncer,
     /// other turns running at the same time; `turn` is always one of the running ones when any runs
     running: Vec<Turn>,
@@ -544,6 +545,7 @@ impl App {
             turn: None,
             foreman: crate::foreman::Foreman::new(&session_name(&folder_for_foreman), "Z", folder_for_foreman.clone(), crate::doors::PING_MAX, Instant::now()),
             foreman_beat: Instant::now(),
+            main_seen: false,
             parallel_turns: HashMap::new(),
             handout: None,
             bouncer: crate::doors::Bouncer::default(),
@@ -1181,23 +1183,36 @@ impl App {
             return Err(format!("{name} already has a parallel turn running in {room}"));
         }
         member.working_since = Some(Instant::now());
-        let system = (!member.is_doctor()).then(|| self.store.zwake_core()).filter(|s| !s.is_empty());
+        let doctor = member.is_doctor();
+        let header = self.briefing_header(index, chat, false, false);
+        let (zwake, data) = (self.store.zwake.clone(), self.store.data.clone());
+        let brief = move || {
+            let text = if doctor { doctor::manual(&zwake, &data) } else { format!("{header}{}", Store::read_briefing(&zwake, &data)) };
+            let system = chat::trim_at_boundary(&text, crate::store::system_cap(&data));
+            (system, Store::read_notes(&zwake, &data))
+        };
         let stop = Stopper::default();
         self.turns_started += 1;
         let id = self.turns_started;
-        let job = Job { prompt, system: system.clone(), model, session: None, effort: None, mcp: false, cwd: Some(worktree_path.clone()), stop: stop.clone() };
+        let mut job = Job { prompt, system: None, model, session: None, effort: None, mcp: false, cwd: Some(worktree_path.clone()), stop: stop.clone() };
         self.parallel_turns.insert(
             slot_key.clone(),
             Turn { id, writes: Some(worktree_path.clone()), member: index, chat, reply: String::new(), auto: AfterGo::Edits, stop, stopped: false, visual: None, key: slot_key.clone(), piped: false, usage: None, started: Instant::now(), context: 0, compacting: None, checkin: false, side: false, task: String::new() },
         );
         #[cfg(test)]
         if self.offline {
+            let system = Some(brief().0).filter(|s| !s.is_empty());
             self.sent_parallel.push((slot_key, worktree_path, system));
             return Ok(id);
         }
         // events carry the slot key as their sender, so they never mix with the one main turn
         let link = self.link(&slot_key);
         thread::spawn(move || {
+            let (system, notes) = brief();
+            job.system = Some(system).filter(|s| !s.is_empty());
+            if !notes.is_empty() {
+                job.prompt = format!("<zwake>\n{notes}</zwake>\n\n{}", job.prompt);
+            }
             let done = crate::agent::run(kind, job, &link);
             link.send(Event::Done(done.err().map(|e| e.to_string())));
         });
@@ -3412,8 +3427,10 @@ impl App {
         }
         // Zwake Main answers a ping by touching main.ping, a Zwake Main that never ran is not counted as dead
         let ping = data.join("main.ping");
-        if let Ok(meta) = std::fs::metadata(&ping) {
-            let fresh = meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(120));
+        let fresh = std::fs::metadata(&ping).ok().and_then(|m| m.modified().ok()?.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(120));
+        // an old ping file from yesterday is not a Zwake Main that died
+        self.main_seen |= fresh;
+        if self.main_seen && self.foreman.state != "stopped" && self.foreman.ping_due(Instant::now()) {
             if let Ok(crate::doors::Ping::Stop) = self.foreman.tick_ping(Instant::now(), fresh, &self.folder.join("dropoff.md"), &chat::stamp()) {
                 self.stop_all();
             }
@@ -5498,8 +5515,7 @@ impl App {
                 // Doors gate comes first so blocked actions never auto-allow or reach the judge
                 let risk = match crate::doors::gate(&name, &input) {
                     crate::doors::Gate::Allow => None,
-                    crate::doors::Gate::Ask(why) if guard::risky(&name, &input).is_some() || self.allow => Some(why),
-                    crate::doors::Gate::Ask(_) => None,
+                    crate::doors::Gate::Ask(why) => Some(why),
                 };
                 let member = &self.team[index];
                 let (lead, doctor) = (member.promoted, member.is_doctor());
@@ -5704,6 +5720,30 @@ mod tests {
     }
 
     #[test]
+    fn a_parallel_agent_gets_the_project_rules_and_his_zwake_md() {
+        let (mut app, _rx) = app();
+        std::fs::write(app.store.zwake.join("rules.md"), "PROJECT-SECRET-RULE").unwrap();
+        std::fs::write(app.store.data.join("shared/ZWAKE.md"), "HIS-ZWAKE-RULE").unwrap();
+        let wt = app.folder.join("wt-rules");
+        std::fs::create_dir_all(&wt).unwrap();
+        app.start_parallel_turn(0, 0, wt, "task".into()).unwrap();
+        let system = app.sent_parallel[0].2.clone().unwrap();
+        assert!(system.contains("PROJECT-SECRET-RULE") && system.contains("HIS-ZWAKE-RULE"), "{system}");
+    }
+
+    #[test]
+    fn a_settings_edit_asks_even_when_go_allows_everything() {
+        let (mut app, _rx) = app();
+        app.options.after_go = AfterGo::All;
+        let index = team::find(&app.team, "claude").unwrap();
+        app.pretend_turn(index, 0);
+        app.turn.as_mut().unwrap().auto = AfterGo::All;
+        let path = app.folder.join(".claude").join("settings.json");
+        let answer = ask_with(&mut app, "claude", json!({"file_path": path}));
+        assert!(answer.try_recv().is_err() && app.ask.is_some(), "it waits for him, nothing is answered by itself");
+    }
+
+    #[test]
     fn parallel_turn_events_are_handled_apart_from_the_main_turn() {
         let (mut app, _rx) = app();
         let wt = app.folder.join("wt-par");
@@ -5765,6 +5805,20 @@ mod tests {
         assert!(app.handout.is_some());
         tap(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.handout.is_none() && app.parallel_turns.is_empty() && working(&app).is_none());
+    }
+
+    #[test]
+    fn an_old_ping_file_never_stops_a_session() {
+        let (mut app, _rx) = app();
+        let ping = app.store.data.join("main.ping");
+        std::fs::write(&ping, "x").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(86_400);
+        std::fs::File::options().write(true).open(&ping).unwrap().set_modified(old).unwrap();
+        for _ in 0..20 {
+            app.foreman_beat = Instant::now() - Duration::from_secs(10);
+            app.tick();
+        }
+        assert!(app.foreman.state != "stopped" && !app.folder.join("dropoff.md").exists());
     }
 
     #[test]

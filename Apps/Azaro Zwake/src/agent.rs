@@ -46,8 +46,9 @@ impl Agent for GeminiAgent {
         Kind::Gemini.name()
     }
 
+    // runs with skip permissions, so nothing stands in front of its actions yet
     fn gate(&self) -> GateMode {
-        GateMode::Hook
+        GateMode::None
     }
 
     fn turn(&self, job: Job, link: &Link) -> io::Result<()> {
@@ -126,7 +127,7 @@ mod tests {
     fn fake_agent_plugs_in_without_changing_anything_else() {
         let mut reg = default_registry();
         assert_eq!(reg.get("claude").map(Agent::gate), Some(GateMode::Hook));
-        assert_eq!(reg.get("gemini").map(Agent::gate), Some(GateMode::Hook));
+        assert_eq!(reg.get("gemini").map(Agent::gate), Some(GateMode::None));
 
         reg.register(Box::new(FakeAgent));
         assert_eq!(reg.get("fake").map(Agent::gate), Some(GateMode::Tools));

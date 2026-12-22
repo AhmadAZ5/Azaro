@@ -94,6 +94,11 @@ impl Foreman {
         registry::write(data_dir, &self.status_record(unix_secs))
     }
 
+    /// Misses are counted per interval, never per screen tick, or ten of them pass in under a minute
+    pub fn ping_due(&self, now: Instant) -> bool {
+        self.watch.due(now)
+    }
+
     /// Records one Zwake Main heartbeat. At 10 misses in a row, writes dropoff.md and stops.
     pub fn tick_ping(&mut self, now: Instant, answered: bool, dropoff_path: &Path, date: &str) -> io::Result<Ping> {
         let ping = self.watch.record(now, answered);
