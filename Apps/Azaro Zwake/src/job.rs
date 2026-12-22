@@ -49,6 +49,16 @@ pub fn subjects_of(folder: &Path) -> Vec<String> {
     found
 }
 
+fn is_plain(file: &str) -> bool {
+    let ext = Path::new(file).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    ["md", "txt", "csv", "py", "rs", "json"].contains(&ext.as_str())
+}
+
+/// Sources in PDF, Word and other files: the file exists, the words were not read by code
+pub fn unread_quotes(answer: &str) -> usize {
+    answer.lines().filter_map(|l| l.trim().trim_start_matches(['-', '*', ' ']).strip_prefix("SOURCE:")).filter(|r| !is_plain(r.split('|').next().unwrap_or("").trim().trim_matches(['`', '"']))).count()
+}
+
 /// Every answer must name its sources as `SOURCE: <file> | QUOTE: <words>`. The file must be inside the
 /// folder, and for plain text the words must really be in it. An agent can't talk its way past this
 pub fn check_sources(answer: &str, folder: &Path) -> Result<usize, String> {
@@ -64,8 +74,7 @@ pub fn check_sources(answer: &str, folder: &Path) -> Result<usize, String> {
         if !real.starts_with(&root) {
             return Err(format!("{file} is outside the folder"));
         }
-        let plain = real.extension().and_then(|e| e.to_str()).is_some_and(|e| ["md", "txt", "csv", "py", "rs", "json"].contains(&e.to_ascii_lowercase().as_str()));
-        if plain && !quote.is_empty() {
+        if is_plain(file) && !quote.is_empty() {
             let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
             if !squash(&fs::read_to_string(&real).unwrap_or_default()).contains(&squash(quote)) {
                 return Err(format!("the quoted words are not in {file}"));
@@ -184,7 +193,9 @@ pub fn run(spec: &Spec, data: &Path, id: &str, runner: Runner) -> io::Result<(Pa
     let mut report = format!("# {}\n\n{}\n\n", spec.goal, if summary.is_empty() { "No summary" } else { &summary });
     for r in &results {
         let by = if r.by_foreman { ", done by the Foreman" } else { "" };
-        let state = if r.passed { format!("checked, {} tries{by}", r.tries) } else { format!("NOT DONE: {}", r.problem) };
+        let unread = unread_quotes(&r.text);
+        let note = if unread == 0 { String::new() } else { format!(", {unread} PDF or Word quotes NOT checked, only that the file exists") };
+        let state = if r.passed { format!("checked, tries: {}{by}{note}", r.tries) } else { format!("NOT DONE: {}", r.problem) };
         report.push_str(&format!("## {} ({state})\n\n{}\n\n", r.subject, r.text));
     }
     let path = dir.join("report.md");
@@ -336,6 +347,7 @@ mod tests {
     fn invented_sources_and_quotes_are_caught() {
         let (root, spec) = folder("sources");
         assert_eq!(check_sources(&honest("a"), &spec.folder), Ok(1));
+        assert_eq!(unread_quotes("SOURCE: a/brief.pdf | QUOTE: x\nSOURCE: a/brief.md | QUOTE: y"), 1);
         assert!(check_sources("no sources at all", &spec.folder).is_err());
         assert!(check_sources("SOURCE: a/ghost.md | QUOTE: x", &spec.folder).is_err());
         assert!(check_sources("SOURCE: a/brief.md | QUOTE: invented words", &spec.folder).is_err());
