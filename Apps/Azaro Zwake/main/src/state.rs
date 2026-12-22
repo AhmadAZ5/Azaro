@@ -134,6 +134,7 @@ pub enum AppMsg {
     DeskTurnDone { turn: u64, reply: Result<String, String> },
     Dropped(Vec<(PathBuf, Result<PathBuf, String>)>),
     CalSynced(Result<Vec<CalEvent>, String>),
+    Note(String),
 }
 
 /// Resolves the shared `azaro-zwake-data` directory so Main shares state with Zwake.
@@ -616,6 +617,14 @@ impl MainState {
         let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
         let arg = parts.next().unwrap_or("").trim();
         match cmd.as_str() {
+            "check" => {
+                self.push_chat(MsgRole::You, "You", &format!("/check {arg}"));
+                match self.check_job(arg) {
+                    Ok((folder, goal)) => self.start_check(folder, goal),
+                    Err(why) => self.push_chat(MsgRole::System, ZWAKE, &why),
+                }
+                true
+            }
             "sync" => {
                 self.sync_calendars();
                 true
@@ -639,6 +648,46 @@ impl MainState {
             }
             _ => false,
         }
+    }
+
+    /// `/check <folder or project> <what you want to know>`, quotes around a folder with spaces
+    fn check_job(&self, arg: &str) -> Result<(PathBuf, String), String> {
+        let (name, goal) = match arg.strip_prefix('"').and_then(|r| r.split_once('"')) {
+            Some((name, goal)) => (name, goal),
+            None => arg.split_once(char::is_whitespace).unwrap_or((arg, "")),
+        };
+        let folder = self.desk.rooms.iter().find(|r| r.name.eq_ignore_ascii_case(name)).map_or_else(|| PathBuf::from(name), |r| PathBuf::from(&r.path));
+        if name.is_empty() || !folder.is_dir() {
+            return Err("Say which folder or project: /check \"D:\\Uni\\Y3S1\" what is missing".into());
+        }
+        if azaro_zwake::job::subjects_of(&folder).is_empty() {
+            return Err(format!("{} has no sub folder with files, so there is nothing to split", folder.display()));
+        }
+        let goal = goal.trim();
+        Ok((folder, if goal.is_empty() { "Check what is done and what is missing".into() } else { goal.into() }))
+    }
+
+    /// The Foreman runs as its own process, so it carries on if this window closes
+    fn start_check(&mut self, folder: PathBuf, goal: String) {
+        let exe = std::env::current_exe().ok().and_then(|me| {
+            let dir = me.parent()?;
+            [dir.join("Azaro Zwake.exe"), dir.join("..").join("..").join("dist").join("Azaro Zwake.exe")].into_iter().find(|p| p.is_file())
+        });
+        let Some(exe) = exe else {
+            return self.push_chat(MsgRole::System, ZWAKE, "Azaro Zwake.exe is not beside me, so I can't start the Foreman");
+        };
+        self.push_chat(MsgRole::System, ZWAKE, &format!("Started a Foreman on {}. Operations shows it, I'll tell you when the report is ready. It only reads", folder.display()));
+        let (tx, wake) = (self.tx.clone(), self.wake_cb.clone());
+        thread::spawn(move || {
+            let done = azaro_zwake::link::new_hidden(exe).arg("foreman").arg(&folder).arg(&goal).output();
+            let line = match done {
+                Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                Ok(out) => format!("The Foreman stopped: {}", String::from_utf8_lossy(&out.stderr).trim()),
+                Err(e) => format!("The Foreman did not start: {e}"),
+            };
+            let _ = tx.send(AppMsg::Note(line));
+            wake();
+        });
     }
 
     /// None is no to a permission, and skip to a question
@@ -780,6 +829,7 @@ impl MainState {
                     session: None,
                     effort: (kind == Kind::Claude).then_some("low"),
                     mcp: false,
+                    read_only: false,
                     cwd: Some(ws.clone()),
                     stop: stop.clone(),
                     system: None,
@@ -927,6 +977,7 @@ impl MainState {
                         self.launch_desk_prompt(next, false);
                     }
                 }
+                AppMsg::Note(line) => self.push_chat(MsgRole::System, ZWAKE, &line),
                 AppMsg::Dropped(done) => {
                     self.files = self.droppoint_files();
                     let mut kept = Vec::new();
@@ -1063,6 +1114,20 @@ fn halt(stop: &Stopper, cancel: &AtomicBool) {
 
 #[cfg(test)]
 pub mod tests {
+    #[test]
+    fn check_takes_a_quoted_folder_and_a_goal_and_refuses_an_empty_one() {
+        let root = std::env::temp_dir().join(format!("zwake-check-{}", std::process::id()));
+        let uni = root.join("my uni");
+        std::fs::create_dir_all(uni.join("maths")).unwrap();
+        std::fs::write(uni.join("maths/brief.md"), "x").unwrap();
+        let s = MainState::with_paths(root.join("data"), root.join("ws"), None, true, Arc::new(|| {}));
+        let (folder, goal) = s.check_job(&format!("\"{}\" what is due", uni.display())).unwrap();
+        assert_eq!((folder, goal.as_str()), (uni.clone(), "what is due"));
+        assert!(s.check_job(&format!("\"{}\"", uni.join("maths").display())).is_err(), "nothing to split");
+        assert!(s.check_job("").is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     use super::*;
     use std::sync::atomic::AtomicU32;
 

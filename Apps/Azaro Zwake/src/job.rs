@@ -152,7 +152,7 @@ pub fn run(spec: &Spec, data: &Path, id: &str, runner: Runner) -> io::Result<(Pa
     let dir = data.join("sessions").join(id);
     fs::create_dir_all(&dir)?;
     let log = Log { events: dir.join("events.jsonl"), start: Instant::now() };
-    let mut foreman = Foreman::new(id, "Foreman", spec.folder.clone(), crate::doors::PING_MAX, Instant::now());
+    let mut foreman = Foreman::new(id, &spec.foreman, spec.folder.clone(), crate::doors::PING_MAX, Instant::now());
     let _ = fs::remove_file(registry::control_dir(data).join(id));
     let now = || SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let subjects: Vec<String> = spec.subjects.clone();
@@ -266,11 +266,23 @@ pub fn command(args: &[String], data: &Path) -> Result<String, String> {
     if let Some(file) = flag("--extra") {
         system.push_str(&format!("\n{}", fs::read_to_string(file).map_err(|e| format!("can't read {file}: {e}"))?));
     }
+    // his rule: uni work is always judged by the BTEC command verbs
+    let btec = std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".claude/skills/btec-command-verbs/SKILL.md"));
+    if flag("--extra").is_none() && folder.components().any(|c| c.as_os_str().eq_ignore_ascii_case("Uni")) {
+        system.push_str(&format!("\n{}", btec.and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default()));
+    }
     let spec = Spec { folder, goal: goal.clone(), subjects, cheap: "haiku".into(), foreman: "sonnet".into() };
-    let id = format!("job-{}", SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
+    // the card shows this name, so it starts with the folder's
+    let place: String = spec.folder.file_name().and_then(|n| n.to_str()).unwrap_or("job").chars().filter(char::is_ascii_alphanumeric).take(20).collect();
+    let id = format!("{place}-{}", SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs()) % 100_000);
     let (report, results) = run(&spec, data, &id, claude_runner(system)).map_err(|e| e.to_string())?;
     let done = results.iter().filter(|r| r.passed).count();
-    Ok(format!("{done} of {} checked, report: {}", results.len(), report.display()))
+    Ok(format!("{done} of {} checked\n\n{}\n\nFull report: {}", results.len(), summary_of(&fs::read_to_string(&report).unwrap_or_default()), report.display()))
+}
+
+/// What stands between the report's title and its first section: the part to read in the chat
+fn summary_of(report: &str) -> &str {
+    report.split("\n## ").next().unwrap_or("").split_once('\n').map_or("", |(_, rest)| rest.trim())
 }
 
 /// The events of one job, oldest first
@@ -316,7 +328,9 @@ mod tests {
         // 3 agents and the summary at 0.6 s each: one after another would be 2.4 s
         assert!(began.elapsed() < Duration::from_millis(2000), "{:?}", began.elapsed());
         assert!(results.iter().all(|r| r.passed && r.tries == 1));
-        assert!(fs::read_to_string(report).unwrap().contains("missing the essay"));
+        let text = fs::read_to_string(report).unwrap();
+        assert!(text.contains("missing the essay"));
+        assert!(summary_of(&text).starts_with("missing") && !summary_of(&text).contains("## "), "{}", summary_of(&text));
         assert_eq!(registry::read(&root.join("data"), "j").unwrap().state, "done");
         let starts = events(&root.join("data"), "j").iter().filter(|e| e["what"] == "start").count();
         assert_eq!(starts, 3);

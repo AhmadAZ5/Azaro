@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// One line about this version, on the start screen (CLAUDE.md rule 8)
-pub const NEWS: &str = "A whole new window: chat in the middle, every session as a card, and your work keeps going when you close it.";
+pub const NEWS: &str = "New window. Type /check and a folder, a Foreman reads it with several agents at once and reports.";
 
 /// Longer than any real message, short enough that a broken page can't fill the memory
 const MAX_COMMAND: usize = 4_000_000;

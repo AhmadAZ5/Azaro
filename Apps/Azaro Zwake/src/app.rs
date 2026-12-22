@@ -3418,7 +3418,10 @@ impl App {
         let name = self.foreman.session.clone();
         if let Some(command) = crate::registry::read_control(&data, &name) {
             let _ = std::fs::remove_file(crate::registry::control_dir(&data).join(&name));
-            if command == "stop" {
+            if command == "go" && self.foreman.state == "stopped" {
+                self.foreman.state = "done".into();
+                self.send("go");
+            } else if command == "stop" {
                 self.stop_all();
                 self.foreman.end_all_subs();
                 let _ = crate::doors::write_dropoff(&self.folder.join("dropoff.md"), &chat::stamp(), &name, "stopped from Zwake Main");
@@ -5805,6 +5808,17 @@ mod tests {
         assert!(app.handout.is_some());
         tap(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.handout.is_none() && app.parallel_turns.is_empty() && working(&app).is_none());
+    }
+
+    #[test]
+    fn go_on_the_card_resumes_a_stopped_session() {
+        let (mut app, _rx) = app();
+        let name = app.foreman.session.clone();
+        app.foreman.state = "stopped".into();
+        crate::registry::write_control(&app.store.data, &name, "go").unwrap();
+        app.foreman_beat = Instant::now() - Duration::from_secs(10);
+        app.tick();
+        assert_ne!(app.foreman.state, "stopped");
     }
 
     #[test]
