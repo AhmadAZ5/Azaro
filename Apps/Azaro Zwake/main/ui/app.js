@@ -133,7 +133,7 @@ function showAsks() {
     let yes;
     let no;
     if (a.kind === 'plan') {
-      line = [a.jobs.length === 1 ? `Start this? ${a.jobs[0].room}: ${a.jobs[0].goal}` : `Start these ${a.jobs.length}? ${a.jobs.map((j) => `${j.room}: ${j.goal}`).join('\n')}`];
+      line = [(a.jobs = a.jobs.map((j) => ({ ...j, goal: j.goal.replace(/^check: /, "look only, ") }))).length === 1 ? `Start this? ${a.jobs[0].room}: ${a.jobs[0].goal}` : `Start these ${a.jobs.length}? ${a.jobs.map((j) => `${j.room}: ${j.goal}`).join('\n')}`];
       yes = button('Yes, start', 'go', () => tell('plan', { yes: true }));
       no = button('No', 'quiet', () => tell('plan', { yes: false }));
     } else if (a.kind === 'allow') {

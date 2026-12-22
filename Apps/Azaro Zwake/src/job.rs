@@ -49,6 +49,13 @@ pub fn subjects_of(folder: &Path) -> Vec<String> {
     found
 }
 
+/// One agent per sub folder, or one for the whole of a folder that only has files
+pub fn parts_of(folder: &Path) -> Vec<String> {
+    let found = subjects_of(folder);
+    let has_file = || fs::read_dir(folder).is_ok_and(|d| d.flatten().any(|e| e.path().is_file()));
+    if found.is_empty() && has_file() { vec![".".into()] } else { found }
+}
+
 fn is_plain(file: &str) -> bool {
     let ext = Path::new(file).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     ["md", "txt", "csv", "py", "rs", "json"].contains(&ext.as_str())
@@ -258,9 +265,9 @@ pub fn command(args: &[String], data: &Path) -> Result<String, String> {
     let (Some(folder), Some(goal)) = (args.first(), args.get(1)) else { return Err("zwake foreman <folder> <goal> [--only a,b,c] [--extra file]".into()) };
     let folder = PathBuf::from(folder);
     let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
-    let subjects: Vec<String> = flag("--only").map_or_else(|| subjects_of(&folder), |s| s.split(',').map(|x| x.trim().to_string()).collect());
+    let subjects: Vec<String> = flag("--only").map_or_else(|| parts_of(&folder), |s| s.split(',').map(|x| x.trim().to_string()).collect());
     if subjects.is_empty() {
-        return Err(format!("no sub folder with files in {}", folder.display()));
+        return Err(format!("no files to read in {}", folder.display()));
     }
     let mut system = format!("You read for Eng.Awni inside Azaro Zwake. You can't change anything. Plain English.\n{}", fs::read_to_string(data.join("shared").join("ZWAKE.md")).unwrap_or_default());
     if let Some(file) = flag("--extra") {
@@ -313,6 +320,15 @@ mod tests {
 
     fn part(prompt: &str) -> String {
         prompt.split("folder `").nth(1).and_then(|r| r.split('`').next()).unwrap_or("").to_string()
+    }
+
+    #[test]
+    fn a_folder_of_only_files_gets_one_agent() {
+        let (root, spec) = folder("flat");
+        assert_eq!(parts_of(&spec.folder), spec.subjects);
+        assert_eq!(parts_of(&spec.folder.join("a")), ["."]);
+        assert!(parts_of(&spec.folder.join("empty")).is_empty());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -165,10 +165,30 @@ pub fn unix_now() -> u64 {
 }
 
 /// Lines the desk writes for the program, not for a person
-const DIRECTIVES: [&str; 17] = [
-    "ROOM add:", "ROOM note:", "ROOM remove:", "TASK add:", "TASK state:", "TASK note:", "REMIND add:", "REMIND done:", "DROP:", "OPEN:", "RUN:",
+const DIRECTIVES: [&str; 18] = [
+    "ROOM add:", "ROOM note:", "ROOM remove:", "TASK add:", "TASK state:", "TASK note:", "REMIND add:", "REMIND done:", "DROP:", "OPEN:", "RUN:", "CHECK:",
     "PLAN add:", "PLAN done:", "WEEK add:", "WEEK done:", "STUDY add:", "STUDY done:",
 ];
+
+/// Only this window can start a Foreman, so only its agent is told about it
+const CHECK_RULES: &str = "6- To look at folders without changing anything, propose: CHECK: room_name_or_full_folder_path => what to find out\n\
+    It follows rule 4 like RUN: one plain sentence, ask if that is right, nothing else. When he names what he works on today (one thing or several), \
+    propose one CHECK line for each, at most 3. After the reports are in the chat, suggest the next step and wait for his go.";
+
+/// Marks a proposed job that only reads
+const CHECK: &str = "check: ";
+
+/// The CHECK lines of a reply as (folder or project, marked goal)
+fn check_lines(reply: &str) -> Vec<(String, String)> {
+    reply
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("CHECK:")?.split_once("=>"))
+        .map(|(t, g)| (t.trim().to_string(), g.trim()))
+        .filter(|(t, g)| !t.is_empty() && !g.is_empty())
+        .map(|(t, g)| (t, format!("{CHECK}{g}")))
+        .take(3)
+        .collect()
+}
 
 /// A reply as a person reads it. While it still arrives, the last line may be a directive that is not complete yet
 pub fn readable(raw: &str, arriving: bool) -> String {
@@ -632,7 +652,15 @@ impl MainState {
         if yes {
             self.push_chat(MsgRole::You, "You", "Yes, start");
             for (room, goal) in jobs {
-                self.start_room_run(&room, &goal);
+                match goal.strip_prefix(CHECK) {
+                    Some(goal) => match self.check_target(&room, goal) {
+                        Ok((folder, goal)) => self.start_check(folder, goal),
+                        Err(why) => self.push_chat(MsgRole::System, ZWAKE, &why),
+                    },
+                    None => {
+                        self.start_room_run(&room, &goal);
+                    }
+                }
             }
         } else {
             self.push_chat(MsgRole::You, "You", "No");
@@ -684,12 +712,16 @@ impl MainState {
             Some((name, goal)) => (name, goal),
             None => arg.split_once(char::is_whitespace).unwrap_or((arg, "")),
         };
+        self.check_target(name, goal)
+    }
+
+    fn check_target(&self, name: &str, goal: &str) -> Result<(PathBuf, String), String> {
         let folder = self.desk.rooms.iter().find(|r| r.name.eq_ignore_ascii_case(name)).map_or_else(|| PathBuf::from(name), |r| PathBuf::from(&r.path));
         if name.is_empty() || !folder.is_dir() {
             return Err("Say which folder or project: /check \"D:\\Uni\\Y3S1\" what is missing".into());
         }
-        if azaro_zwake::job::subjects_of(&folder).is_empty() {
-            return Err(format!("{} has no sub folder with files, so there is nothing to split", folder.display()));
+        if azaro_zwake::job::parts_of(&folder).is_empty() {
+            return Err(format!("{} has no files to read", folder.display()));
         }
         let goal = goal.trim();
         Ok((folder, if goal.is_empty() { "Check what is done and what is missing".into() } else { goal.into() }))
@@ -815,9 +847,9 @@ impl MainState {
             .collect::<Vec<_>>()
             .join("\n");
         let full_prompt = if is_wake {
-            format!("<zwake>\n{brief}\n</zwake>\n\n{user_prompt}")
+            format!("<zwake>\n{brief}\n{CHECK_RULES}\n</zwake>\n\n{user_prompt}")
         } else {
-            format!("<zwake>\n{brief}\n</zwake>\n\nRecent conversation:\n{history}\n\nEng.Awni says: {user_prompt}")
+            format!("<zwake>\n{brief}\n{CHECK_RULES}\n</zwake>\n\nRecent conversation:\n{history}\n\nEng.Awni says: {user_prompt}")
         };
         let stop = Stopper::default();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1059,8 +1091,10 @@ impl MainState {
             self.open_room_in_terminal(idx);
         }
         // work waits for your yes, nothing starts from the desk alone
-        if !outcome.run_jobs.is_empty() {
-            self.pending_runs = outcome.run_jobs;
+        let mut jobs = outcome.run_jobs;
+        jobs.extend(check_lines(&raw));
+        if !jobs.is_empty() {
+            self.pending_runs = jobs;
         }
     }
 
@@ -1143,6 +1177,13 @@ fn halt(stop: &Stopper, cancel: &AtomicBool) {
 #[cfg(test)]
 pub mod tests {
     #[test]
+    fn check_lines_become_read_only_jobs_that_wait_for_yes() {
+        let jobs = check_lines("I will look. Right?\nCHECK: Uni => what is due\n  CHECK: D:\\x => y\nCHECK: => no\nCHECK: z => ");
+        assert_eq!(jobs, [("Uni".to_string(), "check: what is due".to_string()), ("D:\\x".to_string(), "check: y".to_string())]);
+        assert_eq!(readable("Right?\nCHECK: Uni => x", false).trim(), "Right?");
+    }
+
+    #[test]
     fn check_takes_a_quoted_folder_and_a_goal_and_refuses_an_empty_one() {
         let root = std::env::temp_dir().join(format!("zwake-check-{}", std::process::id()));
         let uni = root.join("my uni");
@@ -1151,7 +1192,8 @@ pub mod tests {
         let s = MainState::with_paths(root.join("data"), root.join("ws"), None, true, Arc::new(|| {}));
         let (folder, goal) = s.check_job(&format!("\"{}\" what is due", uni.display())).unwrap();
         assert_eq!((folder, goal.as_str()), (uni.clone(), "what is due"));
-        assert!(s.check_job(&format!("\"{}\"", uni.join("maths").display())).is_err(), "nothing to split");
+        assert!(s.check_job(&format!("\"{}\"", uni.join("maths").display())).is_ok(), "only files: one agent");
+        assert!(s.check_job(&format!("\"{}\"", root.join("nowhere").display())).is_err());
         assert!(s.check_job("").is_err());
         let _ = std::fs::remove_dir_all(root);
     }
