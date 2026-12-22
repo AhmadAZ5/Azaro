@@ -4,6 +4,7 @@
 mod board;
 mod page;
 mod platform;
+mod speak;
 mod state;
 
 use page::{Cmd, Pusher};
@@ -50,6 +51,8 @@ fn args() -> Args {
         match arg.to_str() {
             Some("--data") => out.data = rest.next().map(PathBuf::from),
             Some("--offline") => out.offline = true,
+            // after --self-check: the same test with real agents
+            Some("--live") => out.offline = false,
             Some("--self-check") => {
                 out.self_check = rest.next().map(PathBuf::from);
                 out.offline = true;

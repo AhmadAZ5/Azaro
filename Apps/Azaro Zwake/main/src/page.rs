@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// One line about this version, on the start screen (CLAUDE.md rule 8)
-pub const NEWS: &str = "New window. Type /check and a folder, a Foreman reads it with several agents at once and reports.";
+pub const NEWS: &str = "Zwake now speaks first: your day, reminders when due, and sessions that need you or finished.";
 
 /// Longer than any real message, short enough that a broken page can't fill the memory
 const MAX_COMMAND: usize = 4_000_000;

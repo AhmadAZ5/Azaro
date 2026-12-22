@@ -237,6 +237,7 @@ pub struct MainState {
     /// Dropped files that go with the next message
     pub attached: Vec<String>,
     wake_cb: Arc<dyn Fn() + Send + Sync>,
+    watch: crate::speak::Watch,
 }
 
 impl MainState {
@@ -308,6 +309,7 @@ impl MainState {
             undo: None,
             attached: Vec::new(),
             wake_cb,
+            watch: Default::default(),
         };
         s.load_chat();
         s.refresh();
@@ -390,6 +392,32 @@ impl MainState {
             platform::chime();
             self.status_line = "Focus time is over".into();
             self.push_chat(MsgRole::System, "Timer", "Focus time is over.");
+        }
+        self.speak_first();
+    }
+
+    /// What is due or changed, said once and remembered across restarts
+    fn speak_first(&mut self) {
+        let [y, m, d, hour, minute, _] = chat::local();
+        let now = format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}");
+        let file = self.data_dir.join("main").join("said.txt");
+        let said = fs::read_to_string(&file).unwrap_or_default().lines().map(String::from).collect();
+        let due = crate::speak::due(&self.desk, &now, &said);
+        let mut lines = self.watch.sessions(&self.cards, unix_now());
+        if !due.is_empty() {
+            let mut all: Vec<&str> = said.iter().map(String::as_str).chain(due.iter().map(|l| l.0.as_str())).collect();
+            all.sort_unstable();
+            let _ = fs::create_dir_all(self.data_dir.join("main"));
+            // not remembered means said again every second, so say nothing then
+            if fs::write(&file, all.join("\n")).is_ok() {
+                lines.extend(due.iter().map(|l| l.1.clone()));
+            }
+        }
+        if !lines.is_empty() && !self.offline {
+            platform::chime();
+        }
+        for line in lines {
+            self.push_chat(MsgRole::System, ZWAKE, &line);
         }
     }
 

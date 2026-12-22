@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "azaro-zwake-main"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "azaro-zwake",
  "serde_json",
