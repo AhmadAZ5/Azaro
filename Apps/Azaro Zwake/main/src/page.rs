@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// One line about this version, on the start screen (CLAUDE.md rule 8)
-pub const NEWS: &str = "Now simply Azaro Zwake. The terminal one is Azaro Zwake Code.";
+pub const NEWS: &str = "Dots that run from your mouse, and a pixel cursor with a trail.";
 
 /// Longer than any real message, short enough that a broken page can't fill the memory
 const MAX_COMMAND: usize = 4_000_000;
@@ -365,6 +365,9 @@ pub fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
     Some(match path {
         "/" | "/index.html" => ("text/html; charset=utf-8", include_bytes!("../ui/index.html")),
         "/app.css" => ("text/css; charset=utf-8", include_bytes!("../ui/app.css")),
+        "/fx.js" => ("text/javascript; charset=utf-8", include_bytes!("../ui/fx.js")),
+        "/cursor-arrow.svg" => ("image/svg+xml", include_bytes!("../ui/cursor-arrow.svg")),
+        "/cursor-hand.svg" => ("image/svg+xml", include_bytes!("../ui/cursor-hand.svg")),
         "/app.js" => ("text/javascript; charset=utf-8", include_bytes!("../ui/app.js")),
         "/mark.png" => ("image/png", include_bytes!("../../docs/icon/azaro-zwake-32.png")),
         "/zwake48.txt" => ("text/plain; charset=utf-8", include_bytes!("../../docs/icon/zwake48.txt")),
