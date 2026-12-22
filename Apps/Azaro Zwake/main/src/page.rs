@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// One line about this version, on the start screen (CLAUDE.md rule 8)
-pub const NEWS: &str = "Dots that run from your mouse, and a pixel cursor with a trail.";
+pub const NEWS: &str = "Type / for commands, /model picks who works in a room, and there is a pixel calendar.";
 
 /// Longer than any real message, short enough that a broken page can't fill the memory
 const MAX_COMMAND: usize = 4_000_000;
@@ -365,6 +365,7 @@ pub fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
     Some(match path {
         "/" | "/index.html" => ("text/html; charset=utf-8", include_bytes!("../ui/index.html")),
         "/app.css" => ("text/css; charset=utf-8", include_bytes!("../ui/app.css")),
+        "/wave.svg" => ("image/svg+xml", include_bytes!("../ui/wave.svg")),
         "/fx.js" => ("text/javascript; charset=utf-8", include_bytes!("../ui/fx.js")),
         "/cursor-arrow.svg" => ("image/svg+xml", include_bytes!("../ui/cursor-arrow.svg")),
         "/cursor-hand.svg" => ("image/svg+xml", include_bytes!("../ui/cursor-hand.svg")),

@@ -6,7 +6,7 @@ use azaro_zwake::desk::{self, CalEvent, Desk, PlanItem, ReminderItem, RoomItem, 
 use azaro_zwake::link::{Event, Job, Link, Msg, RoomEvent, Stopper};
 use azaro_zwake::room_run::{self, RoomJobConfig};
 use azaro_zwake::store::Store;
-use azaro_zwake::team::Kind;
+use azaro_zwake::team::{self, Kind, Member};
 use azaro_zwake::theme;
 use azaro_zwake::{chat, claude, gemini, hq, registry};
 use serde_json::{Value, json};
@@ -173,7 +173,11 @@ const DIRECTIVES: [&str; 18] = [
 /// Only this window can start a Foreman, so only its agent is told about it
 const CHECK_RULES: &str = "6- To look at folders without changing anything, propose: CHECK: room_name_or_full_folder_path => what to find out\n\
     It follows rule 4 like RUN: one plain sentence, ask if that is right, nothing else. When he names what he works on today (one thing or several), \
-    propose one CHECK line for each, at most 3. After the reports are in the chat, suggest the next step and wait for his go.";
+    propose one CHECK line for each, at most 3. After the reports are in the chat, suggest the next step and wait for his go.\n\
+    7- The only slash commands in this window are /model /check /timer /sync /drop /clear /help. /model alone lists each room's agents, /model room agent model changes one. Never ask him for any other.";
+
+const HELP: &str = "/model shows or changes who works in each room\n/check <folder> <question> reads a folder with several agents\n\
+    /timer <minutes> starts a focus timer\n/sync reads your calendars again\n/drop <path> saves a file\n/clear empties this chat";
 
 /// Marks a proposed job that only reads
 const CHECK: &str = "check: ";
@@ -673,6 +677,16 @@ impl MainState {
         let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
         let arg = parts.next().unwrap_or("").trim();
         match cmd.as_str() {
+            "model" => {
+                self.push_chat(MsgRole::You, "You", &format!("/{rest}"));
+                let said = self.model_command(arg).unwrap_or_else(|why| why);
+                self.push_chat(MsgRole::System, ZWAKE, &said);
+                true
+            }
+            "help" => {
+                self.push_chat(MsgRole::System, ZWAKE, HELP);
+                true
+            }
             "check" => {
                 self.push_chat(MsgRole::You, "You", &format!("/check {arg}"));
                 match self.check_job(arg) {
@@ -702,8 +716,51 @@ impl MainState {
                 self.drop_paths(desk::detect_dropped_files(arg));
                 true
             }
+            "drop" => {
+                self.push_chat(MsgRole::System, ZWAKE, "Say which file: /drop <path>");
+                true
+            }
+            // a mistyped or terminal-only command is answered here, a model could only guess at it
+            word if word.chars().all(|c| c.is_ascii_alphabetic()) => {
+                self.push_chat(MsgRole::System, ZWAKE, &format!("There is no /{word} here.\n{HELP}"));
+                true
+            }
             _ => false,
         }
+    }
+
+    /// `/model` lists each room's agents, `/model <room> [agent] <model>` changes one
+    fn model_command(&self, arg: &str) -> Result<String, String> {
+        let words: Vec<&str> = arg.split_whitespace().collect();
+        let open = |room: &RoomItem| Store::open(Path::new(&room.path), &self.data_dir).map_err(|e| format!("Can't open {}: {e}", room.name));
+        let working = |team: &[Member]| team.iter().filter(|m| m.last && !m.banned && !m.muted).map(|m| m.name.clone()).collect::<Vec<_>>();
+        let Some(&room_name) = words.first() else {
+            let mut lines = vec!["Who works in each room. Change one with /model <room> <agent> <model>".to_string()];
+            for room in self.desk.rooms.iter().filter(|r| Path::new(&r.path).is_dir()) {
+                let team = open(room)?.team();
+                let agents: Vec<String> = team.iter().filter(|m| working(&team).contains(&m.name)).map(|m| format!("{} on {}", m.name, m.model.as_deref().unwrap_or(m.kind.name()))).collect();
+                lines.push(format!("{}: {}", room.name, if agents.is_empty() { "a new team next run".to_string() } else { agents.join(", ") }));
+            }
+            return Ok(lines.join("\n"));
+        };
+        let room = self.desk.rooms.iter().find(|r| r.name.eq_ignore_ascii_case(room_name) && Path::new(&r.path).is_dir()).ok_or_else(|| format!("There is no room called {room_name}. Type /model to see them"))?;
+        let store = open(room)?;
+        let mut team = store.team();
+        let names = working(&team);
+        let (agent, model) = match words[1..] {
+            [model] if names.len() == 1 => (names[0].clone(), model),
+            [agent, model] => (agent.to_string(), model),
+            _ => return Err(format!("Say which agent and model: /model {} <agent> <model>. Agents: {}", room.name, names.join(", "))),
+        };
+        let known = ["default", "sonnet", "opus", "haiku", "gemini"].contains(&model) || ["claude-", "gemini-", "omni:"].iter().any(|p| model.starts_with(p));
+        if !known {
+            return Err(format!("I don't know the model {model}. Use sonnet, opus, haiku, gemini, or a full model name"));
+        }
+        let member = team.iter_mut().find(|m| m.name.eq_ignore_ascii_case(&agent)).ok_or_else(|| format!("{} has no agent called {agent}", room.name))?;
+        let kind = if model == "default" { member.kind } else { Kind::of_model(model) };
+        member.set_program(kind, team::real_model(model).map(String::from));
+        store.save_team(&team::to_json(&team)).map_err(|e| format!("Could not save: {e}"))?;
+        Ok(format!("{agent} in {} is on {model} from the next run", room.name))
     }
 
     /// `/check <folder or project> <what you want to know>`, quotes around a folder with spaces
@@ -1173,6 +1230,24 @@ fn halt(stop: &Stopper, cancel: &AtomicBool) {
 
 #[cfg(test)]
 pub mod tests {
+    #[test]
+    fn model_changes_a_rooms_agent_and_an_unknown_command_never_reaches_a_model() {
+        let root = std::env::temp_dir().join(format!("zwake-model-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let room = root.join("room");
+        std::fs::create_dir_all(room.join(".zwake")).unwrap();
+        std::fs::write(room.join(".zwake/settings.json"), r#"{"salah":{"kind":"claude","alive":true,"last":true,"model":"omni:x/y:free"}}"#).unwrap();
+        let mut s = MainState::with_paths(root.join("data"), root.join("ws"), None, true, Arc::new(|| {}));
+        s.desk.rooms.push(RoomItem { name: "Uni".into(), path: room.display().to_string(), status: String::new() });
+        assert!(s.model_command("").unwrap().contains("salah on omni:x/y:free"));
+        assert!(s.model_command("uni nonsense").is_err());
+        s.model_command("uni sonnet").unwrap();
+        assert!(s.model_command("").unwrap().contains("salah on sonnet"));
+        assert!(s.handle_slash("models"), "answered here, not sent on");
+        assert!(s.desk_turn.is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn check_lines_become_read_only_jobs_that_wait_for_yes() {
         let jobs = check_lines("I will look. Right?\nCHECK: Uni => what is due\n  CHECK: D:\\x => y\nCHECK: => no\nCHECK: z => ");

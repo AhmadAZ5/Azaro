@@ -12,6 +12,7 @@
   <div class="brand"><img src="mark.png" width="32" height="32" alt=""><span>Zwake</span></div>
   <button class="nav" data-view="chat">Chat<i id="n-chat"></i></button>
   <button class="nav" data-view="ops">Operations<i id="n-ops"></i></button>
+  <button class="nav" data-view="calendar">Calendar</button>
   <div class="gap"></div>
   <button class="nav" data-panel="today">Today<i id="n-today"></i></button>
   <button class="nav" data-panel="tasks">Tasks<i id="n-tasks"></i></button>
@@ -45,6 +46,7 @@
     <div id="dock">
       <button id="jump" hidden>Go to the newest</button>
       <div id="asks" aria-live="assertive"></div>
+      <div id="slash" role="listbox" aria-label="Commands" hidden></div>
       <form id="box">
         <div id="chips"></div>
         <textarea id="say" rows="1" aria-label="Message Zwake" spellcheck="true"></textarea>
@@ -64,6 +66,19 @@
       <h2>Nothing is running</h2>
       <p>Tell Zwake what you want done. When you say yes to its plan, the session shows up here and you can watch it, stop it or open it.</p>
       <button class="go" data-view="chat">Go to chat</button>
+    </div>
+  </section>
+
+  <section id="calendar" aria-label="Calendar" hidden>
+    <div class="month">
+      <header><h1 id="cal-title"></h1><button class="quiet" id="cal-back" aria-label="Month before">&lsaquo;</button><button class="quiet" id="cal-today">Today</button><button class="quiet" id="cal-next" aria-label="Month after">&rsaquo;</button></header>
+      <div id="cal-grid"></div>
+    </div>
+    <div class="day">
+      <h2 id="cal-day"></h2>
+      <p id="cal-none" class="none">A free day. Add something below.</p>
+      <div id="cal-lists"></div>
+      <div id="cal-add"></div>
     </div>
   </section>
 </main>

@@ -121,6 +121,32 @@ function submit(text) {
 $('box').addEventListener('submit', (e) => { e.preventDefault(); const text = say.value; say.value = ''; submit(text); sizeBox(); say.focus(); });
 $('box').addEventListener('mousedown', (e) => { if (e.target === $('box') || e.target.id === 'hint') { e.preventDefault(); say.focus(); } });
 say.addEventListener('input', sizeBox);
+/* typing / lists the commands */
+const COMMANDS = [['/model', 'who works in each room, or change it'], ['/check', 'folder and question, agents read and report'], ['/timer', 'minutes, a focus timer'], ['/sync', 'read your calendars again'], ['/drop', 'path, save a file'], ['/clear', 'empty this chat'], ['/help', 'list these']];
+let chosen = 0;
+const offered = () => (/^\/\S*$/.test(say.value) ? COMMANDS.filter(([c]) => c.startsWith(say.value.toLowerCase())) : []);
+function showSlash() {
+  const list = offered();
+  chosen = Math.min(chosen, Math.max(0, list.length - 1));
+  $('slash').hidden = !list.length;
+  $('slash').replaceChildren(...list.map(([cmd, what], i) => el('button', { type: 'button', role: 'option', class: i === chosen ? 'on' : null, 'aria-selected': String(i === chosen), onclick: () => complete(cmd) }, el('b', null, cmd), el('span', null, what))));
+}
+function complete(cmd) { say.value = `${cmd} `; chosen = 0; showSlash(); say.focus(); }
+say.addEventListener('input', () => { chosen = 0; showSlash(); });
+say.addEventListener('keydown', (e) => {
+  const list = offered();
+  if (!list.length) return;
+  const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+  if (step) chosen = (chosen + step + list.length) % list.length;
+  else if (e.key === 'Escape') { $('slash').hidden = true; e.stopPropagation(); return; }
+  // a command typed in full is sent by Enter, anything shorter is completed first
+  else if (!$('slash').hidden && (e.key === 'Tab' || (e.key === 'Enter' && list[chosen][0] !== say.value))) complete(list[chosen][0]);
+  else return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  if (step) showSlash();
+});
+$('box').addEventListener('submit', () => { $('slash').hidden = true; });
 say.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('box').requestSubmit(); } });
 $('stop').onclick = () => { tell('stop'); say.focus(); };
 
@@ -384,6 +410,8 @@ function view(name) {
   shown = name;
   $('chat').hidden = name !== 'chat';
   $('ops').hidden = name !== 'ops';
+  $('calendar').hidden = name !== 'calendar';
+  if (name === 'calendar') showCalendar();
   if (open && open.name === 'card' && name === 'chat') panel(null);
   if (name === 'chat') { sizeBox(); say.focus(); }
   marks();
@@ -401,7 +429,7 @@ addEventListener('keydown', (e) => {
   if (!$('intro').hidden) { e.preventDefault(); return endIntro(); }
   if ($('welcome').open) return undefined;
   const key = { F1: 'today', F2: 'tasks', F3: 'study', F4: 'projects' }[e.key];
-  if (key) { e.preventDefault(); panel(key); } else if (e.ctrlKey && (e.key === '1' || e.key === '2')) { e.preventDefault(); view(e.key === '1' ? 'chat' : 'ops'); } else if (e.key === 'Escape') { if (open) panel(null); else if (S.turn) tell('stop'); }
+  if (key) { e.preventDefault(); panel(key); } else if (e.ctrlKey && (e.key === '1' || e.key === '2' || e.key === '3')) { e.preventDefault(); view(['chat', 'ops', 'calendar'][e.key - 1]); } else if (e.key === 'Escape') { if (open) panel(null); else if (S.turn) tell('stop'); }
   return undefined;
 });
 
@@ -566,6 +594,114 @@ const show = {
     $('side-timer').setAttribute('aria-label', 'Focus timer');
   },
 };
+/* the calendar page: a pixel month and the picked day */
+const KINDS = [['plan', 'Plans', 'Add to the plan'], ['event', 'Events', 'Add an event'], ['reminder', 'Reminders', 'Add a reminder']];
+const dayOf = (kind, x) => (kind === 'reminder' ? (x.when || '').slice(0, 10) : x.date);
+const noon = (date) => new Date(`${date}T12:00`);
+const lists = {};
+
+function byDay() {
+  const days = new Map();
+  for (const [kind] of KINDS) {
+    for (const x of S.desk[kind] || []) {
+      const date = dayOf(kind, x);
+      if (!days.has(date)) days.set(date, []);
+      days.get(date).push({ kind, text: x.text, done: !!x.done });
+    }
+  }
+  return days;
+}
+
+/** Little squares thrown from where he clicked */
+function pop(x, y) {
+  if (calm) return;
+  for (let i = 0; i < 10; i++) {
+    const bit = el('i', { class: `pop t${i % 3}` });
+    const angle = (i / 10) * Math.PI * 2;
+    bit.style.left = `${x}px`;
+    bit.style.top = `${y}px`;
+    bit.style.setProperty('--x', `${Math.cos(angle) * 46}px`);
+    bit.style.setProperty('--y', `${Math.sin(angle) * 46}px`);
+    bit.onanimationend = () => bit.remove();
+    document.body.append(bit);
+  }
+}
+
+function go(date) {
+  picked = date;
+  month = new Date(noon(date).getFullYear(), noon(date).getMonth(), 1);
+  showCalendar();
+  $('cal-grid').querySelector(`[data-date="${date}"]`)?.focus();
+}
+
+function showCalendar() {
+  if ($('calendar').hidden) return;
+  const today = ymd(new Date());
+  const days = byDay();
+  const first = ymd(month);
+  const count = new Date(month.getFullYear(), month.getMonth() + 1, 0).getDate();
+  const same = JSON.stringify([first, picked, today, [...days]]);
+  const grid = $('cal-grid');
+  if (grid.same !== same) {
+    // slide only when the month changes, not on every tick of a box
+    const from = grid.first && grid.first !== first ? (first > grid.first ? 'from-right' : 'from-left') : '';
+    const held = grid.contains(document.activeElement) && document.activeElement.dataset.date;
+    grid.same = same;
+    grid.first = first;
+    const tiles = [];
+    for (let d = 1; d <= count; d++) {
+      const date = ymd(new Date(month.getFullYear(), month.getMonth(), d));
+      const items = days.get(date) || [];
+      const todo = items.filter((i) => i.kind !== 'event');
+      const cleared = todo.length > 0 && todo.every((i) => i.done);
+      const open = items.filter((i) => !i.done);
+      const tile = el('button', {
+        class: ['tile', date === today && 'now', date === picked && 'on', date < today && 'past'].filter(Boolean).join(' '),
+        'data-date': date,
+        'aria-pressed': String(date === picked),
+        'aria-label': `${noon(date).toLocaleDateString('en-GB', { day: 'numeric', month: 'long' })}, ${open.length ? many(open.length, 'thing') : cleared ? 'all done' : 'nothing'}`,
+        onclick: (e) => { pop(e.clientX, e.clientY); go(date); },
+      },
+      el('b', null, String(d)),
+      ...open.slice(0, 2).map((i) => el('span', { class: `line ${i.kind}` }, i.text)),
+      el('span', { class: 'bits' }, ...items.slice(0, 8).map((i) => el('i', { class: `${i.kind}${i.done ? ' done' : ''}` }))),
+      cleared && el('img', { class: 'stamp', src: 'mark.png', alt: '' }));
+      if (d === 1) tile.style.gridColumnStart = month.getDay() + 1;
+      tiles.push(tile);
+    }
+    grid.className = from;
+    grid.replaceChildren(...['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((d) => el('span', null, d)), ...tiles);
+    if (held) grid.querySelector(`[data-date="${held}"]`)?.focus();
+    $('cal-title').textContent = month.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
+  }
+  $('cal-day').textContent = picked === today ? 'Today' : noon(picked).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' });
+  for (const [kind] of KINDS) {
+    const rows = placed(kind).filter((x) => dayOf(kind, x) === picked);
+    lists[kind].hidden = !rows.length;
+    fill(lists[kind].lastChild, rows, (x) => item(x, kind === 'reminder' ? (x.when || '').slice(11) : [x.time, x.from && x.from !== 'Main' && x.from].filter(Boolean).join(', ')), '');
+  }
+  $('cal-none').hidden = KINDS.some(([kind]) => !lists[kind].hidden);
+}
+
+for (const [kind, title, hint] of KINDS) {
+  lists[kind] = el('section', { class: kind }, el('h3', null, title), el('div'));
+  $('cal-lists').append(lists[kind]);
+  $('cal-add').append(adder(kind, hint, [['time', 'time', 'Time']], () => ({ date: picked })));
+}
+const shift = (by) => { month = new Date(month.getFullYear(), month.getMonth() + by, 1); showCalendar(); };
+$('cal-back').onclick = () => shift(-1);
+$('cal-next').onclick = () => shift(1);
+$('cal-today').onclick = () => go(ymd(new Date()));
+$('cal-grid').addEventListener('keydown', (e) => {
+  const by = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 }[e.key];
+  if (!by || !e.target.dataset.date) return;
+  e.preventDefault();
+  const next = noon(e.target.dataset.date);
+  next.setDate(next.getDate() + by);
+  go(ymd(next));
+});
+const deskShown = show.desk;
+show.desk = () => { deskShown(); showCalendar(); };
 let started = false;
 window.zwake = {
   receive(parts) {
