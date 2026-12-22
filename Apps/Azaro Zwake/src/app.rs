@@ -3424,7 +3424,7 @@ impl App {
             } else if command == "stop" {
                 self.stop_all();
                 self.foreman.end_all_subs();
-                let _ = crate::doors::write_dropoff(&self.folder.join("dropoff.md"), &chat::stamp(), &name, "stopped from Zwake Main");
+                let _ = crate::doors::write_dropoff(&self.folder.join("dropoff.md"), &chat::stamp(), &name, "stopped from the Zwake window");
                 self.foreman.state = "stopped".into();
             }
         }

@@ -604,10 +604,10 @@ impl MainState {
         }
         let me = std::env::current_exe().unwrap_or_default();
         // desk::launch_room would start this window's own exe inside the terminal, the room needs the Zwake one
-        let opened = match (desk::find_app_exe(&me, "Azaro Terminal"), desk::find_app_exe(&me, "Azaro Zwake")) {
+        let opened = match (desk::find_app_exe(&me, "Azaro Terminal"), desk::find_app_exe(&me, "Azaro Zwake Code")) {
             (Some(terminal), Some(zwake)) => desk::launch_room_command(&terminal, &zwake, Path::new(folder)).and_then(|mut c| c.spawn().map_err(|e| e.to_string())),
             (None, _) => Err("Azaro Terminal is not installed".into()),
-            (_, None) => Err("Azaro Zwake is not installed".into()),
+            (_, None) => Err("Azaro Zwake Code is not installed".into()),
         };
         self.status_line = match opened {
             Ok(_) => format!("Opened {name} in Azaro Terminal"),
@@ -729,12 +729,9 @@ impl MainState {
 
     /// The Foreman runs as its own process, so it carries on if this window closes
     fn start_check(&mut self, folder: PathBuf, goal: String) {
-        let exe = std::env::current_exe().ok().and_then(|me| {
-            let dir = me.parent()?;
-            [dir.join("Azaro Zwake.exe"), dir.join("..").join("..").join("dist").join("Azaro Zwake.exe")].into_iter().find(|p| p.is_file())
-        });
+        let exe = desk::find_app_exe(&std::env::current_exe().unwrap_or_default(), "Azaro Zwake Code");
         let Some(exe) = exe else {
-            return self.push_chat(MsgRole::System, ZWAKE, "Azaro Zwake.exe is not beside me, so I can't start the Foreman");
+            return self.push_chat(MsgRole::System, ZWAKE, "Azaro Zwake Code.exe is missing, so I can't start the Foreman");
         };
         self.push_chat(MsgRole::System, ZWAKE, &format!("Started a Foreman on {}. Operations shows it, I'll tell you when the report is ready. It only reads", folder.display()));
         let (tx, wake) = (self.tx.clone(), self.wake_cb.clone());

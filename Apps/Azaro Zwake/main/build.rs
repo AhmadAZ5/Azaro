@@ -2,7 +2,7 @@
 use std::{env, path::PathBuf, process::Command};
 
 const ICO: &str = "../docs/icon/azaro-zwake.ico";
-const NAME: &str = "Azaro Zwake Main";
+const NAME: &str = "Azaro Zwake";
 
 fn version_info() -> String {
     let v = env::var("CARGO_PKG_VERSION").unwrap();

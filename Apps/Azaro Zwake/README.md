@@ -14,7 +14,7 @@ ZWAKE.md (in `azaro-zwake-data/shared`) holds your general rules and the pipelin
 cd your-project
 zwake            opens HQ in the terminal you are in
 zwake foreman "D:\Uni\Y3S1" "what is missing"   one report from parallel read only agents
-zwake main       opens Azaro Zwake Main (standalone operations room; --tui for terminal desk)
+zwake main       opens the Azaro Zwake window (standalone operations room; --tui for terminal desk)
 ```
 
 Right click a folder and pick `Open in Zwake` (Windows 11: under `Show more options`). `.\install-menu.ps1` adds it, `.\install-menu.ps1 -Remove` takes it away

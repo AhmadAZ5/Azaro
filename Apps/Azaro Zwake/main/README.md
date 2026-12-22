@@ -1,4 +1,4 @@
-# Azaro Zwake Main
+# Azaro Zwake (window)
 
 The window of Azaro Zwake: you talk to Zwake in the middle, and every session it runs is a card in Operations
 
@@ -32,6 +32,6 @@ The window is `wry` (MIT or Apache 2.0) and `tao` (Apache 2.0) on the WebView2 t
 
 `cargo test` runs everything without a model
 
-`"Azaro Zwake Main.exe" --data <folder> --offline` opens the window on another data folder and never starts a model
+`"Azaro Zwake.exe" --data <folder> --offline` opens the window on another data folder and never starts a model
 
 `--data <folder> --self-check <file>` drives the real page and writes what the page and Rust both saw. The folder needs a project called Uni

@@ -28,7 +28,7 @@ pub fn say_error(text: &str) {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
-        MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("Azaro Zwake Main").as_ptr(), MB_ICONERROR);
+        MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("Azaro Zwake").as_ptr(), MB_ICONERROR);
     }
 }
 

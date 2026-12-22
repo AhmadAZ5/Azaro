@@ -20,7 +20,7 @@ use tao::window::{Window, WindowBuilder};
 use wry::http::{Request, Response};
 use wry::{DragDropEvent, NewWindowResponse, WebContext, WebView, WebViewBuilder};
 
-const TITLE: &str = "Azaro Zwake Main";
+const TITLE: &str = "Azaro Zwake";
 /// Streamed words are collected this long before the page gets them
 const PUSH_EVERY: Duration = Duration::from_millis(33);
 const PING_EVERY: Duration = Duration::from_secs(5);
@@ -101,7 +101,7 @@ fn handed_over(lock: &fs::File, show: &std::path::Path) -> bool {
             return true;
         }
     }
-    platform::say_error("Azaro Zwake Main is already open but does not answer. Close it in Task Manager, then open it again.");
+    platform::say_error("Azaro Zwake is already open but does not answer. Close it in Task Manager, then open it again.");
     true
 }
 
@@ -167,7 +167,7 @@ fn main() {
     let data = args.data.clone().or_else(|| state::resolve_data_folder().ok()).unwrap_or_else(|| PathBuf::from("azaro-zwake-data"));
     let main_dir = data.join("main");
     if let Err(e) = fs::create_dir_all(&main_dir) {
-        return platform::say_error(&format!("Zwake Main can't write in {}: {e}", main_dir.display()));
+        return platform::say_error(&format!("Zwake can't write in {}: {e}", main_dir.display()));
     }
     let show = main_dir.join("show.request");
     // held until this process ends, Windows and Linux both let go of it by themselves after a crash
@@ -188,7 +188,7 @@ fn main() {
     });
     let (window, webview) = match opened {
         Ok(both) => both,
-        Err(e) => return platform::say_error(&format!("Zwake Main could not open its window: {e}\n\nIt needs Microsoft WebView2, which comes with Windows 11.")),
+        Err(e) => return platform::say_error(&format!("Zwake could not open its window: {e}\n\nIt needs Microsoft WebView2, which comes with Windows 11.")),
     };
     #[cfg(windows)]
     platform::empty_title_bar(tao::platform::windows::WindowExtWindows::hwnd(&window));

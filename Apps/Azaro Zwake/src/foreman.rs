@@ -104,9 +104,9 @@ impl Foreman {
         let ping = self.watch.record(now, answered);
         if ping == Ping::Stop {
             self.state = "stopped".into();
-            self.needs_you = "Zwake Main stopped answering after 10 pings".into();
+            self.needs_you = "The Zwake window stopped answering after 10 pings".into();
             self.end_all_subs();
-            doors::write_dropoff(dropoff_path, date, &self.session, "10 missed pings from Zwake Main")?;
+            doors::write_dropoff(dropoff_path, date, &self.session, "10 missed pings from the Zwake window")?;
         }
         Ok(ping)
     }

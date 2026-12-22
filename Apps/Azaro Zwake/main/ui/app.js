@@ -298,7 +298,7 @@ const PANELS = {
       el('input', { name: 'url', placeholder: 'Paste a private .ics link', 'aria-label': 'Private calendar link', autocomplete: 'off' }), el('button', { class: 'go' }, 'Add'));
     const keys = [['Enter', 'Send'], ['Shift+Enter', 'New line'], ['Esc', 'Close the panel, or stop the answer'], ['Ctrl+1', 'Chat'], ['Ctrl+2', 'Operations'], ['F1 to F4', 'Today, Tasks, Study, Projects'], ['Ctrl + and -', 'Bigger and smaller']];
     body.append(...section('Colours', themes), ...section('Calendar', cals, link, again), ...section('Keys', el('dl', { class: 'facts' }, ...keys.flatMap(([k, what]) => [el('dt', null, k), el('dd', null, what)]))),
-      ...section('Closing', el('p', { class: 'say' }, 'Closing the window lets running work finish. Open Zwake Main again to see it.'), el('button', { class: 'wide bad', onclick: () => tell('quit') }, 'Stop all work and quit')),
+      ...section('Closing', el('p', { class: 'say' }, 'Closing the window lets running work finish. Open Zwake again to see it.'), el('button', { class: 'wide bad', onclick: () => tell('quit') }, 'Stop all work and quit')),
       ...section(`Version ${S.about.version}`, el('p', { class: 'say' }, S.about.news)));
     return () => {
       sync(themes, S.theme.choices.map((t) => ({ ...t, key: t.name, on: t.name === S.theme.name })), (t) => {
