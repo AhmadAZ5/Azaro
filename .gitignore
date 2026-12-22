@@ -4,3 +4,8 @@ Apps/Azaro Rema/art/*
 !Apps/Azaro Rema/art/README.md
 **/azaro-zwake-data/main/maeve/
 DropPoint/
+
+# build and app data, never committed
+Apps/Azaro Zwake/Devcargo/
+Apps/Azaro Zwake/Devrustup/
+Apps/Azaro Zwake/azaro-zwake-data/
