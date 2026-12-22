@@ -1,0 +1,555 @@
+// The page only shows what Rust sends and sends back commands. Text from an AI is always textContent, never HTML
+'use strict';
+(() => {
+const $ = (id) => document.getElementById(id);
+const tell = (cmd, more) => window.ipc && window.ipc.postMessage(JSON.stringify({ cmd, ...more }));
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const S = { about: {}, chat: [], turn: null, asks: [], cards: [], desk: {}, timer: {}, files: { all: [], attached: [] } };
+const now = () => Math.floor(Date.now() / 1000);
+const two = (n) => String(n).padStart(2, '0');
+const ymd = (d) => `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+const clock = (s) => `${two(Math.floor(s / 60))}:${two(s % 60)}`;
+const many = (n, one, more) => `${n} ${n === 1 ? one : more || one + 's'}`;
+
+function el(tag, props, ...kids) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props || {})) {
+    if (value == null) continue;
+    if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+    else if (key in node && typeof value !== 'string') node[key] = value;
+    else node.setAttribute(key, value);
+  }
+  node.append(...kids.filter((k) => k != null && k !== false));
+  return node;
+}
+
+/** Keeps the nodes that did not change, so focus, selection and hover survive an update */
+function sync(box, items, make, soft) {
+  const old = new Map([...box.children].map((n) => [n.dataset.key, n]));
+  const keys = new Set();
+  items.forEach((item, at) => {
+    const key = String(item.key);
+    keys.add(key);
+    const same = JSON.stringify(soft ? { ...item, heard: 0 } : item);
+    let node = old.get(key);
+    if (!node || node.same !== same) {
+      const fresh = make(item);
+      fresh.dataset.key = key;
+      fresh.same = same;
+      if (node) {
+        const held = node.contains(document.activeElement) && document.activeElement.dataset.f;
+        node.replaceWith(fresh);
+        if (held) fresh.querySelector(`[data-f="${held}"]`)?.focus();
+      }
+      node = fresh;
+    }
+    if (soft) soft(node, item);
+    if (box.children[at] !== node) box.insertBefore(node, box.children[at] || null);
+  });
+  for (const [key, node] of old) if (!keys.has(key)) node.remove();
+}
+
+/* time that moves by itself */
+function ago(at) {
+  const s = Math.max(0, now() - at);
+  return s < 10 ? 'now' : s < 60 ? `${s} s ago` : s < 3600 ? `${Math.floor(s / 60)} min ago` : s < 86400 ? `${Math.floor(s / 3600)} h ago` : `${Math.floor(s / 86400)} d ago`;
+}
+function length(s) {
+  return s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min` : `${Math.floor(s / 3600)} h ${two(Math.floor(s / 60) % 60)}`;
+}
+function moveTime() {
+  for (const t of document.querySelectorAll('time[data-since]')) t.textContent = length(Math.max(0, now() - t.dataset.since));
+  for (const t of document.querySelectorAll('time[data-heard]')) t.textContent = ago(t.dataset.heard);
+  showWork();
+}
+setInterval(moveTime, 1000);
+
+/* chat */
+const waiting = new Map(); // messages shown before Rust knows them
+let cid = 0;
+let first = null; // the newest message from before this window opened
+const atEnd = () => $('log').scrollHeight - $('log').scrollTop - $('log').clientHeight < 90;
+function toEnd() { $('log').scrollTop = $('log').scrollHeight; }
+
+function bubble(m) {
+  if (m.role === 'note') return el('p', { class: 'm note' }, m.from === 'Zwake' ? m.text : `${m.from}: ${m.text}`);
+  if (m.role === 'you') return el('div', { class: `m you${m.text.length > 1200 ? ' long' : ''}`, tabindex: m.text.length > 1200 ? '0' : null }, m.text);
+  const copy = el('button', { class: 'quiet copy', onclick: async () => { await navigator.clipboard.writeText(m.text); copy.textContent = 'Copied'; setTimeout(() => { copy.textContent = 'Copy'; }, 1500); } }, 'Copy');
+  return el('div', { class: 'zw' }, el('div', { class: 'm zwake' }, m.text), copy);
+}
+function showChat() {
+  const stay = atEnd();
+  if (first === null) first = S.chat.length ? S.chat[S.chat.length - 1].id : 0;
+  const keyed = S.chat.map((m) => ({ ...m, key: m.id }));
+  const fresh = keyed.filter((m) => m.id > first);
+  sync($('old'), keyed.filter((m) => m.id <= first), bubble);
+  const early = [...waiting].map(([n, text]) => ({ key: `w${n}`, role: 'you', text }));
+  const live = S.turn && S.turn.text ? [{ key: 'live', role: 'zwake', text: S.turn.text }] : [];
+  $('early').hidden = !$('old').childElementCount;
+  sync($('new'), [...fresh, ...live, ...early], bubble);
+  $('start').hidden = $('new').childElementCount > 0 || !!S.turn;
+  showWork();
+  if (stay) toEnd();
+  $('jump').hidden = atEnd();
+}
+function showWork() {
+  const busy = !!S.turn || waiting.size > 0;
+  $('work').hidden = !busy;
+  $('stop').hidden = !S.turn;
+  if (!busy) return;
+  const t = S.turn || { since: now(), doing: '', queued: 0 };
+  const took = now() - t.since;
+  $('doing').textContent = (t.doing || (t.text ? 'Writing' : 'Thinking')) + (took > 4 ? `, ${length(took)}` : '') + (t.queued ? `. ${many(t.queued, 'message')} waiting` : '');
+}
+function sizeStart() {
+  $('start').style.minHeight = `${$('log').clientHeight - 12}px`;
+}
+new ResizeObserver(() => { const stay = atEnd() || !$('start').hidden; sizeStart(); if (stay) toEnd(); }).observe($('log'));
+$('log').addEventListener('scroll', () => { $('jump').hidden = atEnd(); }, { passive: true });
+$('early').onclick = () => { $('log').scrollBy({ top: -$('log').clientHeight * 0.8, behavior: calm ? 'auto' : 'smooth' }); };
+$('jump').onclick = () => { toEnd(); $('say').focus(); };
+
+const say = $('say');
+function sizeBox() { say.style.height = '0'; say.style.height = `${say.scrollHeight}px`; $('send').disabled = !say.value.trim() && !S.files.attached.length; }
+function submit(text) {
+  if (!text.trim() && !S.files.attached.length) return;
+  waiting.set(++cid, text.trim() || 'Look at these files');
+  tell('send', { text: text.trim() || 'Look at these files', cid });
+  showChat();
+  toEnd();
+}
+$('box').addEventListener('submit', (e) => { e.preventDefault(); const text = say.value; say.value = ''; submit(text); sizeBox(); say.focus(); });
+$('box').addEventListener('mousedown', (e) => { if (e.target === $('box') || e.target.id === 'hint') { e.preventDefault(); say.focus(); } });
+say.addEventListener('input', sizeBox);
+say.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('box').requestSubmit(); } });
+$('stop').onclick = () => { tell('stop'); say.focus(); };
+
+function showAsks() {
+  const stay = atEnd();
+  sync($('asks'), S.asks.map((a) => ({ ...a, key: a.kind + (a.id || '') })), (a) => {
+    const more = el('button', { class: 'quiet', 'data-f': 'more', hidden: true, onclick: () => { box.classList.toggle('all'); more.textContent = box.classList.contains('all') ? 'Less' : 'Show all'; } }, 'Show all');
+    const button = (label, kind, run) => el('button', { class: kind, 'data-f': label, onclick: () => { run(); say.focus(); } }, label);
+    let line;
+    let yes;
+    let no;
+    if (a.kind === 'plan') {
+      line = [a.jobs.length === 1 ? `Start this? ${a.jobs[0].room}: ${a.jobs[0].goal}` : `Start these ${a.jobs.length}? ${a.jobs.map((j) => `${j.room}: ${j.goal}`).join('\n')}`];
+      yes = button('Yes, start', 'go', () => tell('plan', { yes: true }));
+      no = button('No', 'quiet', () => tell('plan', { yes: false }));
+    } else if (a.kind === 'allow') {
+      line = [`${a.room}: ${a.who} wants to use ${a.what}`, el('code', null, a.details)];
+      yes = button('Allow', 'go', () => tell('gate', { id: a.id, yes: true }));
+      no = button('Deny', 'quiet', () => tell('gate', { id: a.id, yes: false }));
+    } else {
+      line = [`${a.room}: ${a.who} asks: ${a.what}`];
+      no = button('Skip', 'quiet', () => tell('gate', { id: a.id, yes: false }));
+    }
+    const text = el('p', null, ...line);
+    const box = el('div', { class: 'ask', role: 'group' }, el('span', { class: 'mark need' }), text, more, no, yes);
+    requestAnimationFrame(() => { more.hidden = text.scrollWidth <= text.clientWidth && !text.textContent.includes('\n'); });
+    return box;
+  });
+  const top = S.asks[0];
+  say.placeholder = !top ? 'Tell Zwake what you want done' : top.kind === 'question' ? `Answer ${top.who}` : top.kind === 'plan' ? 'Yes, no, or say what to change' : 'Tell Zwake what you want done';
+  if (stay) toEnd();
+}
+
+/* operations */
+const STATE = { working: 'Working', waiting: 'Waiting', stopping: 'Stopping', stopped: 'Stopped', done: 'Done', gone: 'Not answering' };
+const base = (path) => (path || '').split(/[\\/]/).filter(Boolean).pop() || '';
+const cardTime = (c) => c.ended ? el('time', { 'data-heard': String(c.ended) }) : c.since ? el('time', { 'data-since': String(c.since) }) : c.heard ? el('time', { 'data-heard': String(c.heard) }) : null;
+function cardButtons(c) {
+  const b = (label, cmd) => el('button', { class: 'quiet', 'data-f': cmd, 'aria-label': `${label} ${c.name}`, onclick: () => tell(cmd, { id: c.id }) }, label);
+  return [
+    c.answer && el('button', { class: 'go', 'data-f': 'answer', onclick: () => view('chat') }, 'Answer'),
+    c.go && b('Go', 'card_go'), c.open && b('Open', 'card_open'), c.clear && b('Remove', 'card_clear'), c.stop && b('Stop', 'card_stop'),
+  ];
+}
+function showCards() {
+  sync($('cards'), S.cards.map((c) => ({ ...c, key: c.id })), (c) => el('article', { class: 'card' },
+    el('div', { class: 'top' },
+      el('span', { class: `mark ${c.needs ? 'need' : c.state}` }),
+      el('button', { class: 'name', 'data-f': 'name', onclick: () => panel('card', c.id) }, c.name),
+      cardTime(c)),
+    c.needs ? el('p', { class: 'doing need' }, `Needs you: ${c.needs}`) : el('p', { class: 'doing' }, c.note || c.doing || STATE[c.state]),
+    el('div', { class: 'end' }, el('span', { class: 'where' }, [c.needs ? 'Needs you' : STATE[c.state], base(c.folder).toLowerCase() !== c.name.toLowerCase() && base(c.folder), c.foreman && `Foreman ${c.foreman}`].filter(Boolean).join(', ')), ...cardButtons(c)),
+  ), (node, c) => { const t = node.querySelector('time[data-heard]'); if (t && !c.ended) t.dataset.heard = c.heard; });
+  const need = S.cards.filter((c) => c.needs).length;
+  const work = S.cards.filter((c) => c.state === 'working' || c.state === 'stopping').length;
+  $('ops-sum').textContent = S.cards.length ? [work ? `${work} working` : 'Nothing working right now', need && `${need} ${need === 1 ? 'needs' : 'need'} you`].filter(Boolean).join(', ') : '';
+  $('ops-empty').hidden = S.cards.length > 0;
+  $('cards').hidden = !S.cards.length;
+  moveTime();
+}
+
+/* the side panel */
+let open = null; // { name, arg, update }
+let picked = ymd(new Date());
+let month = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
+
+const section = (title, ...kids) => [el('h3', null, title), ...kids];
+const none = (text) => el('p', { class: 'none' }, text);
+/** Shows items with their place in Rust's list, both are sent back so a changed list is never hit by mistake */
+const placed = (list) => (S.desk[list] || []).map((x, i) => ({ ...x, i, list, key: `${i}:${x.text}` }));
+const TASK = { empty: 'not started', half: 'half done', done: 'done', removed: 'dropped' };
+function item(x, sub) {
+  const state = x.state || (x.done ? 'done' : 'empty');
+  const at = { list: x.list, i: x.i, text: x.text };
+  const tick = x.list === 'event' ? null : el('button', {
+    class: `tick ${state}`, 'data-f': 'tick', role: 'checkbox', 'aria-checked': state === 'half' ? 'mixed' : String(state === 'done'),
+    'aria-label': `${x.text}, ${TASK[state]}`, title: x.state ? 'Click: half done, done, dropped' : null, onclick: () => tell('toggle', at),
+  });
+  const canGo = x.list !== 'event' || !x.from || x.from === 'Main';
+  return el('div', { class: `item${state === 'done' || state === 'removed' ? ' off' : ''}` }, tick,
+    el('div', null, x.text, sub && el('small', null, sub)),
+    canGo && el('button', { class: 'x', 'data-f': 'x', 'aria-label': `Remove ${x.text}`, onclick: () => remove(at) }, '\u00d7'));
+}
+let removed = false;
+function remove(at) { removed = true; tell('delete', at); }
+/** One quiet line, the other fields show once you type */
+function adder(list, hint, fields, more) {
+  const inputs = fields.map(([name, type, label]) => el('input', { class: 'more', name, type, placeholder: label, 'aria-label': label }));
+  const text = el('input', { name: 'text', placeholder: hint, 'aria-label': hint, autocomplete: 'off' });
+  return el('form', { class: 'adder', onsubmit: (e) => {
+    e.preventDefault();
+    const values = Object.fromEntries(inputs.map((n) => [n.name, n.value]));
+    if (values.when) [values.date, values.time] = values.when.split('T');
+    if (text.value.trim()) tell('add', { list, text: text.value, ...(more ? more() : {}), ...values });
+    e.target.reset();
+    text.focus();
+  } }, text, ...inputs, el('button', { class: 'go' }, 'Add'));
+}
+const askZwake = (label, text) => el('button', { class: 'wide', onclick: () => { view('chat'); if (innerWidth <= 1080) panel(null); submit(text); } }, label);
+
+const PANELS = {
+  today: ['Today', (body) => {
+    const cal = el('div', { class: 'cal' });
+    const day = el('h3');
+    const plan = el('div');
+    const events = el('div');
+    const week = el('div');
+    const onDay = () => ({ date: picked });
+    body.append(cal, day, plan, adder('plan', 'Add to the plan', [['time', 'time', 'Time']], onDay), askZwake('Plan my day for me', 'Plan my day and this week from my tasks, calendar and reminders.'),
+      ...section('Calendar', events, adder('event', 'Add an event', [['time', 'time', 'Time']], onDay)), ...section('This week', week, adder('week', 'Add a goal for the week', [])));
+    return () => {
+      drawMonth(cal);
+      const isToday = picked === ymd(new Date());
+      day.textContent = isToday ? 'Plan for today' : `Plan for ${new Date(`${picked}T12:00`).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' })}`;
+      const byTime = (a, b) => (a.time || '99').localeCompare(b.time || '99');
+      fill(plan, placed('plan').filter((p) => p.date === picked).sort(byTime), (x) => item(x, x.time), 'Nothing planned.');
+      fill(events, placed('event').filter((p) => p.date === picked).sort(byTime), (x) => item(x, [x.time, x.from !== 'Main' && x.from].filter(Boolean).join(', ')), 'No events.');
+      fill(week, placed('week'), (x) => item(x), 'No goals yet.');
+    };
+  }],
+  tasks: ['Tasks', (body) => {
+    const todo = el('div');
+    const old = el('div');
+    const sum = el('summary');
+    const more = el('details', null, sum, old);
+    const remind = el('div');
+    body.append(todo, adder('task', 'Add a task', [['extra', 'text', 'Note']]), more, ...section('Reminders', remind, adder('reminder', 'Add a reminder', [['when', 'datetime-local', 'When']])));
+    return () => {
+      const all = placed('task');
+      const over = all.filter((t) => t.state === 'done' || t.state === 'removed');
+      fill(todo, all.filter((t) => !over.includes(t)), (x) => item(x, x.extra), 'No open tasks.');
+      fill(old, over, (x) => item(x, x.extra), '');
+      more.hidden = !over.length;
+      sum.textContent = `Finished (${over.length})`;
+      fill(remind, placed('reminder').sort((a, b) => a.done - b.done || (a.when || '9').localeCompare(b.when || '9')), (x) => item(x, x.when), 'No reminders.');
+    };
+  }],
+  study: ['Study', (body) => {
+    const big = el('div', { class: 'big', role: 'timer' });
+    const bar = el('i');
+    const go = el('button', { class: 'go', onclick: () => tell('timer_toggle') });
+    const topics = el('div');
+    body.append(big, el('div', { class: 'bar' }, bar), el('div', { class: 'btns' }, go, el('button', { class: 'quiet', onclick: () => tell('timer_reset') }, 'Reset')), el('div', { class: 'btns', id: 'lengths' },
+      ...[15, 25, 50].map((m) => el('button', { class: 'quiet', onclick: () => tell('timer_minutes', { minutes: m }) }, `${m} min`))),
+      ...section('Topics', topics, adder('study', 'Add a topic', [['extra', 'text', 'Note']]), askZwake('Make me a study plan', 'Help me prepare a study plan for my active study topics and upcoming exams.')));
+    return () => {
+      big.textContent = clock(S.timer.left || 0);
+      bar.style.width = `${100 * (1 - (S.timer.left || 0) / (S.timer.total || 1))}%`;
+      go.textContent = S.timer.running ? 'Pause' : 'Start';
+      fill(topics, placed('study'), (x) => item(x, [x.room, x.extra].filter(Boolean).join(', ')), 'No topics yet.');
+    };
+  }],
+  projects: ['Projects', (body) => {
+    const rooms = el('div');
+    body.append(el('p', { class: 'say' }, 'Folders Zwake can work in. Drop a folder on this window to add it.'), rooms, adder('room', 'Add a project by name', [['extra', 'text', 'Its folder, like D:\\Uni']]));
+    return () => fill(rooms, placed('room'), (x) => {
+      const at = { i: x.i, text: x.text };
+      const job = el('form', { class: 'adder', onsubmit: (e) => { e.preventDefault(); const goal = e.target.goal.value; if (goal.trim()) { tell('room_run', { ...at, goal }); e.target.reset(); view('ops'); } } },
+        el('input', { name: 'goal', placeholder: 'Give it a job', 'aria-label': `A job for ${x.text}`, autocomplete: 'off', 'data-f': 'goal' }), el('button', { class: 'go' }, 'Start'));
+      return el('div', { class: 'room' }, el('div', { class: 'item' }, el('div', null, x.text, el('small', null, [x.extra, x.status].filter(Boolean).join(', '))),
+        el('button', { class: 'quiet', 'data-f': 'open', onclick: () => tell('room_open', at) }, 'Open'),
+        el('button', { class: 'x', 'data-f': 'x', 'aria-label': `Remove ${x.text}`, onclick: () => remove({ list: 'room', ...at }) }, '\u00d7')), job);
+    }, 'No projects yet.');
+  }],
+  files: ['DropPoint', (body) => {
+    const all = el('div');
+    body.append(el('p', { class: 'say' }, 'Drop files anywhere on this window. Zwake keeps a copy here and can put it in the right project.'), all, el('button', { class: 'wide', onclick: () => tell('open_droppoint') }, 'Open the folder'));
+    return () => fill(all, S.files.all.map((text) => ({ text, key: text })), (x) => el('div', { class: 'item' }, el('div', null, x.text)), 'Nothing here yet.');
+  }],
+  settings: ['Settings', (body) => {
+    const themes = el('div');
+    const cals = el('p', { class: 'say' });
+    const again = el('button', { class: 'wide', onclick: () => tell('sync_calendar') });
+    const link = el('form', { class: 'adder', onsubmit: (e) => { e.preventDefault(); tell('add_calendar', { url: e.target.url.value }); e.target.reset(); } },
+      el('input', { name: 'url', placeholder: 'Paste a private .ics link', 'aria-label': 'Private calendar link', autocomplete: 'off' }), el('button', { class: 'go' }, 'Add'));
+    const keys = [['Enter', 'Send'], ['Shift+Enter', 'New line'], ['Esc', 'Close the panel, or stop the answer'], ['Ctrl+1', 'Chat'], ['Ctrl+2', 'Operations'], ['F1 to F4', 'Today, Tasks, Study, Projects'], ['Ctrl + and -', 'Bigger and smaller']];
+    body.append(...section('Colours', themes), ...section('Calendar', cals, link, again), ...section('Keys', el('dl', { class: 'facts' }, ...keys.flatMap(([k, what]) => [el('dt', null, k), el('dd', null, what)]))),
+      ...section('Closing', el('p', { class: 'say' }, 'Closing the window lets running work finish. Open Zwake Main again to see it.'), el('button', { class: 'wide bad', onclick: () => tell('quit') }, 'Stop all work and quit')),
+      ...section(`Version ${S.about.version}`, el('p', { class: 'say' }, S.about.news)));
+    return () => {
+      sync(themes, S.theme.choices.map((t) => ({ ...t, key: t.name, on: t.name === S.theme.name })), (t) => {
+        const swatch = [t.bg, t.fg, t.accent].map((c) => { const b = el('b'); b.style.background = c; return b; });
+        return el('button', { class: 'theme', 'data-f': 'theme', 'aria-pressed': String(t.on), onclick: () => tell('theme', { name: t.name }) }, el('i', null, ...swatch), t.label, t.on && el('em', null, 'In use'));
+      });
+      const n = S.desk.calendars || 0;
+      cals.textContent = n ? `${many(n, 'calendar')} connected.` : 'Connect Google or Outlook with their private .ics link.';
+      again.hidden = !n;
+      again.textContent = S.desk.syncing ? 'Syncing' : 'Sync now';
+    };
+  }],
+  card: ['', (body, id) => () => {
+    const c = S.cards.find((x) => x.id === id);
+    if (!c) return panel(null);
+    $('panel-title').textContent = c.name;
+    const same = JSON.stringify({ ...c, heard: 0 });
+    if (body.same === same) return undefined;
+    body.same = same;
+    const facts = [['State', c.needs ? 'Needs you' : STATE[c.state]], ['Asked for', c.task], ['Now', c.doing !== c.task && c.doing], ['Folder', c.folder], ['Foreman', c.foreman], ['Cost', c.cost]].filter(([, v]) => v);
+    body.replaceChildren(
+      ...(c.needs ? [el('p', { class: 'result bad' }, `Needs you: ${c.needs}`), !c.answer && !c.result && el('p', { class: 'say' }, 'Answer it in its own window.')].filter(Boolean) : []),
+      ...(c.note ? [el('p', { class: 'say' }, c.note)] : []),
+      el('div', { class: 'btns' }, ...cardButtons(c).filter(Boolean)),
+      el('h3', null, 'About'), el('dl', { class: 'facts' }, ...facts.flatMap(([k, v]) => [el('dt', null, k), el('dd', null, v)]), el('dt', null, c.ended ? 'Ended' : c.since ? 'Working for' : 'Last heard'), el('dd', null, cardTime(c) || 'never')),
+      ...(c.result ? section('Result', el('p', { class: 'result' }, c.result)) : []),
+      ...(c.log && c.log.length ? section('What happened', el('ol', { class: 'story' }, ...c.log.map(([at, what]) => el('li', null, el('time', null, new Date(at * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })), el('span', null, what))))) : []));
+    moveTime();
+    return undefined;
+  }],
+};
+function fill(box, items, make, empty) {
+  sync(box, items, make);
+  if (!items.length && empty) box.replaceChildren(none(empty));
+}
+function drawMonth(box) {
+  const start = (month.getDay() + 7) % 7;
+  const days = new Date(month.getFullYear(), month.getMonth() + 1, 0).getDate();
+  const busy = new Set([...(S.desk.event || []).map((e) => e.date), ...(S.desk.plan || []).filter((p) => !p.done).map((p) => p.date), ...(S.desk.reminder || []).filter((r) => !r.done).map((r) => r.when.slice(0, 10))]);
+  const same = JSON.stringify([ymd(month), picked, [...busy], ymd(new Date())]);
+  if (box.same === same) return;
+  box.same = same;
+  const held = box.contains(document.activeElement) && document.activeElement.dataset.f;
+  const turn = (by, label, sign) => el('button', { class: 'quiet', 'data-f': label, 'aria-label': label, onclick: () => { month = new Date(month.getFullYear(), month.getMonth() + by, 1); open.update(); } }, sign);
+  const cells = [];
+  for (let d = 1; d <= days; d++) {
+    const date = ymd(new Date(month.getFullYear(), month.getMonth(), d));
+    const cls = [date === ymd(new Date()) && 'today', date === picked && 'on', busy.has(date) && 'has'].filter(Boolean).join(' ');
+    const cell = el('button', { class: cls, 'data-f': date, 'aria-pressed': String(date === picked), 'aria-label': `${d} ${month.toLocaleDateString('en-GB', { month: 'long' })}${busy.has(date) ? ', has something' : ''}`, onclick: () => { picked = date; open.update(); } }, String(d));
+    if (d === 1) cell.style.gridColumnStart = start + 1;
+    cells.push(cell);
+  }
+  box.replaceChildren(el('header', null, el('b', null, month.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' })), turn(-1, 'Month before', '\u2039'), turn(1, 'Month after', '\u203a')),
+    el('div', { class: 'grid' }, ...['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map((d) => el('span', null, d)), ...cells));
+  if (held) box.querySelector(`[data-f="${held}"]`)?.focus();
+}
+function panel(name, arg) {
+  const back = open && open.from;
+  if (!name || (open && open.name === name && open.arg === arg)) {
+    open = null;
+    $('panel').hidden = true;
+    (back && back.isConnected && back.offsetParent ? back : say).focus();
+  } else {
+    const [title, build] = PANELS[name];
+    const body = $('panel-body');
+    body.replaceChildren();
+    body.same = null;
+    body.scrollTop = 0;
+    $('panel-title').textContent = title;
+    $('panel').hidden = false;
+    open = { name, arg, from: open ? open.from : document.activeElement };
+    open.update = build(body, arg);
+    open.update();
+    if (open) $('panel-title').focus();
+  }
+  marks();
+}
+$('panel-close').onclick = () => panel(null);
+
+/* moving around */
+let shown = 'chat';
+function view(name) {
+  shown = name;
+  $('chat').hidden = name !== 'chat';
+  $('ops').hidden = name !== 'ops';
+  if (open && open.name === 'card' && name === 'chat') panel(null);
+  if (name === 'chat') { sizeBox(); say.focus(); }
+  marks();
+}
+function marks() {
+  for (const b of document.querySelectorAll('.nav')) {
+    const on = b.dataset.view ? b.dataset.view === shown : !!open && open.name === b.dataset.panel;
+    b.classList.toggle('on', on && b.id !== 'side-timer');
+    b.setAttribute(b.dataset.view ? 'aria-current' : 'aria-expanded', String(on));
+  }
+}
+for (const b of document.querySelectorAll('[data-view]')) b.addEventListener('click', () => view(b.dataset.view));
+for (const b of document.querySelectorAll('[data-panel]')) b.addEventListener('click', () => panel(b.dataset.panel));
+addEventListener('keydown', (e) => {
+  if (!$('intro').hidden) { e.preventDefault(); return endIntro(); }
+  if ($('welcome').open) return undefined;
+  const key = { F1: 'today', F2: 'tasks', F3: 'study', F4: 'projects' }[e.key];
+  if (key) { e.preventDefault(); panel(key); } else if (e.ctrlKey && (e.key === '1' || e.key === '2')) { e.preventDefault(); view(e.key === '1' ? 'chat' : 'ops'); } else if (e.key === 'Escape') { if (open) panel(null); else if (S.turn) tell('stop'); }
+  return undefined;
+});
+
+/* counts, greeting, notices */
+function showCounts() {
+  const today = ymd(new Date());
+  const plan = (S.desk.plan || []).filter((p) => p.date === today && !p.done).length;
+  const tasks = (S.desk.task || []).filter((t) => t.state === 'empty' || t.state === 'half').length;
+  const due = (S.desk.reminder || []).filter((r) => !r.done && r.when && r.when.slice(0, 10) <= today).length;
+  const need = S.cards.some((c) => c.needs);
+  const work = S.cards.filter((c) => c.state === 'working').length;
+  const put = (id, text, red) => { const n = $(id); n.textContent = red ? '' : text || ''; n.className = red ? 'need' : ''; if (red) n.setAttribute('aria-label', 'needs you'); else n.removeAttribute('aria-label'); };
+  put('n-chat', '', S.asks.length > 0);
+  put('n-ops', work, need);
+  put('n-today', plan);
+  put('n-tasks', tasks);
+  put('n-files', S.files.all.length);
+  const h = new Date().getHours();
+  $('greet').textContent = `Good ${h < 5 ? 'evening' : h < 12 ? 'morning' : h < 18 ? 'afternoon' : 'evening'}, Eng.Awni`;
+  const bits = [plan && `${many(plan, 'thing')} left on today's plan`, due && `${many(due, 'reminder')} due`, tasks && many(tasks, 'open task'), work && many(work, 'session') + ' working'].filter(Boolean);
+  $('sum').textContent = bits.length ? `${bits.join(', ')}.` : 'Nothing is waiting for you. Say what you want done and Zwake plans it first.';
+}
+let toastEnd;
+function toast(text, undo) {
+  $('toast').firstElementChild.textContent = text;
+  $('toast').lastElementChild.hidden = !undo;
+  $('toast').hidden = false;
+  clearTimeout(toastEnd);
+  toastEnd = setTimeout(() => { $('toast').hidden = true; }, 6000);
+}
+$('toast').lastElementChild.onclick = () => { tell('undo'); $('toast').hidden = true; };
+for (const [label, text] of [['Plan my day', 'Plan my day and this week from my tasks, calendar and reminders.'], ['What is due this week?', 'What is due this week? Check my tasks, plans and calendar.'], ['Check my tasks', 'Look at my open tasks and reminders and tell me what matters most.']]) {
+  $('ideas').append(el('button', { onclick: () => { submit(text); say.focus(); } }, label));
+}
+
+/* first run and intro */
+const STEPS = [
+  ['Say it in your own words', 'Zwake is your assistant. Write what you want done, short or long, and it comes back with a plan.', 'Like: check my uni folder and tell me what is missing'],
+  ['Nothing starts without your yes', 'When a plan is ready or an agent needs permission, one line shows above the box. You say yes or no.', 'You can stop anything, any time'],
+  ['Watch it work', 'Every session is a card in Operations. A red mark means it needs you. Drop files anywhere on the window to hand them over.', 'Closing the window does not stop the work'],
+];
+let step = 0;
+function showStep() {
+  [$('w-title').textContent, $('w-text').textContent, $('w-say').textContent] = STEPS[step];
+  $('w-step').textContent = `${step + 1} of ${STEPS.length}`;
+  $('w-next').textContent = step === STEPS.length - 1 ? 'Start' : 'Next';
+  $('w-skip').hidden = step === STEPS.length - 1;
+}
+$('w-next').onclick = () => { if (++step < STEPS.length) showStep(); else $('welcome').close(); };
+$('w-skip').onclick = () => $('welcome').close();
+$('welcome').addEventListener('close', () => { tell('welcome_done'); say.focus(); });
+function afterIntro() {
+  if (S.about.welcome) { showStep(); $('welcome').showModal(); $('w-next').focus(); } else say.focus();
+}
+function endIntro() {
+  if ($('intro').hidden || $('intro').classList.contains('out')) return;
+  $('intro').classList.add('out');
+  setTimeout(() => { $('intro').hidden = true; afterIntro(); }, calm ? 0 : 250);
+}
+/** The logo's red dissolve played backwards: its own pixels fly in red and land in their colour */
+function intro() {
+  const logo = new Image();
+  logo.onerror = afterIntro;
+  logo.onload = () => {
+    $('intro').hidden = false;
+    const c = $('intro').firstElementChild.getContext('2d', { willReadFrequently: true });
+    c.drawImage(logo, 0, 0, 96, 39);
+    const data = c.getImageData(0, 0, 96, 39).data;
+    const dots = [];
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i] + data[i + 1] + data[i + 2] > 60) {
+        const x = (i / 4) % 96;
+        dots.push({ x, y: Math.floor(i / 4 / 96), at: x * 7 + Math.random() * 260, dx: 6 + Math.random() * 16, dy: (Math.random() - 0.5) * 14, color: `rgb(${data[i]},${data[i + 1]},${data[i + 2]})` });
+      }
+    }
+    const begin = performance.now();
+    const draw = (time) => {
+      if ($('intro').hidden) return;
+      const t = time - begin;
+      c.fillStyle = '#000';
+      c.fillRect(0, 0, 96, 39);
+      for (const d of dots) {
+        const left = 1 - Math.min(1, Math.max(0, (t - d.at) / 260));
+        if (left === 1) continue;
+        c.fillStyle = left > 0.25 ? '#ff4d5e' : d.color;
+        c.fillRect(Math.round(d.x + d.dx * left * left), Math.round(d.y + d.dy * left * left), 1, 1);
+      }
+      if (t > 900) $('intro').classList.add('named');
+      if (t > 1900) endIntro(); else requestAnimationFrame(draw);
+    };
+    requestAnimationFrame(draw);
+  };
+  logo.src = 'wordmark.svg';
+}
+$('intro').onclick = endIntro;
+
+/** Pixel art stays sharp only at whole screen pixels, and Windows is often at 125 or 150 percent */
+function fitPixels() {
+  const fit = (node, art, want) => { node.style.width = `${art * Math.max(1, Math.round((want / art) * devicePixelRatio)) / devicePixelRatio}px`; node.style.height = 'auto'; };
+  fit(document.querySelector('.brand img'), 32, 32);
+  fit(document.querySelector('#start img'), 32, innerHeight <= 600 ? 64 : 96);
+  fit($('intro').firstElementChild, 96, 480);
+}
+addEventListener('resize', fitPixels);
+fitPixels();
+
+/* what Rust calls */
+const show = {
+  about: () => { $('news').replaceChildren(el('b', null, `New in ${S.about.version}`), S.about.news); },
+  theme: () => {
+    for (const [name, color] of Object.entries(S.theme.colors)) document.documentElement.style.setProperty(`--${name}`, color);
+    document.documentElement.classList.toggle('light', S.theme.light);
+    document.documentElement.classList.toggle('soft', !S.theme.light && S.theme.colors.bg !== '#000000');
+  },
+  chat: showChat, turn: showChat, asks: () => { showAsks(); showCounts(); }, cards: () => { showCards(); showCounts(); }, files: () => {
+    sync($('chips'), S.files.attached.map((name) => ({ name, key: name })), (f) => el('span', { class: 'chip' }, f.name, el('button', { type: 'button', class: 'quiet', 'aria-label': `Leave out ${f.name}`, onclick: () => tell('detach', { name: f.name }) }, '\u00d7')));
+    sizeBox();
+    showCounts();
+  },
+  desk: () => {
+    showCounts();
+    if (removed && S.desk.undo) toast('Removed', true);
+    removed = false;
+  },
+  timer: () => {
+    $('side-timer').hidden = !S.timer.running;
+    $('side-timer').textContent = clock(S.timer.left || 0);
+    $('side-timer').setAttribute('aria-label', 'Focus timer');
+  },
+};
+let started = false;
+window.zwake = {
+  receive(parts) {
+    Object.assign(S, parts);
+    for (const name of Object.keys(parts)) if (show[name]) show[name]();
+    if (open) open.update();
+    if (!started) {
+      started = true;
+      sizeStart();
+      toEnd();
+      if (calm || window.noIntro) afterIntro(); else intro();
+    }
+  },
+  took(n, parts) { for (const id of [...waiting.keys()]) if (id <= n) waiting.delete(id); this.receive(parts); showChat(); },
+  notice: (text) => toast(text),
+  dragging: (on) => { $('drop').hidden = !on; },
+};
+marks();
+sizeBox();
+tell('ready');
+})();

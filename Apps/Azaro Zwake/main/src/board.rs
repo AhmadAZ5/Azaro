@@ -57,11 +57,6 @@ impl Card {
         c
     }
 
-    /// Red cards are dead sessions; a needs-you line also pulls the eye.
-    pub fn is_red(&self) -> bool {
-        self.state == "dead"
-    }
-
     pub fn wants_you(&self) -> bool {
         !self.needs_you.is_empty() && self.state != "done"
     }
@@ -106,13 +101,13 @@ pub mod tests {
         assert_eq!((c.folder.as_str(), c.foreman.as_str(), c.task.as_str()), ("D:/AZ/Uni", "Sara", "essay"));
         assert_eq!((c.state.as_str(), c.cost.as_str(), c.last_ping), ("waiting", "$0.03", 990));
         assert_eq!(c.needs_you, "pick a or b");
-        assert!(c.wants_you() && !c.is_red());
+        assert!(c.wants_you());
     }
 
     #[test]
-    fn broken_file_is_a_red_card() {
+    fn broken_file_still_shows_as_dead() {
         let c = Card::parse("x", "garbage\nstate: sleeping\nlast_ping: abc");
-        assert!(c.is_red());
+        assert_eq!(c.state, "dead");
         assert_eq!(c.last_ping, 0);
         assert_eq!(c.quiet_secs(500), 0);
     }

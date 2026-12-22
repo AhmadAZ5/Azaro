@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Azaro Zwake Main</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<nav id="side" aria-label="Main">
+  <div class="brand"><img src="mark.png" width="32" height="32" alt=""><span>Zwake Main</span></div>
+  <button class="nav" data-view="chat">Chat<i id="n-chat"></i></button>
+  <button class="nav" data-view="ops">Operations<i id="n-ops"></i></button>
+  <div class="gap"></div>
+  <button class="nav" data-panel="today">Today<i id="n-today"></i></button>
+  <button class="nav" data-panel="tasks">Tasks<i id="n-tasks"></i></button>
+  <button class="nav" data-panel="study">Study</button>
+  <button class="nav" data-panel="projects">Projects</button>
+  <button class="nav" data-panel="files">DropPoint<i id="n-files"></i></button>
+  <div class="push"></div>
+  <button class="nav clock" id="side-timer" data-panel="study" hidden></button>
+  <button class="nav" data-panel="settings">Settings</button>
+</nav>
+
+<main>
+  <section id="chat" aria-label="Chat">
+    <div id="log" tabindex="-1">
+      <div id="col">
+        <div id="old"></div>
+        <div id="start">
+          <button id="early" class="quiet" hidden>Earlier messages</button>
+          <div class="hello">
+            <img src="mark.png" alt="">
+            <h1 id="greet"></h1>
+            <p id="sum"></p>
+            <div id="ideas"></div>
+          </div>
+          <p id="news"></p>
+        </div>
+        <div id="new" role="log" aria-live="polite"></div>
+        <div id="work" hidden><span class="loader" aria-hidden="true"><b></b><b></b><b></b><b></b><b></b></span><span id="doing" role="status"></span></div>
+      </div>
+    </div>
+    <div id="dock">
+      <button id="jump" hidden>Go to the newest</button>
+      <div id="asks" aria-live="assertive"></div>
+      <form id="box">
+        <div id="chips"></div>
+        <textarea id="say" rows="1" aria-label="Message Zwake" spellcheck="true"></textarea>
+        <div class="row">
+          <span id="hint">Enter sends, Shift+Enter makes a new line</span>
+          <button type="button" id="stop" class="quiet" hidden>Stop</button>
+          <button type="submit" id="send" class="go">Send</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <section id="ops" aria-label="Operations" hidden>
+    <header><h1>Operations</h1><p id="ops-sum"></p></header>
+    <div id="cards"></div>
+    <div id="ops-empty">
+      <h2>Nothing is running</h2>
+      <p>Tell Zwake what you want done. When you say yes to its plan, the session shows up here and you can watch it, stop it or open it.</p>
+      <button class="go" data-view="chat">Go to chat</button>
+    </div>
+  </section>
+</main>
+
+<aside id="panel" aria-labelledby="panel-title" hidden>
+  <header><h2 id="panel-title" tabindex="-1"></h2><button class="quiet" id="panel-close">Close</button></header>
+  <div id="panel-body"></div>
+</aside>
+
+<div id="toast" role="status" hidden><span></span><button class="quiet" hidden>Undo</button></div>
+<div id="drop" hidden><p>Let go to save it in DropPoint</p><small>A folder becomes a project</small></div>
+
+<dialog id="welcome" aria-labelledby="w-title">
+  <h2 id="w-title"></h2>
+  <p id="w-text"></p>
+  <p id="w-say"></p>
+  <footer><span id="w-step"></span><button class="quiet" id="w-skip">Skip</button><button class="go" id="w-next">Next</button></footer>
+</dialog>
+
+<div id="intro" hidden><canvas width="96" height="39" role="img" aria-label="Azaro"></canvas><p>Zwake Main</p></div>
+<script src="app.js"></script>
+</body>
+</html>
