@@ -234,9 +234,13 @@ fn ask_product(cfg: &RoomJobConfig, who: &str, question: &str) -> Option<String>
 
 fn room_briefing(member: &Member, team: &[Member], store: &Store) -> String {
     let me = display(&member.name);
-    let crown = if member.promoted { "You are Eng.Awni's right hand: you plan and you only ask him when it is really necessary.\n" } else { "" };
+    let crown = if member.promoted {
+        "You are Eng.Awni's right hand: restate what you understood first, keep small or polish requests small, and ask for go before changing any files.\n"
+    } else {
+        ""
+    };
     let roster: Vec<String> = team.iter().filter(|m| able(m)).map(|m| format!("{} ({}, {})", display(&m.name), m.role(), m.model_label())).collect();
-    format!(
+    let full = format!(
         "You are {me}, working in Azaro Zwake. This is the global chat, other AIs read it too.\n{crown}{AUTOPILOT}{MEMORY_HOWTO}The team: {}.\n\
          Eng.Awni uses slash commands (/plan, /save, /undo, /setup, /fullsecurity, /model name model, /pick free|haiku|sonnet|opus|team, /help); do not run them yourself. They are Zwake's own commands, never Claude Code commands, and Zwake is a multi AI chat, not a Claude Code wrapper.\n\
          Read AGENTS.md first if present. Never open or change another AI's folder inside .zwake.\n\
@@ -245,7 +249,8 @@ fn room_briefing(member: &Member, team: &[Member], store: &Store) -> String {
         roster.join(", "),
         desk::apps_folder(),
         store.briefing()
-    )
+    );
+    crate::chat::trim_at_boundary(&full, crate::store::system_cap(&store.data))
 }
 
 fn changed_files(room_path: &std::path::Path, save_name: Option<&str>) -> Vec<String> {
@@ -345,7 +350,7 @@ where
     }
 
     let mut joined = HashSet::new();
-    let mut next = Next::Run(pipeline.who().to_string());
+    let mut next = pipeline.resume();
     let mut last_reply = String::new();
 
     let mut run_member_turn = |team: &mut Vec<Member>, who: &str, key: &str, prompt: String| -> Result<String, (String, bool)> {
@@ -388,16 +393,13 @@ where
         if let Some(summary) = &talk.summary {
             full_prompt = format!("<zwake>\nYour earlier conversation here was shortened to this:\n{summary}\n</zwake>\n\n{full_prompt}");
         }
-        let notes = if talk.session.is_none() || talk.briefed == 0 { notes } else { String::new() };
-        if talk.session.is_none() || talk.briefed != version {
-            full_prompt = format!("<zwake>\n{briefing}{notes}</zwake>\n\n{full_prompt}");
-        } else if talk.roster != roster {
-            full_prompt = format!("<zwake>\nTeam updated: {roster_line}\n</zwake>\n\n{full_prompt}");
+        if (talk.session.is_none() || talk.briefed == 0) && !notes.is_empty() {
+            full_prompt = format!("<zwake>\n{notes}</zwake>\n\n{full_prompt}");
         }
         (talk.briefed, talk.roster) = (version, roster);
         let session = talk.session.clone();
+        let system = (!briefing.is_empty()).then_some(briefing);
 
-        let system = Some(store.zwake_core()).filter(|s| !s.is_empty());
         let job = Job { prompt: full_prompt, system, model, session, effort, mcp, cwd: Some(cfg.room_path.clone()), stop: cfg.stop.clone() };
         let (turn_tx, turn_rx) = channel();
         let link = Link { who: name.clone(), tx: turn_tx };
@@ -492,7 +494,7 @@ where
             if cfg.cancelled() {
                 return cfg.send(RoomEvent::Finished { confirmed: false, summary: "stopped".into(), stopped: true });
             }
-            match next {
+            match std::mem::replace(&mut next, Next::Wait) {
                 Next::Run(who) => {
                     if pipeline.stage == Stage::Report {
                         break;
@@ -514,6 +516,28 @@ where
                         }
                     }
                 }
+                // a background room has one worker thread, so its parts run in order
+                Next::RunAll(all) => {
+                    cfg.send(RoomEvent::Stage(pipeline.label()));
+                    let _ = store.write_stage(&pipeline.contract(), &pipeline.plan, &pipeline.rubric, None);
+                    for (part, who) in all.iter().enumerate() {
+                        pipeline.set_building(part);
+                        match run_member_turn(&mut team, who, "build:global", pipeline.prompt()) {
+                            Ok(reply) => {
+                                last_reply = reply.clone();
+                                next = pipeline.replied(&reply);
+                            }
+                            Err((why, stopped)) => {
+                                return cfg.send(RoomEvent::Finished { confirmed: false, summary: why, stopped });
+                            }
+                        }
+                        // a question for him or the last part moves on, the rest wait
+                        if next != Next::Wait {
+                            break;
+                        }
+                    }
+                }
+                Next::Wait => break,
                 Next::Check(command) => {
                     cfg.send(RoomEvent::Stage(pipeline.label()));
                     metrics::record(&store.zwake, json!({"t": "step", "stage": pipeline.label()}));

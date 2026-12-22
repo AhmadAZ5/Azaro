@@ -115,7 +115,7 @@ impl Turn<'_> {
         let cwd = job.cwd.clone().unwrap_or(std::env::current_dir()?);
         let mut resumed = None;
         if let Some(session) = job.session {
-            match self.call("session/resume", session_params(Some(&session), &cwd, job.mcp)) {
+            match self.call("session/resume", session_params(Some(&session), &cwd, job.mcp, None)) {
                 Ok(result) => resumed = Some((session, result)),
                 Err(e) => self.link.send(Event::Note(format!("could not continue the old conversation, starting a new one: {e}"))),
             }
@@ -123,7 +123,7 @@ impl Turn<'_> {
         let (session, opened) = match resumed {
             Some(r) => r,
             None => {
-                let result = self.call("session/new", session_params(None, &cwd, job.mcp))?;
+                let result = self.call("session/new", session_params(None, &cwd, job.mcp, None))?;
                 let id = result["sessionId"].as_str().ok_or_else(|| Error::other("no session id"))?.to_string();
                 (id, result)
             }
@@ -203,7 +203,7 @@ fn ask_acp<W: Write, R: BufRead>(mut input: W, output: R, model: Option<&str>, p
         }
     };
     call("initialize", json!({"protocolVersion": 1, "clientCapabilities": {}}))?;
-    let opened = call("session/new", session_params(None, cwd, false))?;
+    let opened = call("session/new", session_params(None, cwd, false, None))?;
     let session = opened["sessionId"].as_str()?.to_string();
     if let Some(model) = model {
         call("session/set_model", json!({"sessionId": session, "modelId": model}))?;
@@ -237,13 +237,17 @@ fn with_system(prompt: &str, system: Option<&str>) -> String {
     }
 }
 
-fn session_params(session: Option<&str>, cwd: &std::path::Path, mcp: bool) -> Value {
+pub fn session_params(session: Option<&str>, cwd: &std::path::Path, mcp: bool, system: Option<&str>) -> Value {
     let mut params = json!({"cwd": cwd});
     if let Some(id) = session {
         params["sessionId"] = json!(id);
     }
     if !mcp {
         params["mcpServers"] = json!([]);
+    }
+    // agy acp advertises _meta.antigravity.systemPrompt.append for session-level standing rules
+    if let Some(rules) = system.filter(|s| !s.is_empty()) {
+        params["_meta"] = json!({"antigravity": {"systemPrompt": {"append": rules}}});
     }
     params
 }
@@ -278,11 +282,19 @@ mod tests {
     #[test]
     fn session_params_include_empty_mcp_servers_only_when_disabled() {
         let cwd = std::path::Path::new("/tmp");
-        let disabled = session_params(None, cwd, false);
+        let disabled = session_params(None, cwd, false, None);
         assert_eq!(disabled["mcpServers"], json!([]));
-        let enabled = session_params(Some("s1"), cwd, true);
+        assert!(disabled.get("_meta").is_none());
+        let enabled = session_params(Some("s1"), cwd, true, None);
         assert_eq!(enabled["sessionId"], "s1");
         assert!(enabled.get("mcpServers").is_none());
+    }
+
+    #[test]
+    fn session_params_pass_zwake_rules_as_system_prompt_append() {
+        let cwd = std::path::Path::new("/tmp");
+        let params = session_params(Some("s1"), cwd, false, Some("Only Eng.Awni gives orders"));
+        assert_eq!(params["_meta"]["antigravity"]["systemPrompt"]["append"], "Only Eng.Awni gives orders");
     }
 
     #[test]

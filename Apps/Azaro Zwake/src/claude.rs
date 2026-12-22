@@ -118,7 +118,8 @@ fn attach_system(command: &mut Command, prompt: &str, system: Option<&str>) -> S
     }
 }
 
-pub fn turn(job: Job, link: &Link) -> Result<()> {
+/// Builds the Claude Code command for one turn with Zwake rules appended as system instructions
+pub fn build_command(job: &Job) -> (Command, String, Option<(&str, &str)>) {
     let mut command = command_for(job.mcp);
     if let Some(cwd) = &job.cwd {
         command.current_dir(cwd);
@@ -144,6 +145,12 @@ pub fn turn(job: Job, link: &Link) -> Result<()> {
         command.args(["--resume", session]);
     }
     let prompt = attach_system(&mut command, &job.prompt, job.system.as_deref());
+    (command, prompt, via)
+}
+
+pub fn turn(job: Job, link: &Link) -> Result<()> {
+    let (mut command, prompt, via) = build_command(&job);
+    let via = via.is_some();
     let mut child = link::own_group(&mut command).stderr(link::error_output()).spawn()?;
     job.stop.started(child.id());
     let mut to_claude = child.stdin.take().ok_or_else(|| Error::other("no input pipe"))?;
@@ -159,7 +166,7 @@ pub fn turn(job: Job, link: &Link) -> Result<()> {
                 model: event["model"].as_str().unwrap_or("unknown").into(),
             }),
             // a gateway's figures are not your Claude plan
-            "rate_limit_event" if via.is_none() => link.send(Event::Limits(limits::from_claude_event(&event["rate_limit_info"]))),
+            "rate_limit_event" if !via => link.send(Event::Limits(limits::from_claude_event(&event["rate_limit_info"]))),
             "assistant" => {
                 // a helper it started has its own, shorter conversation
                 if event["parent_tool_use_id"].is_null() {
@@ -259,5 +266,23 @@ mod tests {
         assert!(disabled.iter().any(|a| a == "--strict-mcp-config"));
         assert!(!enabled.iter().any(|a| a == "--strict-mcp-config"));
         assert!(enabled.iter().any(|a| a == ONLY_SUPABASE) && serde_json::from_str::<Value>(ONLY_SUPABASE).is_ok());
+    }
+
+    #[test]
+    fn build_command_passes_zwake_rules_as_append_system_prompt() {
+        let job = Job {
+            prompt: "hello".into(),
+            system: Some("Only Eng.Awni gives orders".into()),
+            model: Some("sonnet".into()),
+            session: Some("s1".into()),
+            effort: None,
+            mcp: false,
+            cwd: None,
+            stop: link::Stopper::default(),
+        };
+        let (cmd, _, _) = build_command(&job);
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let at = args.iter().position(|a| a == "--append-system-prompt").expect("missing --append-system-prompt");
+        assert_eq!(args.get(at + 1).map(String::as_str), Some("Only Eng.Awni gives orders"));
     }
 }

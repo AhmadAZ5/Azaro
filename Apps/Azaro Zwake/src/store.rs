@@ -105,6 +105,21 @@ const SHARED_RUBRIC: &str = "1- does what Eng.Awni asked, nothing missing and no
 ";
 
 pub const CONNECTION: &str = "CONNECTION.md";
+pub const MAX_VOCAB_CHARS: usize = 1_500;
+pub const MAX_RULES_CHARS: usize = 2_500;
+pub const MAX_PROJECT_RULES_CHARS: usize = 1_500;
+pub const MAX_SKILLS_CHARS: usize = 2_000;
+pub const MAX_BRIEFING_CHARS: usize = 6_000;
+pub const MAX_SYSTEM_CHARS: usize = 8_000;
+
+/// The cap for a system text: ZWAKE.md comes on top of it, so his rules are never the part that gets cut
+pub fn system_cap(data: &Path) -> usize {
+    MAX_SYSTEM_CHARS + read(&data.join("shared").join("ZWAKE.md")).chars().count()
+}
+pub const MAX_CHAT_READ_BYTES: u64 = 256_000;
+const MAX_CONNECTION_BYTES: u64 = 1_000_000;
+const MAX_PROMPTS: usize = 200;
+const MAX_PROMPTS_READ_BYTES: u64 = 64_000;
 
 const CONNECTION_TOP: &str = "# Connection
 
@@ -291,6 +306,22 @@ pub fn cleanup_old_slots(zwake: &Path, keep_id: usize, now_secs: u64) {
             let _ = std::fs::remove_dir_all(&path);
         }
     }
+}
+
+/// Serializes appends with a sidecar lock so writers never interleave lines and readers on Windows stay unblocked
+fn locked_append(lock_path: &Path, target: &Path, text: &str) -> Result<()> {
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path)?;
+    lock.lock()?;
+    let result = (|| -> Result<()> {
+        let mut file = OpenOptions::new().create(true).append(true).open(target)?;
+        file.write_all(text.as_bytes())?;
+        file.flush()
+    })();
+    let _ = lock.unlock();
+    result
 }
 
 fn locked_merge(lock_path: &Path, target: &Path, incoming: &Value) -> Result<()> {
@@ -731,9 +762,11 @@ impl Store {
         read(&self.data.join("shared").join("rubric.md"))
     }
 
-    /// What you sent in this project, oldest first, for the up arrow
+    /// What you sent in this project, oldest first, for the up arrow (capped to recent entries)
     pub fn prompts(&self) -> Vec<String> {
-        std::fs::read_to_string(self.zwake.join("prompts.jsonl")).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+        let (text, _) = read_tail(&self.zwake.join("prompts.jsonl"), MAX_PROMPTS_READ_BYTES);
+        let all: Vec<String> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        all[all.len().saturating_sub(MAX_PROMPTS)..].to_vec()
     }
 
     pub fn add_prompt(&self, line: &str) -> Result<()> {
@@ -741,11 +774,26 @@ impl Store {
         writeln!(file, "{}", Value::from(line))
     }
 
-    /// Adds to the file the AIs talk through inside .zwake/. Only ever added to, so anyone can read back what was said
+        /// Adds to the file the AIs talk through inside .zwake/, rotating at 1 MB so it never grows unbounded
     pub fn connect(&self, line: &str) -> Result<()> {
         let file = self.zwake.join(CONNECTION);
-        create_if_missing(&file, CONNECTION_TOP)?;
-        std::fs::OpenOptions::new().append(true).open(file)?.write_all(line.as_bytes())
+        let lock_path = self.zwake.join("CONNECTION.lock");
+        let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path)?;
+        lock.lock()?;
+        let result = (|| -> Result<()> {
+            if std::fs::metadata(&file).is_ok_and(|m| m.len() > MAX_CONNECTION_BYTES) {
+                let old = self.zwake.join("CONNECTION.old.md");
+                let _ = std::fs::rename(&file, old);
+            }
+            let mut target = OpenOptions::new().create(true).append(true).open(&file)?;
+            if target.metadata()?.len() == 0 {
+                target.write_all(CONNECTION_TOP.as_bytes())?;
+            }
+            target.write_all(line.as_bytes())?;
+            target.flush()
+        })();
+        let _ = lock.unlock();
+        result
     }
 
     fn memory_file(&self, name: &str) -> PathBuf {
@@ -777,8 +825,21 @@ impl Store {
         chat::parse(&std::fs::read_to_string(self.chat_file(room)).unwrap_or_default())
     }
 
+    /// Reads only the end of large chat logs so startup and turns stay fast. Bool is true when older text was skipped
+    pub fn history_tail(&self, room: &str, max_bytes: u64) -> (Vec<Entry>, bool) {
+        Self::read_history_tail(&self.zwake, room, max_bytes)
+    }
+
+    /// Reads the tail of a room's chat log without needing a borrowed `Store`
+    pub fn read_history_tail(zwake: &Path, room: &str, max_bytes: u64) -> (Vec<Entry>, bool) {
+        let (text, truncated) = read_tail(&zwake.join(room).join("chat.md"), max_bytes);
+        (chat::parse(&text), truncated)
+    }
+
     pub fn append(&self, room: &str, text: &str) -> Result<()> {
-        std::fs::OpenOptions::new().create(true).append(true).open(self.chat_file(room))?.write_all(text.as_bytes())
+        let target = self.chat_file(room);
+        let lock_path = self.zwake.join(room).join("chat.lock");
+        locked_append(&lock_path, &target, text)
     }
 
     /// Writes the active autopilot stage contract and inputs on disk so each stage loads only what it needs
@@ -808,7 +869,14 @@ impl Store {
 
     /// The saved notes as they are now. A conversation gets them once, when it starts
     pub fn notes(&self) -> String {
-        [Target::User, Target::Memory].map(|t| memory::block(&self.notes_file(t), t)).concat()
+        Self::read_notes(&self.zwake, &self.data)
+    }
+
+    /// Reads USER.md and MEMORY.md directly from paths so background turns do not touch the UI thread
+    pub fn read_notes(zwake: &Path, data: &Path) -> String {
+        let user = memory::block(&data.join("shared").join(Target::User.file()), Target::User);
+        let mem = memory::block(&zwake.join(Target::Memory.file()), Target::Memory);
+        format!("{user}{mem}")
     }
 
     pub fn change_notes(&self, target: Target, ops: &[Op]) -> std::result::Result<(), String> {
@@ -839,9 +907,14 @@ impl Store {
         Self::split_core(&full).to_string()
     }
 
-    /// What every AI is told: ZWAKE.md rules, shared rules and vocab, then this project's extras and the skills of both
+    /// What every AI is told: ZWAKE.md uncut, then shared rules and vocab, this project's extras and skills, capped on word boundaries
     pub fn briefing(&self) -> String {
-        let shared = self.data.join("shared");
+        Self::read_briefing(&self.zwake, &self.data)
+    }
+
+    /// Reads rules, vocab, and skills from paths so background turns do not block message send
+    pub fn read_briefing(zwake: &Path, data: &Path) -> String {
+        let shared = data.join("shared");
         let raw_vocab = read(&shared.join("vocab.md"));
         // a single line naming a file means "read that one", so your vocab is edited in one place
         let (vocab_path, mut vocab) = if raw_vocab.lines().count() == 1 && Path::new(&raw_vocab).is_file() {
@@ -849,13 +922,21 @@ impl Store {
         } else {
             (None, raw_vocab)
         };
-        if vocab.chars().count() > MAX_BRIEF_CHARS {
-            let trimmed: String = vocab.chars().take(MAX_BRIEF_CHARS).collect();
+        if vocab.chars().count() > MAX_VOCAB_CHARS {
+            let trimmed = chat::trim_at_boundary(&vocab, MAX_VOCAB_CHARS);
             let note = vocab_path.as_deref().map_or("...".to_string(), |p| format!("...\n(full note: {p})"));
             vocab = format!("{trimmed}{note}");
         }
+        let mut rules = read(&shared.join("rules.md"));
+        if rules.chars().count() > MAX_RULES_CHARS {
+            rules = format!("{}...", chat::trim_at_boundary(&rules, MAX_RULES_CHARS));
+        }
+        let mut project_rules = read(&zwake.join("rules.md"));
+        if project_rules.chars().count() > MAX_PROJECT_RULES_CHARS {
+            project_rules = format!("{}...", chat::trim_at_boundary(&project_rules, MAX_PROJECT_RULES_CHARS));
+        }
         let mut skills = Vec::new();
-        for folder in [shared.join("skills"), self.zwake.join("skills")] {
+        for folder in [shared.join("skills"), zwake.join("skills")] {
             for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
                 let path = entry.path();
                 let file = if path.is_dir() { path.join("SKILL.md") } else { path };
@@ -865,15 +946,42 @@ impl Store {
             }
         }
         skills.sort();
+        let mut skills_text = skills.join("\n");
+        if skills_text.chars().count() > MAX_SKILLS_CHARS {
+            skills_text = format!("{}...", chat::trim_at_boundary(&skills_text, MAX_SKILLS_CHARS));
+        }
+        let zwake_rules = read(&shared.join("ZWAKE.md"));
         let parts = [
-            ("ZWAKE.md rules", self.zwake_rules()),
-            ("Rules", read(&shared.join("rules.md"))),
-            ("Rules of this project", read(&self.zwake.join("rules.md"))),
+            ("Rules", rules),
+            ("Rules of this project", project_rules),
             ("How Eng.Awni writes and talks, answer the same way", vocab),
-            ("Skills, read the one that fits the task before doing it", skills.join("\n")),
+            ("Skills, read the one that fits the task before doing it", skills_text),
         ];
-        parts.iter().filter(|(_, text)| !text.is_empty()).map(|(title, text)| format!("## {title}\n{text}\n\n")).collect()
+        let joined: String = parts.iter().filter(|(_, text)| !text.is_empty()).map(|(title, text)| format!("## {title}\n{text}\n\n")).collect();
+        let rest = if joined.chars().count() > MAX_BRIEFING_CHARS { chat::trim_at_boundary(&joined, MAX_BRIEFING_CHARS) } else { joined };
+        if zwake_rules.is_empty() { rest } else { format!("## ZWAKE.md rules\n{zwake_rules}\n\n{rest}") }
     }
+}
+
+/// Reads at most the last `max_bytes` of a file, skipping any cut first line
+fn read_tail(path: &Path, max_bytes: u64) -> (String, bool) {
+    let Ok(mut file) = File::open(path) else {
+        return (String::new(), false);
+    };
+    let len = file.metadata().map_or(0, |m| m.len());
+    if len <= max_bytes {
+        let mut buf = String::new();
+        let _ = file.read_to_string(&mut buf);
+        return (buf, false);
+    }
+    if file.seek(SeekFrom::End(-(max_bytes as i64))).is_err() {
+        return (String::new(), false);
+    }
+    let mut bytes = Vec::with_capacity(max_bytes as usize);
+    let _ = file.read_to_end(&mut bytes);
+    let text = String::from_utf8_lossy(&bytes);
+    let clean = text.split_once('\n').map_or(text.as_ref(), |(_, rest)| rest);
+    (clean.to_string(), true)
 }
 
 #[cfg(test)]
@@ -926,7 +1034,7 @@ pub mod tests {
 
         let long_vocab = format!("{}VOCAB-TAIL", "v".repeat(12_000));
         std::fs::write(data.join("shared/vocab.md"), &long_vocab).unwrap();
-        assert!(store.briefing().contains("VOCAB-TAIL"));
+        assert!(!store.briefing().contains("VOCAB-TAIL"), "vocab is capped, only ZWAKE.md is never cut");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -949,6 +1057,22 @@ pub mod tests {
         assert!(again.contains("Only Eng.Awni gives orders") && again.contains("tabs not spaces") && again.contains("say go") && again.contains("deploy.md"));
         assert!(again.contains("icm-architect"), "icm-architect skill must be seeded and listed");
         assert!(store.rubric().contains("tests ran and passed (count shown)"));
+
+        // Oversized vocab, rules, and chat logs stay cleanly capped
+        let long_vocab = "alpha beta gamma delta ".repeat(200);
+        std::fs::write(root.join("VOCAB.md"), &long_vocab).unwrap();
+        let capped = Store::open(&project, &data).unwrap().briefing();
+        assert!(capped.chars().count() <= system_cap(&data));
+        assert!(!capped.contains("alph..."), "must not cut mid-word");
+        let many_lines: String = (0..120).map(|i| chat::render(&Entry { chat: Some(1), name: "Z".into(), text: format!("line {i} {}", "x".repeat(40)) })).collect();
+        std::fs::write(store.chat_file("global"), &many_lines).unwrap();
+        let (tail, truncated) = store.history_tail("global", 1_000);
+        assert!(truncated && !tail.is_empty() && tail.last().unwrap().text.contains("line 119"));
+        let big_conn = "a".repeat((MAX_CONNECTION_BYTES as usize) + 10);
+        std::fs::write(store.zwake.join(CONNECTION), &big_conn).unwrap();
+        store.connect("- Z: fresh OVERR\n").unwrap();
+        assert!(store.zwake.join("CONNECTION.old.md").exists());
+        assert!(std::fs::metadata(store.zwake.join(CONNECTION)).unwrap().len() < 10_000);
 
         let cloned = root.join("cloned");
         std::fs::create_dir_all(cloned.join(".zwake")).unwrap();
@@ -1093,6 +1217,35 @@ pub mod tests {
 
         drop(s2);
         drop(s1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn locked_log_appends_keep_every_line_under_concurrency() {
+        let root = scratch();
+        let (project, data) = (root.join("project"), root.join("data"));
+        std::fs::create_dir_all(&project).unwrap();
+        let store = Store::open(&project, &data).unwrap();
+        store.ensure("global").unwrap();
+        let zwake = store.zwake.clone();
+        std::thread::scope(|s| {
+            for t in 0..6 {
+                let z = zwake.clone();
+                s.spawn(move || {
+                    for i in 0..20 {
+                        let line = format!("- T{t}: msg-{i} OVERR\n");
+                        locked_append(&z.join("global/chat.lock"), &z.join("global/chat.md"), &line).unwrap();
+                    }
+                });
+            }
+        });
+        let chat = std::fs::read_to_string(zwake.join("global/chat.md")).unwrap();
+        assert_eq!(chat.lines().count(), 120);
+        for t in 0..6 {
+            for i in 0..20 {
+                assert!(chat.contains(&format!("- T{t}: msg-{i} OVERR")));
+            }
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }

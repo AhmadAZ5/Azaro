@@ -49,6 +49,15 @@ pub enum Event {
     CalSynced(Result<Vec<crate::desk::CalEvent>, String>),
     /// Free OmniRoute models fetched for fallback and routing
     FreeModels(Vec<String>),
+    /// Background task filter classification finished
+    Filtered {
+        id: u64,
+        chat: usize,
+        prompt: String,
+        targets: Vec<usize>,
+        main_mode: bool,
+        picked: crate::pick::Pick,
+    },
     /// Background readiness check for OmniRoute + Gemini finished after `go`
     GoReady {
         chat: usize,

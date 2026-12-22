@@ -695,7 +695,17 @@ pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
     tabs(frame, tab_row, app);
     room(frame, middle, app);
     inbox(frame, bottom, app);
-    draw_input_and_overlays(frame, app, middle, input, hint, if app.working() { " Esc or /kill stops them   tab chat   wheel scrolls" } else { " tab chat   @name   go   / commands   ctrl+o what they did   /stop" });
+    let hint_text = if app.working() {
+        let queued = app.queued_count();
+        if queued > 0 {
+            format!(" {queued} queued, keeps typing   Esc or /kill stops them   tab chat")
+        } else {
+            " Esc or /kill stops them   tab chat   wheel scrolls".into()
+        }
+    } else {
+        " tab chat   @name   go   / commands   ctrl+o what they did   /stop".into()
+    };
+    draw_input_and_overlays(frame, app, middle, input, hint, &hint_text);
 }
 
 fn draw_input_and_overlays(frame: &mut Frame, app: &mut App, middle: Rect, input: Rect, hint: Rect, hint_text: &str) {

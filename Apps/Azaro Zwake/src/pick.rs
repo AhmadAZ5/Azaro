@@ -197,6 +197,11 @@ pub fn rules(task: &str) -> Option<(Tier, &'static str)> {
     if trimmed.len() <= 120 && has_any_word(&lower, &["typo", "typos", "spelling", "whitespace"]) {
         return Some((Tier::Cheap, "small text fix gets haiku"));
     }
+    const SMALL_POLISH_WORDS: &[&str] = &["polish", "tweak", "tidy", "minor", "small", "tiny", "spacing", "padding", "wording"];
+    const BIG_SCOPE_PHRASES: &[&str] = &["full project", "whole project", "entire project", "new app", "from scratch"];
+    if trimmed.len() <= 160 && has_any_word(&lower, SMALL_POLISH_WORDS) && !has_any_phrase(&lower, BIG_SCOPE_PHRASES) {
+        return Some((Tier::Cheap, "small polish request gets haiku"));
+    }
 
     // Clear single-agent build or fix tasks go to sonnet
     if trimmed.len() <= 240 && has_any_word(&lower, BUILD_VERBS) {
@@ -204,6 +209,36 @@ pub fn rules(task: &str) -> Option<(Tier, &'static str)> {
     }
 
     None
+}
+
+/// True when a message asks for work or edits rather than a greeting or pure question
+pub fn is_checkin_task(task: &str) -> bool {
+    match rules(task) {
+        Some((Tier::Cheap, "empty note gets haiku" | "quick reply gets haiku" | "quick question gets haiku")) => false,
+        Some(_) | None => true,
+    }
+}
+
+/// True for quick questions, greetings, tiny text fixes, or small polish asks that stay solo
+pub fn is_quick_ask(task: &str) -> bool {
+    matches!(rules(task), Some((Tier::Cheap, _)))
+}
+
+/// True when a right-hand check-in reply asks Eng.Awni for go before changing files
+pub fn asks_for_go(reply: &str) -> bool {
+    let lower = reply.to_ascii_lowercase();
+    has_word(&lower, "go")
+        && (lower.contains("ask")
+            || lower.contains("say go")
+            || lower.contains("reply go")
+            || lower.contains("type go")
+            || lower.contains("send go")
+            || lower.contains("for go")
+            || lower.contains("wait")
+            || lower.contains("confirm")
+            || lower.contains("ready")
+            || lower.contains("before")
+            || lower.contains('?'))
 }
 
 fn build_pick(tier: Tier, reason: impl Into<String>, used_haiku: bool, lead: &str, existing: &[(&str, bool, bool)], free_models: &[String]) -> Pick {
@@ -383,6 +418,8 @@ mod tests {
         assert_eq!(run("hi").tier, Tier::Cheap);
         assert_eq!(run("what colour should it be").tier, Tier::Cheap);
         assert_eq!(run("fix typo in readme").tier, Tier::Cheap);
+        assert_eq!(run("small polish on azaro polish readme").tier, Tier::Cheap);
+        assert_eq!(run("polish the button spacing").tier, Tier::Cheap);
         assert_eq!(run("fix the login button").tier, Tier::Normal);
         assert_eq!(run("build and review across several files").tier, Tier::Team);
         assert_eq!(run("audit authentication security").tier, Tier::Opus);
@@ -471,5 +508,27 @@ mod tests {
         let ov = from_override_with_free(Tier::Free, "z", &[], &[]);
         assert_eq!(ov.tier, Tier::Normal);
         assert_eq!(ov.effective_model(), "sonnet");
+    }
+
+    #[test]
+    fn checkin_helpers_flag_work_tasks_and_detect_go_requests() {
+        assert!(!is_checkin_task("hi"));
+        assert!(!is_checkin_task("what colour should it be"));
+        assert!(is_checkin_task("polish the button spacing"));
+        assert!(is_checkin_task("fix the login button"));
+        assert!(is_checkin_task("look into the dashboard"));
+        assert!(asks_for_go("I understood you want tighter spacing on the button. Reply go before I change any files."));
+        assert!(!asks_for_go("I will refactor the whole project now."));
+    }
+
+    #[test]
+    fn quick_ask_rule_keeps_small_asks_solo() {
+        assert!(is_quick_ask("hi"));
+        assert!(is_quick_ask("what is the version?"));
+        assert!(is_quick_ask("fix the typo in readme"));
+        assert!(is_quick_ask("polish the button spacing"));
+        assert!(!is_quick_ask("build a clock app"));
+        assert!(!is_quick_ask("build and review across several files"));
+        assert!(!is_quick_ask("look into the dashboard"));
     }
 }
