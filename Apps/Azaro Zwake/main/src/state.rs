@@ -434,6 +434,8 @@ impl MainState {
     }
 
     pub fn tick_timer(&mut self) -> bool {
+        // a Foreman counts its pings by this file, so touch it while Zwake Main is alive
+        let _ = std::fs::write(self.data_dir.join("main.ping"), "");
         if self.tab == BoardTab::Ops {
             self.refresh_cards();
         }

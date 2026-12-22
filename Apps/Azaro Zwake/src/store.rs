@@ -490,7 +490,6 @@ impl Store {
         install_skills(&shared.join("skills"))?;
         create_if_missing(&shared.join("ZWAKE.md"), ZWAKE_RULES)?;
         create_if_missing(&shared.join("rules.md"), SHARED_RULES)?;
-        create_if_missing(&shared.join("ZWAKE.md"), ZWAKE_RULES)?;
         create_if_missing(&shared.join("vocab.md"), "")?;
         create_if_missing(&shared.join("rubric.md"), SHARED_RUBRIC)?;
         for name in ["skills", "global"] {

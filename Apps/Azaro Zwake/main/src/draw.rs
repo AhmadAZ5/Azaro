@@ -1268,7 +1268,9 @@ fn draw_ops_tab(c: &mut Canvas, fonts: &mut Fonts, state: &MainState, area: Rect
             };
             c.rect(Rect { x: row.x + 10, y: row.y + 11, w: 6, h: 6 }, col);
             let inner = Rect { w: row.w - 20, ..clip };
-            c.text(fonts, &format!("{}  ·  {}  ·  {}", card.name, card.foreman, card.state), row.x + 22, row.y + 6, pal().accent, true, inner);
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let quiet = if card.last_ping > 0 { format!("  ·  {}s ago", card.quiet_secs(now)) } else { String::new() };
+            c.text(fonts, &format!("{}  ·  {}  ·  {}{quiet}", card.name, card.foreman, card.state), row.x + 22, row.y + 6, pal().accent, true, inner);
             c.text(fonts, &card.task, row.x + 22, row.y + 8 + lh, pal().fg, false, inner);
             let line = if card.wants_you() { format!("Needs you: {}", card.needs_you) } else { format!("{}  ·  {}", card.folder, card.cost) };
             c.text(fonts, &line, row.x + 22, row.y + 10 + lh * 2, if card.wants_you() { pal().accent } else { pal().muted }, false, inner);

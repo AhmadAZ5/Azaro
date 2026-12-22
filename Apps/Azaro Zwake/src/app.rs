@@ -217,6 +217,16 @@ struct RoomWake {
     summary: String,
 }
 
+struct Handout {
+    /// by name, the index shifts when a group is removed
+    group: String,
+    /// slot keys of the parallel turns still running
+    pending: Vec<String>,
+    /// (member, what it said)
+    replies: Vec<(String, String)>,
+    worktrees: Vec<String>,
+}
+
 pub struct App {
     /// characters between the cursor and the end of what is typed
     pub from_end: usize,
@@ -256,6 +266,13 @@ pub struct App {
     store: Store,
     tx: Sender<Msg>,
     turn: Option<Turn>,
+    /// Concurrent turns keyed by room/member so two agents work in separate worktrees without clashing
+    parallel_turns: HashMap<String, Turn>,
+    /// the lead's tasks running in parallel worktrees, the lead hears back once all are done
+    handout: Option<Handout>,
+    foreman: crate::foreman::Foreman,
+    foreman_beat: Instant,
+    bouncer: crate::doors::Bouncer,
     /// the doctor's checks or /setup are running
     busy: bool,
     /// who still has to answer the message in `asked`
@@ -325,6 +342,8 @@ pub struct App {
     sent_model: Option<String>,
     #[cfg(test)]
     sent_system: Option<String>,
+    #[cfg(test)]
+    sent_parallel: Vec<(String, PathBuf, Option<String>)>,
     #[cfg(test)]
     filter_calls: usize,
     #[cfg(test)]
@@ -461,6 +480,13 @@ fn open_page(path: &Path) {
     let _ = crate::link::new_hidden(program).arg(path).spawn();
 }
 
+/// The session's status file name: its folder name, letters and digits only
+fn session_name(folder: &Path) -> String {
+    let raw = folder.file_name().map_or_else(|| "session".to_string(), |n| n.to_string_lossy().to_string());
+    let name: String = raw.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '-' }).collect();
+    if name.is_empty() { "session".into() } else { name }
+}
+
 impl App {
     pub fn new(folder: PathBuf, store: Store, tx: Sender<Msg>) -> Self {
         metrics::begin(store.chat_id);
@@ -469,6 +495,7 @@ impl App {
         let opened_at = store.history(GLOBAL).len();
         let options = store.options();
         let memory = Memory::new(store.prompts());
+        let folder_for_foreman = folder.clone();
         let mut app = Self {
             from_end: 0,
             pick: 0,
@@ -498,6 +525,11 @@ impl App {
             store,
             tx,
             turn: None,
+            foreman: crate::foreman::Foreman::new(&session_name(&folder_for_foreman), "Z", folder_for_foreman.clone(), crate::doors::PING_MAX, Instant::now()),
+            foreman_beat: Instant::now(),
+            parallel_turns: HashMap::new(),
+            handout: None,
+            bouncer: crate::doors::Bouncer::default(),
             busy: false,
             queue: VecDeque::new(),
             asked: (0, String::new()),
@@ -554,6 +586,8 @@ impl App {
             sent_model: None,
             #[cfg(test)]
             sent_system: None,
+            #[cfg(test)]
+            sent_parallel: Vec::new(),
             #[cfg(test)]
             filter_calls: 0,
             #[cfg(test)]
@@ -977,13 +1011,54 @@ impl App {
         }
         let link = self.link(&name);
         thread::spawn(move || {
-            let done = match kind {
-                Kind::Claude => claude::turn(job, &link),
-                Kind::Gemini => gemini::turn(job, &link),
-                Kind::Codex => Err(std::io::Error::other("not wired yet")),
-            };
+            let done = crate::agent::run(kind, job, &link);
             link.send(Event::Done(done.err().map(|e| e.to_string())));
         });
+    }
+
+    /// Starts an independent turn inside its own worktree so two agents can run at once without file clashes.
+    pub fn start_parallel_turn(&mut self, index: usize, chat: usize, worktree_path: PathBuf, prompt: String) -> Result<u64, String> {
+        if index >= self.team.len() {
+            return Err("unknown teammate".into());
+        }
+        if self.parallel_turns.values().any(|t| t.writes.as_deref() == Some(worktree_path.as_path())) {
+            return Err(format!("another turn is already using {}", worktree_path.display()));
+        }
+        let room = self.room_name(chat);
+        let member = &mut self.team[index];
+        let (kind, name) = (member.kind, member.name.clone());
+        let model = member.model.clone();
+        let slot_key = format!("{room}:{name}");
+        if self.parallel_turns.contains_key(&slot_key) {
+            return Err(format!("{name} already has a parallel turn running in {room}"));
+        }
+        member.working_since = Some(Instant::now());
+        let system = (!member.is_doctor()).then(|| self.store.zwake_core()).filter(|s| !s.is_empty());
+        let stop = Stopper::default();
+        self.turns_started += 1;
+        let id = self.turns_started;
+        let job = Job { prompt, system: system.clone(), model, session: None, effort: None, mcp: false, cwd: Some(worktree_path.clone()), stop: stop.clone() };
+        self.parallel_turns.insert(
+            slot_key.clone(),
+            Turn { id, writes: Some(worktree_path.clone()), member: index, chat, reply: String::new(), auto: AfterGo::Edits, stop, stopped: false, visual: None, key: slot_key.clone(), piped: false, usage: None, started: Instant::now(), context: 0, compacting: None },
+        );
+        #[cfg(test)]
+        if self.offline {
+            self.sent_parallel.push((slot_key, worktree_path, system));
+            return Ok(id);
+        }
+        // events carry the slot key as their sender, so they never mix with the one main turn
+        let link = self.link(&slot_key);
+        thread::spawn(move || {
+            let done = crate::agent::run(kind, job, &link);
+            link.send(Event::Done(done.err().map(|e| e.to_string())));
+        });
+        Ok(id)
+    }
+
+    /// Checks a plan reply through the doors bouncer (up to MAX_BOUNCES resends, then asks Eng.Awni).
+    pub fn check_plan_reply(&mut self, reply: &str) -> crate::doors::Reply {
+        self.bouncer.check(reply)
     }
 
     fn auto_for(&self, index: usize, message: &str) -> AfterGo {
@@ -1777,8 +1852,15 @@ impl App {
                 self.queue.clear();
                 return self.report_to_you(lead, &group.name, said.unwrap_or(reply));
             }
+            if targets.len() >= 2 && group.turns < self.options.group_turns && self.handout.is_none() {
+                let left = self.hand_out(g, lead, &targets, tasks);
+                // the lead waits for the parallel ones, handout_done queues it
+                let waits = self.handout.is_some();
+                self.queue = left.into_iter().chain((!waits).then_some(lead)).collect();
+                return;
+            }
             self.queue = targets.into_iter().chain([lead]).collect();
-        } else if self.queue.is_empty() {
+        } else if self.queue.is_empty() && !self.handout.as_ref().is_some_and(|h| h.group == group.name) {
             self.queue.push_back(lead);
         }
         if group.turns >= self.options.group_turns {
@@ -1786,6 +1868,79 @@ impl App {
             let text = format!("NEED ENG.AWNI the group paused after {} turns, say go in the group to carry on", group.turns);
             self.report_to_you(lead, &group.name, &text);
         }
+    }
+
+    /// Starts each target in its own worktree at once, returns those that must go one after another instead
+    fn hand_out(&mut self, g: usize, lead: usize, targets: &[usize], tasks: &str) -> Vec<usize> {
+        let group = self.groups[g].clone();
+        let chat = 1 + self.team.len() + g;
+        let handed = chat::render(&Entry { chat: None, name: display(&self.team[lead].name), text: tasks.to_string() });
+        let mut handout = Handout { group: group.name.clone(), pending: Vec::new(), replies: Vec::new(), worktrees: Vec::new() };
+        let mut left = Vec::new();
+        for &index in targets {
+            let member = &self.team[index];
+            let name = member.name.clone();
+            // next() skips or explains these, as it always did
+            if !member.alive || member.muted || self.spent(index).is_some() {
+                left.push(index);
+                continue;
+            }
+            let started = worktree::create(&self.folder, &format!("{}-{name}", group.name)).and_then(|wt| {
+                let prompt = format!("<zwake>\nYou work alone in your own copy of the project at {}, edit only inside it.\n</zwake>\n\n{}", wt.path.display(), group::prompt(&group, &name, &handed));
+                self.start_parallel_turn(index, chat, wt.path, prompt).map(|_| wt.name)
+            });
+            match started {
+                Ok(copy) => {
+                    handout.pending.push(format!("{}:{name}", self.room_name(chat)));
+                    handout.worktrees.push(copy);
+                }
+                Err(why) => {
+                    self.tell(chat, &format!("{} works after the others, no worktree of its own: {why}", display(&name)));
+                    left.push(index);
+                }
+            }
+        }
+        if !handout.pending.is_empty() {
+            self.tell(chat, &format!("working in parallel worktrees: {}", handout.worktrees.join(", ")));
+            self.handout = Some(handout);
+        }
+        left
+    }
+
+    /// A parallel turn of the handout ended: keep its words, and once all are back give the lead its one follow-up turn
+    fn handout_done(&mut self, slot: &str, name: &str, said: String) {
+        let Some(handout) = self.handout.as_mut().filter(|h| h.pending.iter().any(|k| k == slot)) else { return };
+        handout.pending.retain(|k| k != slot);
+        handout.replies.push((display(name), said));
+        let group = handout.group.clone();
+        let Some(g) = self.groups.iter().position(|x| x.name == group) else {
+            self.handout = None;
+            return;
+        };
+        self.groups[g].turns += 1;
+        if !self.handout.as_ref().is_some_and(|h| h.pending.is_empty()) {
+            return;
+        }
+        let Some(handout) = self.handout.take() else { return };
+        let chat = 1 + self.team.len() + g;
+        let changed: Vec<String> = worktree::list(&self.folder)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|w| handout.worktrees.contains(&w.name))
+            .map(|w| format!("{} ({} changed)", w.name, w.dirty_files))
+            .collect();
+        self.tell(chat, &format!("the parallel work stays in {}, nothing is merged on its own: /worktree merge <name> decides", if changed.is_empty() { handout.worktrees.join(", ") } else { changed.join(", ") }));
+        let Some(lead) = team::find(&self.team, &self.groups[g].lead) else { return };
+        if self.groups[g].turns >= self.options.group_turns {
+            let text = format!("NEED ENG.AWNI the group paused after {} turns, say go in the group to carry on", self.groups[g].turns);
+            return self.report_to_you(lead, &group, &text);
+        }
+        let replies: String = handout.replies.iter().map(|(who, text)| format!("{who}: {text}\n")).collect();
+        self.asked = (chat, format!("Everyone you handed a task to is back:\n{replies}"));
+        if !self.queue.contains(&lead) {
+            self.queue.push_back(lead);
+        }
+        self.next();
     }
 
     fn fresh(&mut self) {
@@ -2155,6 +2310,11 @@ impl App {
         self.compare = None;
         self.relay = None;
         self.stop_turn();
+        self.handout = None;
+        for (_, mut turn) in self.parallel_turns.drain() {
+            turn.stopped = true;
+            turn.stop.stop();
+        }
         self.stop_room_jobs();
     }
 
@@ -2251,7 +2411,7 @@ impl App {
 
     fn kill(&mut self, name: Option<&str>) {
         let Some(name) = name else {
-            if self.turn.is_none() && self.room_jobs.is_empty() {
+            if self.turn.is_none() && self.room_jobs.is_empty() && self.parallel_turns.is_empty() {
                 return self.note("nobody is working");
             }
             return self.stop_all();
@@ -2475,6 +2635,24 @@ impl App {
     fn unbind_worktree(&mut self, name: &str) {
         self.worktrees.retain(|_, w| w.name != name);
         self.last_diff = None;
+    }
+
+    /// /par <teammate> <worktree> <task>: the teammate works in its own copy while the others carry on
+    fn par_command(&mut self, args: &[&str]) {
+        let (Some(who), Some(copy)) = (args.first(), args.get(1)) else { return self.note("/par teammate worktree task") };
+        let task = args[2..].join(" ");
+        let Some(index) = team::find(&self.team, who.trim_start_matches('@')) else { return self.note(&format!("no teammate called {who}")) };
+        if task.is_empty() {
+            return self.note("/par teammate worktree task");
+        }
+        let path = match worktree::create(&self.folder, copy) {
+            Ok(wt) => wt.path,
+            Err(e) => return self.note(&e),
+        };
+        match self.start_parallel_turn(index, self.chat, path, task) {
+            Ok(_) => self.note(&format!("{} works in {copy} in parallel", display(&self.team[index].name))),
+            Err(why) => self.note(&why),
+        }
     }
 
     fn worktree_command(&mut self, args: &[&str]) {
@@ -2721,6 +2899,7 @@ impl App {
             "/undo" => self.undo(&rest),
             "/setup" => self.setup_asked(&args),
             "/worktree" => self.worktree_command(&args),
+            "/par" => self.par_command(&args),
             "/diff" => self.diff_command(&args),
             "/remote" => self.remote_command(&args),
             "/skilladd" | "/skilldel" => self.skill(word, &args),
@@ -2850,7 +3029,45 @@ impl App {
         self.show_chat(0);
     }
 
+    /// Publishes this session's status file for Zwake Main, obeys its stop and go files, and counts its pings
+    fn foreman_beat(&mut self) {
+        if self.foreman_beat.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        self.foreman_beat = Instant::now();
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let busy = self.turn.is_some() || !self.parallel_turns.is_empty();
+        let task = self.asked.1.lines().next().unwrap_or("").chars().take(80).collect::<String>();
+        let needs = self.rooms.iter().any(|r| r.needs_you);
+        if self.foreman.state != "stopped" {
+            self.foreman.state = if needs { "waiting" } else if busy { "running" } else { "done" }.into();
+            self.foreman.task = task;
+            self.foreman.needs_you = if needs { "open the session, it asked for you".into() } else { String::new() };
+        }
+        let data = self.store.data.clone();
+        let _ = self.foreman.write_status(&data, now);
+        let name = self.foreman.session.clone();
+        if let Some(command) = crate::registry::read_control(&data, &name) {
+            let _ = std::fs::remove_file(crate::registry::control_dir(&data).join(&name));
+            if command == "stop" {
+                self.stop_all();
+                self.foreman.end_all_subs();
+                let _ = crate::doors::write_dropoff(&self.folder.join("dropoff.md"), &chat::stamp(), &name, "stopped from Zwake Main");
+                self.foreman.state = "stopped".into();
+            }
+        }
+        // Zwake Main answers a ping by touching main.ping, a Zwake Main that never ran is not counted as dead
+        let ping = data.join("main.ping");
+        if let Ok(meta) = std::fs::metadata(&ping) {
+            let fresh = meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(120));
+            if let Ok(crate::doors::Ping::Stop) = self.foreman.tick_ping(Instant::now(), fresh, &self.folder.join("dropoff.md"), &chat::stamp()) {
+                self.stop_all();
+            }
+        }
+    }
+
     pub fn tick(&mut self) {
+        self.foreman_beat();
         self.store.touch_slot();
         self.sync_remote();
         if self.main_mode && self.timer.tick() {
@@ -4456,6 +4673,26 @@ impl App {
                 None => self.tell(chat, &format!("no page was written in {}", folder.display())),
             }
         }
+        if piped && !stopped && self.pipeline.as_ref().is_some_and(|p| p.stage == Stage::Plan) && !turn.reply.contains("NEED ENG.AWNI") {
+            // a plan missing a section goes back to its writer, up to 3 times, then Eng.Awni decides
+            match self.check_plan_reply(&turn.reply) {
+                crate::doors::Reply::Show => {}
+                crate::doors::Reply::Bounce { missing } => {
+                    let all = self.refused.entry(id.clone()).or_default();
+                    all.push_str(&format!("Your plan is missing these sections: {}. Send the whole plan again with every section.\n", missing.join(", ")));
+                    self.tell(chat, &format!("{name}'s plan is missing {}, sent back", missing.join(", ")));
+                    self.pipeline_next(Next::Run(id));
+                    return;
+                }
+                crate::doors::Reply::AskEng { missing } => {
+                    self.rooms[chat].needs_you = true;
+                    self.tell(chat, &format!("NEED ENG.AWNI: {name}'s plan still misses {} after 3 resends. a) send it again b) write it yourself c) stop here", missing.join(", ")));
+                    self.ping("autopilot needs you");
+                    self.pipeline_next(Next::Pause);
+                    return;
+                }
+            }
+        }
         if piped && !stopped {
             // the raw words: tidying them for the screen would change a command in them
             let said = hq::clean(&turn.reply);
@@ -4543,7 +4780,47 @@ impl App {
         });
     }
 
+    /// What a parallel turn sends: its words are collected, its actions go through the doors, its end shows the reply
+    fn parallel_event(&mut self, who: &str, event: Event) {
+        match event {
+            Event::Say(text) | Event::Chunk(text) => {
+                if let Some(turn) = self.parallel_turns.get_mut(who) {
+                    turn.reply.push_str(&text);
+                }
+            }
+            Event::Ask { name, input, reply, .. } => {
+                let dir = self.parallel_turns.get(who).and_then(|t| t.writes.clone());
+                // a blocked action never runs, an edit outside its own worktree is refused too
+                let allowed = matches!(crate::doors::gate(&name, &input), crate::doors::Gate::Allow) && dir.is_some_and(|d| auto_allows(AfterGo::Edits, &d, &name, &input));
+                let _ = reply.send(allowed);
+            }
+            Event::Done(error) => {
+                let Some(turn) = self.parallel_turns.remove(who) else { return };
+                let name = self.team[turn.member].name.clone();
+                self.team[turn.member].working_since = None;
+                let text = hq::plain(&turn.reply);
+                let said = match error {
+                    None if !text.trim().is_empty() => {
+                        self.record(turn.chat, Entry { chat: None, name: name.clone(), text: text.clone() });
+                        text
+                    }
+                    None => "(said nothing)".into(),
+                    Some(why) => {
+                        let why = format!("did not finish: {why}");
+                        self.tell(turn.chat, &format!("{} {why}", display(&name)));
+                        why
+                    }
+                };
+                self.handout_done(who, &name, said);
+            }
+            _ => {}
+        }
+    }
+
     pub fn event(&mut self, who: &str, event: Event) {
+        if self.parallel_turns.contains_key(who) {
+            return self.parallel_event(who, event);
+        }
         // not about one teammate
         if let Event::Catalog(found) = event {
             self.catalog = found;
@@ -4761,8 +5038,12 @@ impl App {
                     let _ = reply.send(false);
                     return;
                 }
-                // Zwake's own list comes first, the right hand never sees what is on it
-                let risk = guard::risky(&name, &input).or_else(|| (self.allow && guard::loosens(&input)).then_some("it changes what the AIs may do unasked"));
+                // Doors gate comes first so blocked actions never auto-allow or reach the judge
+                let risk = match crate::doors::gate(&name, &input) {
+                    crate::doors::Gate::Allow => None,
+                    crate::doors::Gate::Ask(why) if guard::risky(&name, &input).is_some() || self.allow => Some(why),
+                    crate::doors::Gate::Ask(_) => None,
+                };
                 let member = &self.team[index];
                 let (lead, doctor) = (member.promoted, member.is_doctor());
                 let mut details = hq::details(&input);
@@ -4928,6 +5209,8 @@ mod tests {
         ask_with(app, "claude", json!({"file_path": "a"}))
     }
 
+    const FULL_PLAN: &str = "Goal\nx\nSteps\n1- a\nFiles to Create\nnone\nFiles to Modify\nnone\nReusability Notes\nnone\nComments Plan\nnone";
+
     fn working(app: &App) -> Option<String> {
         app.turn.as_ref().map(|t| app.team[t.member].name.clone())
     }
@@ -4939,6 +5222,129 @@ mod tests {
 
     fn tap(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
         app.key(KeyEvent::new(code, modifiers));
+    }
+
+    #[test]
+    fn two_turns_run_at_once_in_separate_worktrees() {
+        let (mut app, _rx) = app();
+        let wt1 = app.folder.join("wt-one");
+        let wt2 = app.folder.join("wt-two");
+        std::fs::create_dir_all(&wt1).unwrap();
+        std::fs::create_dir_all(&wt2).unwrap();
+        let id1 = app.start_parallel_turn(0, 0, wt1.clone(), "task one".into()).unwrap();
+        let id2 = app.start_parallel_turn(1, 0, wt2.clone(), "task two".into()).unwrap();
+        assert_ne!(id1, id2);
+        assert_eq!(app.parallel_turns.len(), 2);
+        assert_eq!(app.sent_parallel.len(), 2);
+        assert_ne!(app.sent_parallel[0].1, app.sent_parallel[1].1);
+        assert!(app.start_parallel_turn(1, 0, wt1, "clash".into()).is_err(), "two turns cannot share one worktree");
+    }
+
+    #[test]
+    fn parallel_turn_events_are_handled_apart_from_the_main_turn() {
+        let (mut app, _rx) = app();
+        let wt = app.folder.join("wt-par");
+        std::fs::create_dir_all(&wt).unwrap();
+        app.start_parallel_turn(0, 0, wt, "task".into()).unwrap();
+        let slot = app.parallel_turns.keys().next().unwrap().clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.event(&slot, Event::Ask { name: "Bash".into(), input: json!({"command": "rm -rf ."}), looks: false, reply: tx });
+        assert!(!rx.recv().unwrap(), "a blocked action never runs in a parallel turn");
+        assert!(app.ask.is_none(), "a parallel turn never takes over the screen");
+        app.event(&slot, Event::Say("parallel done".into()));
+        app.event(&slot, Event::Done(None));
+        assert!(app.parallel_turns.is_empty());
+        assert!(app.team[0].working_since.is_none());
+        assert!(app.store.history(&app.room_name(0)).iter().any(|e| e.text.contains("parallel done")));
+    }
+
+    #[test]
+    fn a_lead_handout_runs_members_in_parallel_worktrees_then_wakes_the_lead_once() {
+        let root = scratch();
+        let run = |args: &[&str]| {
+            crate::link::new_hidden("git").arg("-C").arg(&root).args(args).output().unwrap();
+        };
+        run(&["init"]);
+        run(&["config", "user.email", "test@azaro.dev"]);
+        run(&["config", "user.name", "Azaro Test"]);
+        std::fs::write(root.join("app.txt"), "v1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "init"]);
+        let (mut app, _rx) = App::for_test(&root);
+        type_line(&mut app, "/add z opus");
+        type_line(&mut app, "/promote z");
+        let z = team::find(&app.team, "z").unwrap();
+        app.show_chat(z + 1);
+        type_line(&mut app, "build login");
+        reply(&mut app, "z", "TEAM login: sara=haiku, omar=sonnet");
+        type_line(&mut app, "go");
+        assert_eq!(working(&app).as_deref(), Some("z"));
+
+        reply(&mut app, "z", "@sara do the screen. @omar do the check.");
+        assert!(working(&app).is_none() && app.queue.is_empty(), "nobody waits in line, the lead waits for the handout");
+        assert_eq!(app.parallel_turns.len(), 2);
+        assert_ne!(app.sent_parallel[0].1, app.sent_parallel[1].1);
+        assert!(app.sent_parallel.iter().all(|(_, path, _)| path.starts_with(root.join(".zwake").join("worktrees"))));
+        let slots: Vec<String> = app.handout.as_ref().unwrap().pending.clone();
+        app.event(&slots[0], Event::Say("screen done".into()));
+        app.event(&slots[0], Event::Done(None));
+        assert!(working(&app).is_none(), "the lead waits until every member is back");
+        app.event(&slots[1], Event::Say("check done".into()));
+        app.event(&slots[1], Event::Done(None));
+        assert_eq!(working(&app).as_deref(), Some("z"));
+        assert!(app.queue.is_empty() && app.handout.is_none());
+        assert!(app.sent.contains("screen done") && app.sent.contains("check done"));
+        let chat = app.chat;
+        assert!(app.rooms[chat].lines.iter().any(|l| l.text.contains("/worktree merge")));
+        assert!(std::fs::read_to_string(root.join("app.txt")).unwrap().contains("v1"), "nothing is merged on its own");
+
+        reply(&mut app, "z", "@sara again. @omar again.");
+        assert!(app.handout.is_some());
+        tap(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.handout.is_none() && app.parallel_turns.is_empty() && working(&app).is_none());
+    }
+
+    #[test]
+    fn foreman_publishes_a_status_file_and_obeys_stop() {
+        let (mut app, _rx) = app();
+        app.foreman_beat = Instant::now() - Duration::from_secs(10);
+        app.tick();
+        let name = app.foreman.session.clone();
+        let rec = crate::registry::read(&app.store.data, &name).unwrap();
+        assert_eq!(rec.foreman, "Z");
+        assert!(rec.last_ping > 0);
+        crate::registry::write_control(&app.store.data, &name, "stop").unwrap();
+        app.foreman_beat = Instant::now() - Duration::from_secs(10);
+        app.tick();
+        assert_eq!(app.foreman.state, "stopped");
+        let _ = std::fs::remove_file(app.folder.join("dropoff.md"));
+    }
+
+    #[test]
+    fn a_plan_missing_sections_goes_back_and_the_fourth_miss_asks_eng_awni() {
+        let (mut app, _rx) = app();
+        app.options.full_security = false;
+        type_line(&mut app, "go: a clock");
+        for _ in 0..crate::doors::MAX_BOUNCES {
+            let who = working(&app).unwrap();
+            reply(&mut app, &who, "just words");
+            assert_eq!(app.stage().as_deref(), Some("PLAN"), "a bad plan is sent back, not passed on");
+        }
+        let who = working(&app).unwrap();
+        reply(&mut app, &who, "just words");
+        assert!(app.rooms[0].needs_you && working(&app).is_none(), "after 3 resends Eng.Awni decides");
+    }
+
+    #[test]
+    fn blocked_door_action_asks_and_plan_bouncer_caps_at_three() {
+        let (mut app, _rx) = app();
+        let mut ran = false;
+        assert!(crate::doors::run_gated("Bash", &json!({"command": "rm -rf ."}), || ran = true).is_err());
+        assert!(!ran);
+        for _ in 0..crate::doors::MAX_BOUNCES {
+            assert!(matches!(app.check_plan_reply("missing sections"), crate::doors::Reply::Bounce { .. }));
+        }
+        assert!(matches!(app.check_plan_reply("still missing"), crate::doors::Reply::AskEng { .. }));
     }
 
     #[test]
@@ -5020,6 +5426,8 @@ mod tests {
             if stage.starts_with("TEST") {
                 checks += 1;
                 app.event(&who, Event::Checked { passed: Some(checks > 1), output: "boom".into() });
+            } else if stage == "PLAN" {
+                reply(&mut app, &who, FULL_PLAN);
             } else if stage.starts_with("REVIEW") {
                 reply(&mut app, &who, "good\nCHECK: cargo test");
             } else {
@@ -5171,7 +5579,7 @@ CHECK: none");
         type_line(&mut app, "go: a clock");
         let p = app.pipeline.as_ref().unwrap();
         assert!(p.builders == ["sara"] && p.reviewer == "claude" && working(&app).as_deref() == Some("sara"), "{p:?}");
-        reply(&mut app, "sara", "the plan");
+        reply(&mut app, "sara", FULL_PLAN);
         assert!(working(&app).as_deref() == Some("claude") && app.turn.as_ref().is_some_and(|t| t.key == "check:global"));
     }
 

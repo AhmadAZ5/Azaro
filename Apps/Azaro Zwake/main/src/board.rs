@@ -119,7 +119,7 @@ pub mod tests {
 
     #[test]
     fn two_status_files_make_two_cards_needs_you_first() {
-        let dir = std::env::temp_dir().join(format!("azaro-board-{}", std::process::id()));
+        let dir = std::env::current_exe().unwrap().parent().unwrap().join(format!("azaro-board-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("azaro"), FIXTURE_A).unwrap();

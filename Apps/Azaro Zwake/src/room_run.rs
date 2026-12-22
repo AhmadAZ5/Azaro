@@ -13,11 +13,10 @@ use crate::pipeline::{Next, Pipeline, REPAIRS, Stage};
 use crate::save;
 use crate::store::{self, Store};
 use crate::team::{self, Kind, Member, display};
-use crate::{claude, gemini};
+use crate::claude;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -207,11 +206,7 @@ fn spawn_real_turn(kind: Kind, job: Job, link: Link) {
         if kind == Kind::Claude && job.model.as_deref().and_then(claude::gateway).is_some_and(|(by, _)| by == "omni") {
             let _ = crate::omni::switch(Some(true));
         }
-        let res = match kind {
-            Kind::Claude => claude::turn(job, &link),
-            Kind::Gemini => gemini::turn(job, &link),
-            Kind::Codex => Err(io::Error::other("codex not wired")),
-        };
+        let res = crate::agent::run(kind, job, &link);
         link.send(Event::Done(res.err().map(|e| e.to_string())));
     });
 }

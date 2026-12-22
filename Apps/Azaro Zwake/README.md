@@ -4,9 +4,9 @@ A team of AI coding agents in one terminal, with one set of rules and a chat you
 
 ## Status
 
-v0.1: autopilot, talk between AIs, hiring, `/metrics`, editor keys and mouse. Claude and Gemini work, any number of teammates. Codex can be set up but does not run yet. [PRD](docs/Azaro%20Zwake%20Product%20Requirements%20Document.md)
+v0.3.0: when the right hand hands tasks to two or more group members, each works at once in its own worktree (group-member), the right hand hears back once all are done, and /worktree merge decides what is kept. v0.2.1: /par runs a teammate in parallel in its own worktree, a plan missing sections is sent back up to 3 times, the Foreman writes its status file and obeys stop from Zwake Main. v0.2.0: neutral agent plug (`src/agent.rs`), parallel turns in separate worktrees, enforced doors (`src/doors.rs`, answer-list policy in `docs/answer-list-policy.md`), Foreman status registry (`src/registry.rs`, `src/foreman.rs`), full `ZWAKE.md` rules delivery (core every turn, raised cap), and Operations tab cards in Zwake Main. Claude and Gemini work, any number of teammates. Codex can be set up but does not run yet. [PRD](docs/Azaro%20Zwake%20Product%20Requirements%20Document.md)
 
-ZWAKE.md (in `azaro-zwake-data/shared`) holds your general rules and the pipeline, written once and never overwritten. It is added to every AI's briefing. If missing or empty, Zwake skips it. If huge, Zwake cuts it to a set size so it can't blow up the token budget.
+ZWAKE.md (in `azaro-zwake-data/shared`) holds your general rules and the pipeline, written once and never overwritten. Its short core is sent as system instructions on every turn, and the full file arrives whole in the briefing with no 6,000-character cut. If missing or empty, Zwake skips it.
 
 ## Use
 
@@ -110,7 +110,7 @@ Rooms and `/terminal` commands always open in Azaro Terminal when installed, fal
 1. Give your right hand a job in its private chat. When it needs more people it names the smallest team, which models, and why
 2. Say `go` there. Zwake adds anyone new, makes the group tab `#name` and the right hand runs it: it hands tasks with `@name`, checks them and keeps them going
 3. It reports to you in its private chat and pings you. You can open the group and write in it any time, `@name` someone, or use `@all` anywhere in your message to wake everyone in the group
-4. A group pauses after 30 turns (`/settings`). Members work one at a time. The team and token numbers are the right hand's estimate, not a measurement
+4. A group pauses after 30 turns (`/settings`). Members handed tasks together work at once, each in its own worktree, or one at a time when the folder is not a git repo. The team and token numbers are the right hand's estimate, not a measurement
 
 ## Plan and compare
 

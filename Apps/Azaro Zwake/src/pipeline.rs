@@ -388,7 +388,7 @@ impl Pipeline {
         let answers: String = self.job.lines().filter(|l| l.starts_with("Eng.Awni answered:")).collect::<Vec<_>>().join("\n");
         let answered = if answers.is_empty() { String::new() } else { format!("\n\n{answers}") };
         match self.stage {
-            Stage::Plan => format!("{head}\nWrite a short plan for this job. Read what you need, change nothing.\n\nThe job, as agreed in the chat:\n{}", self.job),
+            Stage::Plan => format!("{head}\nWrite a short plan for this job. Read what you need, change nothing. Give each of these headings on its own line, in this order: Goal, Steps, Files to Create, Files to Modify, Reusability Notes, Comments Plan.\n\nThe job, as agreed in the chat:\n{}", self.job),
             Stage::Review => format!(
                 "{head}\nReview this plan before anything is built. Read the project, change nothing. Say what is wrong or missing and how to fix it. \
                  Then write the rubric: the base lines below plus one rubric line for each thing Eng.Awni asked for (at most five extra unless he listed more). \
