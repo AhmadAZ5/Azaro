@@ -94,6 +94,8 @@ pub struct Job {
     /// how hard to think, None is the program's own
     pub effort: Option<&'static str>,
     pub mcp: bool,
+    /// only the reading tools exist for this turn, so there is nothing to talk it out of
+    pub read_only: bool,
     pub cwd: Option<std::path::PathBuf>,
     pub stop: Stopper,
 }

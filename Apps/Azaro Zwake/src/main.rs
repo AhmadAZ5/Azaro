@@ -198,6 +198,18 @@ fn main() {
             return;
         }
     }
+    // one job with a Foreman and no screen, Zwake Main reads its status file
+    if args.first().is_some_and(|a| a == "foreman") {
+        let done = store::data_folder().map_err(|e| e.to_string()).and_then(|data| azaro_zwake::job::command(&args[1..], &data));
+        match done {
+            Ok(line) => println!("{line}"),
+            Err(why) => {
+                eprintln!("{why}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let mut main_mode = false;
     match args.as_slice() {
         [] => {}

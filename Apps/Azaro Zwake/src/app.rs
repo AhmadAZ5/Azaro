@@ -1138,7 +1138,7 @@ impl App {
             };
             let system_text = chat::trim_at_boundary(&system_text, crate::store::system_cap(&data_dir));
             let system = (!system_text.is_empty()).then_some(system_text);
-            Job { prompt, system, model, session, effort, mcp, cwd, stop }
+            Job { prompt, system, model, session, effort, mcp, read_only: false, cwd, stop }
         };
 
         self.turns_started += 1;
@@ -1194,7 +1194,7 @@ impl App {
         let stop = Stopper::default();
         self.turns_started += 1;
         let id = self.turns_started;
-        let mut job = Job { prompt, system: None, model, session: None, effort: None, mcp: false, cwd: Some(worktree_path.clone()), stop: stop.clone() };
+        let mut job = Job { prompt, system: None, model, session: None, effort: None, mcp: false, read_only: false, cwd: Some(worktree_path.clone()), stop: stop.clone() };
         self.parallel_turns.insert(
             slot_key.clone(),
             Turn { id, writes: Some(worktree_path.clone()), member: index, chat, reply: String::new(), auto: AfterGo::Edits, stop, stopped: false, visual: None, key: slot_key.clone(), piped: false, usage: None, started: Instant::now(), context: 0, compacting: None, checkin: false, side: false, task: String::new() },

@@ -142,6 +142,7 @@ mod tests {
             session: None,
             effort: None,
             mcp: false,
+            read_only: false,
             cwd: None,
             stop: Stopper::default(),
         };
@@ -151,6 +152,6 @@ mod tests {
         };
         assert_eq!(who, "fake");
         assert_eq!(text, "core rules|hello");
-        assert!(reg.run("unknown", Job { prompt: "x".into(), system: None, model: None, session: None, effort: None, mcp: false, cwd: None, stop: Stopper::default() }, &link).is_err());
+        assert!(reg.run("unknown", Job { prompt: "x".into(), system: None, model: None, session: None, effort: None, mcp: false, read_only: false, cwd: None, stop: Stopper::default() }, &link).is_err());
     }
 }

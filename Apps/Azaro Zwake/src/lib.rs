@@ -14,6 +14,7 @@ pub mod group;
 pub mod guard;
 pub mod hq;
 pub mod input;
+pub mod job;
 pub mod judge;
 pub mod learn;
 pub mod limiter;

@@ -130,6 +130,9 @@ pub fn build_command(job: &Job) -> (Command, String, Option<(&str, &str)>) {
         .args(["--setting-sources", "project,local"])
         // its multiple choice questions have no screen here yet, it asks in plain text instead
         .args(["--disallowedTools", "AskUserQuestion"]);
+    if job.read_only {
+        command.args(["--tools", "Read,Glob,Grep"]);
+    }
     let via = job.model.as_deref().and_then(gateway);
     if let Some(model) = &job.model {
         let model = match via {
@@ -277,6 +280,7 @@ mod tests {
             session: Some("s1".into()),
             effort: None,
             mcp: false,
+            read_only: false,
             cwd: None,
             stop: link::Stopper::default(),
         };
