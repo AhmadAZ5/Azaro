@@ -6,6 +6,9 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextPar
 
 pub const RATE: u32 = 16_000;
 
+/// Whisper copies the style of its prompt, so this shows Jordanian speech with English words left in English
+const JORDANIAN: &str = "هلأ بدي أعمل build للـ app، وبعدين بشوف شو صار. مش هيك؟ إشي منيح كتير.";
+
 pub struct Engine {
     state: WhisperState,
 }
@@ -43,10 +46,13 @@ impl Engine {
         let mut padded = audio.to_vec();
         padded.resize(padded.len().max(RATE as usize * 11 / 10), 0.0);
 
-        let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        let lang = if lang == "auto" { self.arabic_or_english(&padded)? } else { lang };
+        let prompt = if lang == "ar" { format!("{JORDANIAN} {prompt}") } else { prompt.to_string() };
+
+        let mut p = FullParams::new(SamplingStrategy::BeamSearch { beam_size: 5, patience: -1.0 });
         p.set_language(Some(lang));
         if !prompt.is_empty() {
-            p.set_initial_prompt(prompt);
+            p.set_initial_prompt(&prompt);
         }
         p.set_translate(false);
         p.set_no_context(true);
@@ -64,6 +70,14 @@ impl Engine {
         }
         Ok(text.trim().to_string())
     }
+
+    /// Left to itself Whisper can hear Jordanian as Persian, Urdu or Hebrew. Only these two are spoken here
+    fn arabic_or_english(&mut self, audio: &[f32]) -> Result<&'static str, String> {
+        let fail = |e| format!("Cannot tell the language: {e}");
+        self.state.pcm_to_mel(audio, 4).map_err(fail)?;
+        let (_, odds) = self.state.lang_detect(0, 4).map_err(fail)?;
+        Ok(likelier(&odds))
+    }
 }
 
 /// Whisper takes the first GPU by default, which on a laptop is often the slow built in one
@@ -73,6 +87,11 @@ fn best_gpu() -> i32 {
         .iter()
         .find_map(|n| gpus.iter().find(|g| g.name.contains(n)))
         .map_or(0, |g| g.id)
+}
+
+fn likelier(odds: &[f32]) -> &'static str {
+    let of = |lang: &str| whisper_rs::get_lang_id(lang).and_then(|id| odds.get(id as usize)).copied().unwrap_or(0.0);
+    if of("ar") > of("en") { "ar" } else { "en" }
 }
 
 pub fn rms(audio: &[f32]) -> f32 {
@@ -85,6 +104,32 @@ pub fn rms(audio: &[f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_only_ever_means_arabic_or_english() {
+        let mut odds = vec![0.0; 120];
+        let id = |l| whisper_rs::get_lang_id(l).unwrap() as usize;
+        odds[id("fa")] = 0.9;
+        odds[id("ar")] = 0.06;
+        odds[id("en")] = 0.01;
+        assert_eq!(likelier(&odds), "ar");
+        odds[id("en")] = 0.5;
+        assert_eq!(likelier(&odds), "en");
+    }
+
+    /// Needs a model and a 16 kHz mono 16 bit wav: set VOICE_MODEL and VOICE_WAV
+    #[test]
+    #[ignore]
+    fn a_real_model_writes_what_it_hears() {
+        let mut e = Engine::load(Path::new(&std::env::var("VOICE_MODEL").unwrap())).unwrap();
+        e.warm_up();
+        let wav = std::fs::read(std::env::var("VOICE_WAV").unwrap()).unwrap();
+        let audio: Vec<f32> = wav[44..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+        let at = std::time::Instant::now();
+        let said = e.transcribe(&audio, "auto", "").unwrap();
+        println!("{:.1}s of audio in {:.1}s: {said}", audio.len() as f32 / RATE as f32, at.elapsed().as_secs_f32());
+        assert!(!said.is_empty());
+    }
 
     #[test]
     fn silence_has_no_loudness() {
