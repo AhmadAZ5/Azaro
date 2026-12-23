@@ -106,12 +106,6 @@ main > section { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .chip { display: flex; align-items: center; background: var(--raised); border-radius: 4px; padding-left: 10px; font-size: 13.5px; }
 .chip button { padding: 3px 8px; }
 
-.ask { display: flex; align-items: center; gap: 10px; padding: 8px 8px 8px 14px; margin-bottom: 8px; background: var(--raised); border-radius: 12px; }
-.ask p { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ask.all { flex-wrap: wrap; }
-.ask.all p { flex-basis: 100%; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 30vh; overflow-y: auto; }
-.ask code { font: 13.5px/1.5 "Cascadia Mono", Consolas, monospace; color: var(--muted); margin-left: 8px; }
-.ask button { flex: none; }
 
 /* operations */
 #ops { padding: 26px 28px 0; overflow-y: auto; }
@@ -344,3 +338,13 @@ details.m summary { cursor: pointer; }
 .verdict { padding: 1px 6px; border-radius: 3px; color: #000; } .verdict.pass { background: var(--busy); } .verdict.fail { background: var(--bad); } .verdict.off { background: var(--muted); }
 
 .job { cursor: url(cursor-hand.svg) 11 1, pointer; } .story span { overflow-wrap: anywhere; min-width: 0; }
+
+/* what waits on him */
+.ask { margin-bottom: 10px; padding: 14px 16px 12px; background: var(--raised); border: 1px solid var(--accent); border-radius: 12px; box-shadow: 0 8px 30px #0008; }
+.ask header { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; } .ask h3 { font-size: 15px; }
+.ask pre, .ask .words, .ask .plan { max-height: 26vh; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ask pre { background: var(--bg); border-radius: 6px; padding: 8px 10px; font: 13px/1.5 'Cascadia Mono', Consolas, monospace; color: var(--muted); }
+.ask .plan { list-style: none; padding: 0; } .ask .plan li { display: flex; gap: 10px; align-items: baseline; padding: 6px 0; border-top: 1px solid var(--line); } .ask .plan b { flex: none; min-width: 90px; color: var(--accent); }
+.ask footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+.go.big { padding: 9px 28px; font-size: 15px; border-radius: 8px; }
+#asks { max-height: 62vh; overflow-y: auto; }

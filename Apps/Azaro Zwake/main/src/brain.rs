@@ -10,9 +10,10 @@ const LOW: u64 = 15;
 const PINNED: &str = "main/models-pinned";
 
 /// The Claude model for one job, and why in a few words
-pub fn choose(goal: &str, week_left: Option<u64>) -> (&'static str, &'static str) {
+pub fn choose(goal: &str, week_left: Option<u64>, coursework: bool) -> (&'static str, &'static str) {
     let low = week_left.is_some_and(|left| left < LOW);
     match pick::rules(goal).map(|(tier, _)| tier) {
+        Some(Tier::Cheap | Tier::Free) if coursework => ("sonnet", "coursework never gets the small model"),
         Some(Tier::Cheap | Tier::Free) => ("haiku", "a small ask"),
         Some(Tier::Opus) if !low => ("opus", "security, architecture or a big rewrite"),
         Some(Tier::Opus) => ("sonnet", "a heavy ask, but your Claude week is nearly gone"),
@@ -80,10 +81,11 @@ mod tests {
 
     #[test]
     fn picks_by_the_ask_and_keeps_the_old_rules() {
-        assert_eq!(choose("what is a mutex", None).0, "haiku");
-        assert_eq!(choose("fix the footer alignment", Some(60)).0, "sonnet");
-        assert_eq!(choose("security audit of the login", Some(60)).0, "opus");
-        assert_eq!(choose("security audit of the login", Some(7)).0, "sonnet");
+        assert_eq!(choose("what is a mutex", None, false).0, "haiku");
+        assert_eq!(choose("fix the footer alignment", Some(60), false).0, "sonnet");
+        assert_eq!(choose("security audit of the login", Some(60), false).0, "opus");
+        assert_eq!(choose("security audit of the login", Some(7), false).0, "sonnet");
+        assert_eq!(choose("what is a mutex", None, true).0, "sonnet");
         let root = std::env::temp_dir().join(format!("zwake-brain-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let mut s = MainState::with_paths(root.join("data"), root.join("ws"), None, true, Arc::new(|| {}));

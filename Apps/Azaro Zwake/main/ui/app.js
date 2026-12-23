@@ -171,33 +171,34 @@ const HERE = {
 say.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('box').requestSubmit(); } });
 $('stop').onclick = () => { tell('stop'); say.focus(); };
 
+/* what waits on him: a card with its own buttons */
 function showAsks() {
   const stay = atEnd();
   sync($('asks'), S.asks.map((a) => ({ ...a, key: a.kind + (a.id || '') })), (a) => {
-    const more = el('button', { class: 'quiet', 'data-f': 'more', hidden: true, onclick: () => { box.classList.toggle('all'); more.textContent = box.classList.contains('all') ? 'Less' : 'Show all'; } }, 'Show all');
     const button = (label, kind, run) => el('button', { class: kind, 'data-f': label, onclick: () => { run(); say.focus(); } }, label);
-    let line;
-    let yes;
-    let no;
+    let title;
+    let body;
+    let buttons;
     if (a.kind === 'plan') {
-      line = [(a.jobs = a.jobs.map((j) => ({ ...j, goal: j.goal.replace(/^check: /, "look only, ") }))).length === 1 ? `Start this? ${a.jobs[0].room}: ${a.jobs[0].goal}` : `Start these ${a.jobs.length}? ${a.jobs.map((j) => `${j.room}: ${j.goal}`).join('\n')}`];
-      yes = button('Yes, start', 'go', () => tell('plan', { yes: true }));
-      no = button('No', 'quiet', () => tell('plan', { yes: false }));
+      title = a.jobs.length === 1 ? 'Start this job?' : `Start these ${a.jobs.length} jobs?`;
+      body = el('ol', { class: 'plan' }, ...a.jobs.map((j) => el('li', null, el('b', null, j.room), el('span', null, j.goal.replace(/^check: /, 'Look only: ')))));
+      buttons = [button('No', 'quiet', () => tell('plan', { yes: false })), button('Change it', 'quiet', () => {}), button('Go', 'go big', () => tell('plan', { yes: true }))];
     } else if (a.kind === 'allow') {
-      line = [`${a.room === a.who ? '' : `${a.room}: `}${a.who} wants to use ${a.what}`, el('code', null, a.details)];
-      yes = button('Allow', 'go', () => tell('gate', { id: a.id, yes: true }));
-      no = button('Deny', 'quiet', () => tell('gate', { id: a.id, yes: false }));
+      title = `${a.room === a.who ? a.who : `${a.room}, ${a.who.split('/').pop()}`} wants to use ${a.what}`;
+      body = el('pre', null, a.details);
+      buttons = [button('Deny', 'quiet', () => tell('gate', { id: a.id, yes: false })), a.more && button('Allow for this job', 'quiet', () => tell('allow_job', { id: a.id })), button('Allow once', 'go big', () => tell('gate', { id: a.id, yes: true }))];
     } else {
-      line = [`${a.room}: ${a.who} asks: ${a.what}`];
-      no = button('Skip', 'quiet', () => tell('gate', { id: a.id, yes: false }));
+      // lines like "a) Go" become buttons that answer with the letter
+      const options = [...a.what.matchAll(/^\s*([a-d])[).]\s+(.+)$/gm)];
+      title = `${a.room} needs your call`;
+      body = el('p', { class: 'words' }, a.what.replace(/^\s*[a-d][).]\s+.+$\n?/gm, '').trim());
+      const answer = (text) => () => { say.value = text; $('box').requestSubmit(); };
+      buttons = [button('Skip', 'quiet', () => tell('gate', { id: a.id, yes: false })), ...options.map(([, letter, label], i) => button(label, i ? 'quiet' : 'go big', answer(letter))).reverse()];
     }
-    const text = el('p', null, ...line);
-    const box = el('div', { class: 'ask', role: 'group' }, el('span', { class: 'mark need' }), text, more, no, yes);
-    requestAnimationFrame(() => { more.hidden = text.scrollWidth <= text.clientWidth && !text.textContent.includes('\n'); });
-    return box;
+    return el('div', { class: 'ask', role: 'group', 'aria-label': title }, el('header', null, el('span', { class: 'mark need' }), el('h3', null, title)), body, el('footer', null, ...buttons.filter(Boolean)));
   });
   const top = S.asks[0];
-  say.placeholder = !top ? 'Tell Zwake what you want done' : top.kind === 'question' ? `Answer ${top.who}` : top.kind === 'plan' ? 'Yes, no, or say what to change' : 'Tell Zwake what you want done';
+  say.placeholder = !top ? 'Tell Zwake what you want done' : top.kind === 'question' ? `Answer ${top.who}, or press a button` : top.kind === 'plan' ? 'Say what to change, or press Go' : 'Tell Zwake what you want done';
   if (stay) toEnd();
 }
 
@@ -225,7 +226,7 @@ function proofBox(c) {
     el('p', null, el('b', { class: `verdict ${p.verdict === 'PASS' ? 'pass' : p.verdict === 'STOPPED' ? 'off' : 'fail'}` }, p.verdict), ` ${bits.join(', ')}`),
     el('p', { class: 'say' }, `You asked: ${p.asked.split('\n')[0]}`),
     p.count > 0 && el('details', null, el('summary', null, 'What changed'), el('ul', null, ...p.files.map(([how, file]) => el('li', null, `${how}  ${file}`)), p.count > p.files.length && el('li', null, `and ${p.count - p.files.length} more`))),
-    el('div', { class: 'btns' }, p.shots && el('button', { class: 'quiet', onclick: () => tell('card_shots', { id: c.id }) }, 'Screenshots'), p.undo && undo, p.undone && el('em', null, 'Undone'), p.no_undo && el('em', null, `No undo: ${p.no_undo}`)));
+    el('div', { class: 'btns' }, el('button', { class: 'go', onclick: () => { say.value = `What now? The ${c.name} job ended ${p.verdict}. It was: ${p.asked.split('\n')[0].slice(0, 200)}. Give me the next steps as a short list.`; $('box').requestSubmit(); view('chat'); } }, 'What now?'), p.shots && el('button', { class: 'quiet', onclick: () => tell('card_shots', { id: c.id }) }, 'Screenshots'), p.undo && undo, p.undone && el('em', null, 'Undone'), p.no_undo && el('em', null, `No undo: ${p.no_undo}`)));
 }
 /* the same jobs inside the chat: running ones, and ended ones until removed or half an hour old */
 function showLive() {

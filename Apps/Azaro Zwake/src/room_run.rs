@@ -20,9 +20,15 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::thread;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
+
+/// How his coursework check list question begins, the window never answers that one for him
+pub const CHECK_LIST: &str = "Check list for";
+const CHECK_SCRIPT: &str = ".zwake/work/check.py";
+/// One agent turn, not counting the time it waits on his yes. A step past this is stuck
+const MAX_TURN: Duration = Duration::from_secs(90 * 60);
 
 pub struct RoomJobConfig {
     pub id: u64,
@@ -362,7 +368,14 @@ where
         .and_then(|n| team::find(&team, n))
         .map(|i| learn::configured_model(&team[i]))
         .unwrap_or_default();
-    let mut pipeline = Pipeline::new("global".into(), cfg.goal.clone(), false, builders, reviewer, store.rubric());
+    // a folder with an AB in it is coursework: it is checked against a list he approved, not by opening an app
+    let coursework = cfg.room_path.join("AB").is_dir();
+    let goal = if coursework {
+        format!("{}\n\nThe job is done only when `python {CHECK_SCRIPT}` passes. He approved its check list, read that file and never edit it", cfg.goal)
+    } else {
+        cfg.goal.clone()
+    };
+    let mut pipeline = Pipeline::new("global".into(), goal, false, builders, reviewer, store.rubric());
     pipeline.apply_learn(&learn, builder_model);
     pipeline.save = save_name.clone();
     for m in &mut team {
@@ -432,11 +445,20 @@ where
         let mut usage = None;
         let mut err_note = None;
         let mut done_err = None;
-        while let Ok(Msg::From(_, ev)) = turn_rx.recv() {
-            if cfg.cancelled() {
+        let mut waited = Duration::ZERO;
+        let mut stuck = false;
+        loop {
+            let got = turn_rx.recv_timeout(Duration::from_secs(1));
+            stuck = stuck || started.elapsed().saturating_sub(waited) > MAX_TURN;
+            if cfg.cancelled() || stuck {
                 cfg.stop.stop();
                 break;
             }
+            let ev = match got {
+                Ok(Msg::From(_, ev)) => ev,
+                Err(RecvTimeoutError::Disconnected) => break,
+                _ => continue,
+            };
             match ev {
                 Event::Session { id, model } => {
                     let t = team[index].talks.entry(key.to_string()).or_default();
@@ -473,7 +495,9 @@ where
                             if why.starts_with("RISKY:") {
                                 details.insert(0, why);
                             }
+                            let asked = Instant::now();
                             let allowed = ask_approval(&cfg, &format!("{}/{}", cfg.room_name, name), &tool_name, details);
+                            waited += asked.elapsed();
                             let _ = ans_tx.send(allowed);
                         }
                     }
@@ -497,6 +521,9 @@ where
         if cfg.cancelled() {
             return Err(("stopped".into(), true));
         }
+        if stuck {
+            return Err((format!("One step by {name} ran over {} minutes, so I stopped the job", MAX_TURN.as_secs() / 60), false));
+        }
         if let Some(err) = done_err.or(err_note) {
             return Err((err, false));
         }
@@ -513,6 +540,32 @@ where
         let _ = store.save_memory(&team[index]);
         Ok(reply)
     };
+
+    // the finish line is written and approved before anyone builds
+    let mut approved = None;
+    if coursework {
+        cfg.send(RoomEvent::Stage("CHECK LIST".into()));
+        let mut ask = format!(
+            "Before anyone builds. Eng.Awni's goal:\n{}\n\nRead the brief in the AB folder. Write {CHECK_SCRIPT}: plain Python with nothing to install, it prints PASS or FAIL for each requirement and exits 0 only when all pass \
+             (the deliverables in FINAL exist and open, every required section is there and filled, the figures and results are there). Then reply with that check list in plain words, at most 12 numbered lines, \
+             then one line starting MISSING: for each tool, service or file the work needs that is not available right now (try it, do not guess). Do not do the work itself.",
+            cfg.goal
+        );
+        loop {
+            let list = match run_member_turn(&mut team, &head, "head_check:global", ask) {
+                Ok(list) => list,
+                Err((why, stopped)) => return cfg.send(RoomEvent::Finished { confirmed: false, summary: why, stopped }),
+            };
+            let question = format!("{CHECK_LIST} {}\n\n{}\n\na) Go\nb) Stop\nOr type what to change", cfg.room_name, list.trim());
+            let answer = ask_product(&cfg, &format!("{}/{head}", cfg.room_name), &question).map(|a| a.trim().to_string());
+            match answer.as_deref().map(str::to_lowercase).as_deref() {
+                Some("a" | "go" | "yes") => break,
+                None | Some("b" | "stop" | "no") => return cfg.send(RoomEvent::Finished { confirmed: false, summary: "stopped at the check list".into(), stopped: true }),
+                Some(_) => ask = format!("He wants the check list changed: {}\nUpdate {CHECK_SCRIPT} and reply with the new list the same way.", answer.unwrap_or_default()),
+            }
+        }
+        approved = std::fs::read(cfg.room_path.join(CHECK_SCRIPT)).ok();
+    }
 
     let mut round = 0;
     let mut check_failure = String::new();
@@ -627,6 +680,21 @@ where
         // screenshots are not for git
         let _ = std::fs::create_dir_all(&cfg.checks).and_then(|_| std::fs::write(cfg.checks.join(".gitignore"), "*\n"));
         let verdict = match &cfg.terminal {
+            _ if coursework => {
+                if approved.is_none() {
+                    Verdict::NotChecked("no check script was written".into())
+                } else if std::fs::read(cfg.room_path.join(CHECK_SCRIPT)).ok() != approved {
+                    Verdict::NotChecked("the check script was changed after you approved it".into())
+                } else {
+                    let (passed, output) = run_allowed(&cfg, &mut check_runner, &format!("python {CHECK_SCRIPT}"));
+                    let tail: String = output.chars().skip(output.chars().count().saturating_sub(1500)).collect();
+                    match passed {
+                        Some(true) => Verdict::Pass(format!("your check list passes\n{tail}")),
+                        Some(false) => Verdict::Fail(tail),
+                        None => Verdict::NotChecked("the check script did not run".into()),
+                    }
+                }
+            }
             None => Verdict::NotChecked("Azaro Terminal.exe was not found".into()),
             Some(terminal) => {
                 let job = final_check::Job { goal: &cfg.goal, summary: &summary, room: &cfg.room_path, folder: &folder, since: began, last_failure: &check_failure };
@@ -650,7 +718,8 @@ where
             Verdict::NotChecked(why) => (false, true, format!("NOT CHECKED: {why}\nThe team says: {summary}")),
             Verdict::Fail(why) if pipeline.repairs < REPAIRS => {
                 check_failure = why;
-                next = pipeline.failed(&format!("The final check opened the real app and it failed:\n{check_failure}"));
+                let what = if coursework { "The check list he approved does not pass yet" } else { "The final check opened the real app and it failed" };
+                next = pipeline.failed(&format!("{what}:\n{check_failure}"));
                 continue;
             }
             Verdict::Fail(why) => (false, false, format!("Final check FAIL after {REPAIRS} repairs: {why}")),
@@ -1040,6 +1109,69 @@ shot a
 ```", "FAIL: the button does nothing");
         assert!(!confirmed && summary.contains("the button does nothing"), "{summary}");
         assert_eq!(repairs, REPAIRS as usize);
+    }
+
+    #[test]
+    fn coursework_is_passed_by_the_check_list_he_approved() {
+        for tamper in [false, true] {
+            let root = scratch();
+            let (room, data) = (root.join("uni"), root.join("data"));
+            fs::create_dir_all(room.join("AB")).unwrap();
+            fs::create_dir_all(room.join(".zwake/work")).unwrap();
+            let (tx, rx) = channel();
+            let cfg = RoomJobConfig::from_main(1, "uni".into(), room.clone(), data, "do AB".into(), Stopper::default(), Arc::new(AtomicBool::new(false)), tx);
+            let script = room.join(CHECK_SCRIPT);
+            let handle = thread::spawn(move || {
+                execute(
+                    cfg,
+                    move |_k, job, link| {
+                        let reply = if job.prompt.contains("Before anyone builds") {
+                            fs::write(&script, "checks").unwrap();
+                            "1. report exists"
+                        } else if job.prompt.contains("does it do the job for Eng.Awni") {
+                            "YES: written"
+                        } else if job.prompt.contains("Review this plan") {
+                            "ok\nCHECK: none"
+                        } else if job.prompt.contains("Check the real files") {
+                            "ok\nVERDICT: PASS"
+                        } else {
+                            if tamper {
+                                fs::write(&script, "exit 0").unwrap();
+                            }
+                            "done"
+                        };
+                        link.send(Event::Say(reply.into()));
+                        link.send(Event::Done(None));
+                    },
+                    |_, command, _| {
+                        assert_eq!(command, "python .zwake/work/check.py");
+                        (Some(true), "PASS 1".into())
+                    },
+                    fake_drive,
+                )
+            });
+            let mut asked = false;
+            let mut end = None;
+            while let Ok(Msg::From(_, Event::Room { event, .. })) = rx.recv() {
+                match event {
+                    RoomEvent::AskApproval { reply, .. } => drop(reply.send(true)),
+                    RoomEvent::AskProduct { question, reply, .. } => {
+                        asked = question.starts_with(CHECK_LIST);
+                        let _ = reply.send(Some("a".into()));
+                    }
+                    RoomEvent::Finished { confirmed, summary, .. } => {
+                        end = Some((confirmed, summary));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            handle.join().unwrap();
+            let (confirmed, summary) = end.unwrap();
+            assert!(asked, "the list is shown before the work");
+            assert_eq!(confirmed, !tamper, "{summary}");
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

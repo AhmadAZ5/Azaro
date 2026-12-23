@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// One line about this version, on the start screen (CLAUDE.md rule 8)
-pub const NEWS: &str = "Close and open me and I load the latest update, once no work is running.";
+pub const NEWS: &str = "Coursework gets a check list you approve and can pass it, and my questions have real buttons.";
 
 /// Longer than any real message, short enough that a broken page can't fill the memory
 const MAX_COMMAND: usize = 4_000_000;
@@ -45,6 +45,7 @@ pub enum Cmd {
     CardClear(String),
     CardFolder(String),
     CardUndo(String),
+    AllowJob(u64),
     CardShots(String),
     OpenDropPoint,
     Metrics,
@@ -80,6 +81,7 @@ impl Cmd {
             "stop" => Cmd::Stop,
             "plan" => Cmd::Plan(flag("yes")?),
             "gate" => Cmd::Gate { id: number("id")?, yes: flag("yes")? },
+            "allow_job" => Cmd::AllowJob(number("id")?),
             "detach" => Cmd::Detach(text("name")?),
             "toggle" => Cmd::Toggle { list: list()?, i: index("i")?, text: text("text")? },
             "delete" => Cmd::Delete { list: list()?, i: index("i")?, text: text("text")? },
@@ -139,6 +141,7 @@ pub fn apply(s: &mut MainState, cmd: Cmd) {
         Cmd::Stop => s.stop_turn(),
         Cmd::Plan(yes) => s.plan_answer(yes),
         Cmd::Gate { id, yes } => s.answer_gate(id, yes.then(|| "yes".into())),
+        Cmd::AllowJob(id) => s.allow_for_job(id),
         Cmd::Detach(name) => s.attached.retain(|f| *f != name),
         Cmd::Toggle { list, i, text } if s.is_item(list, i, &text) => s.toggle(list, i),
         Cmd::Delete { list, i, text } if s.is_item(list, i, &text) => s.delete(list, i),
@@ -322,8 +325,8 @@ fn asks(s: &MainState) -> Value {
     let mut out: Vec<Value> = s
         .gates
         .iter()
-        .map(|(id, _, gate)| match gate {
-            PendingGate::Approval { room, who, name, details, .. } => json!({"kind": "allow", "id": id, "room": room, "who": who, "what": name, "details": details.join("\n")}),
+        .map(|(id, job, gate)| match gate {
+            PendingGate::Approval { room, who, name, details, .. } => json!({"kind": "allow", "id": id, "room": room, "who": who, "what": name, "details": details.join("\n"), "more": *job != crate::state::DESK && crate::state::allow_key(name, details).is_some()}),
             PendingGate::Product { room, who, question, .. } => json!({"kind": "question", "id": id, "room": room, "who": who, "what": question}),
         })
         .collect();

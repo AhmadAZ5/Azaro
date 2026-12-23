@@ -47,6 +47,14 @@ pub struct ChatMsg {
 }
 
 /// The lists a person can add to, tick and remove from
+/// What a yes can stand for beyond once: a tool, or deleting. Pushing, forcing and settings always ask
+pub fn allow_key(name: &str, details: &[String]) -> Option<String> {
+    match details.first() {
+        Some(why) if why.starts_with("RISKY:") => (why == "RISKY: it deletes").then(|| why.clone()),
+        _ => Some(name.to_string()),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum List {
     Plan,
@@ -277,6 +285,7 @@ pub struct MainState {
     /// by job id, kept as long as its card so Undo works
     pub befores: std::collections::HashMap<u64, crate::proof::Before>,
     pub night: crate::night::Night,
+    pub allowed_more: std::collections::HashSet<(u64, String)>,
     pub sent: HashMap<String, SentCommand>,
     pub next_job_id: u64,
     /// (its number, the job that asks, the question), oldest first
@@ -370,6 +379,7 @@ impl MainState {
             finished: Vec::new(),
             befores: Default::default(),
             night: Default::default(),
+            allowed_more: Default::default(),
             sent: HashMap::new(),
             next_job_id: 1,
             gates: Vec::new(),
@@ -940,6 +950,18 @@ impl MainState {
         }
     }
 
+    /// "Allow for this job": yes now, and no more asking about this kind until the job ends
+    pub fn allow_for_job(&mut self, id: u64) {
+        let key = self.gates.iter().find(|(g, ..)| *g == id).and_then(|(_, job, gate)| match gate {
+            PendingGate::Approval { name, details, .. } => Some((*job, allow_key(name, details)?)),
+            PendingGate::Product { .. } => None,
+        });
+        if let Some(key) = key {
+            self.allowed_more.insert(key);
+            self.answer_gate(id, Some("yes".into()));
+        }
+    }
+
     /// Stops the answer being written, jobs keep running
     pub fn stop_turn(&mut self) {
         let Some(turn) = self.desk_turn.take() else { return };
@@ -1033,7 +1055,7 @@ impl MainState {
         if let Some(store) = &self.store {
             brief.push_str(&format!("\nHis general rules (ZWAKE.md):\n{}", store.zwake_core()));
         }
-        let picked = self.auto_models().then(|| crate::brain::choose(&user_prompt, self.claude_week()).0.to_string());
+        let picked = self.auto_models().then(|| crate::brain::choose(&user_prompt, self.claude_week(), false).0.to_string());
         let history: String = self
             .chat
             .iter()
@@ -1233,7 +1255,8 @@ impl MainState {
             let mut cfg = RoomJobConfig::from_main(id, room.name.clone(), room_path, self.data_dir.clone(), goal.to_string(), stop.clone(), cancel.clone(), ztx);
             cfg.checks = self.workspace.join("checks");
             if self.auto_models() {
-                let (model, why) = crate::brain::choose(goal, self.claude_week());
+                let coursework = cfg.room_path.join("AB").is_dir();
+                let (model, why) = crate::brain::choose(goal, self.claude_week(), coursework);
                 cfg.claude_model = Some(model.into());
                 self.push_chat(MsgRole::System, &room.name, &format!("I put this team on {model}: {why}"));
             }
@@ -1422,11 +1445,22 @@ impl MainState {
             }
             RoomEvent::AskApproval { who, name, details, reply } => {
                 self.room_jobs[pos].log.push((unix_now(), format!("{who} asked to use {name}")));
+                // he already said yes to this kind of thing for this job
+                if allow_key(&name, &details).is_some_and(|key| self.allowed_more.contains(&(id, key))) {
+                    let _ = reply.send(true);
+                    return;
+                }
                 self.ask_you(id, PendingGate::Approval { room: room_name, who, name, details, reply });
             }
             RoomEvent::AskProduct { who, question, reply } => {
                 self.room_jobs[pos].log.push((unix_now(), format!("{who} asked: {question}")));
-                if self.room_jobs[pos].answered < AUTO_ANSWERS {
+                let check_list = question.starts_with(azaro_zwake::room_run::CHECK_LIST);
+                // nobody is up at night to read it
+                if check_list && self.night.running == Some(id) {
+                    let _ = reply.send(Some("a".into()));
+                    return;
+                }
+                if !check_list && self.room_jobs[pos].answered < AUTO_ANSWERS {
                     self.room_jobs[pos].answered += 1;
                     self.push_chat(MsgRole::System, &room_name, "The team had a question. I told it to take its own recommended choice, you will see it in the report.");
                     let _ = reply.send(Some(AUTO_ANSWER.into()));
@@ -1438,6 +1472,7 @@ impl MainState {
             RoomEvent::Finished { confirmed, summary, stopped } => {
                 let mut job = self.room_jobs.remove(pos);
                 self.gates.retain(|(_, j, _)| *j != id);
+                self.allowed_more.retain(|(j, _)| *j != id);
                 if let Some(r) = self.desk.rooms.iter_mut().find(|r| r.name == job.room_name) {
                     r.status = if stopped {
                         "stopped".into()
