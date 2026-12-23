@@ -438,7 +438,7 @@ function view(name) {
   $('metrics').hidden = name !== 'metrics';
   if (name === 'metrics') { tell('metrics'); showMetrics(); }
   $('usage').hidden = name !== 'usage';
-  if (name === 'usage') { tell('usage'); showUsage(); }
+  if (name === 'usage') { tell('usage'); tell('limits'); showUsage(); showLimits(); }
   if (open && open.name === 'card' && name === 'chat') panel(null);
   if (name === 'chat') { sizeBox(); say.focus(); }
   marks();
@@ -522,7 +522,7 @@ function intro() {
   logo.onerror = afterIntro;
   logo.onload = () => {
     $('intro').hidden = false;
-    const c = $('intro').firstElementChild.getContext('2d', { willReadFrequently: true });
+    const c = $('intro').querySelector('canvas').getContext('2d', { willReadFrequently: true });
     c.drawImage(logo, 0, 0, 96, 39);
     const data = c.getImageData(0, 0, 96, 39).data;
     const dots = [];
@@ -545,7 +545,9 @@ function intro() {
         c.fillRect(Math.round(d.x + d.dx * left * left), Math.round(d.y + d.dy * left * left), 1, 1);
       }
       if (t > 900) $('intro').classList.add('named');
-      if (t > 1900) endIntro(); else requestAnimationFrame(draw);
+      // the wordmark first, then it gives way to the blade emblem
+      if (t > 1700) $('intro').classList.add('blade');
+      if (t > 3100) endIntro(); else requestAnimationFrame(draw);
     };
     requestAnimationFrame(draw);
   };
@@ -806,6 +808,21 @@ function showUsage() {
       } }, ending === name ? 'Sure? unsaved work is lost' : 'End') : el('span', {}))));
 }
 show.usage = showUsage;
+/* what is left on each subscription: a bar per window, the program's own words when it will not say */
+function showLimits() {
+  if ($('usage').hidden) return;
+  const rows = S.limits;
+  if (!rows) return $('u-limits').replaceChildren(el('p', { class: 'note' }, 'Asking your subscriptions what is left...'));
+  $('u-limits').replaceChildren(el('h2', {}, 'Subscriptions'), ...rows.map(([who, what, left, resets]) => {
+    const name = who.replace(/^./, (c) => c.toUpperCase());
+    if (left === undefined) return el('div', { class: 'limit' }, el('span', {}, name), el('p', {}, what));
+    const bar = el('i', { class: left < 15 ? 'low' : null });
+    bar.style.width = `${left}%`;
+    return el('div', { class: 'limit' }, el('span', {}, `${name} ${what}`), el('div', {}, bar), el('em', {}, `${left}% left, resets in ${resets}`));
+  }));
+}
+show.limits = showLimits;
+setInterval(() => { if (!$('usage').hidden && !document.hidden) tell('limits'); }, 300000);
 $('u-more').onclick = () => {
   const open_ = $('u-apps').hidden;
   $('u-apps').hidden = !open_;

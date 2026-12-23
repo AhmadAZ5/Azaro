@@ -144,6 +144,7 @@ pub enum AppMsg {
     Dropped(Vec<(PathBuf, Result<PathBuf, String>)>),
     CalSynced(Result<Vec<CalEvent>, String>),
     Note(String),
+    Limits(serde_json::Value),
 }
 
 /// Resolves the shared `azaro-zwake-data` directory so Main shares state with Zwake.
@@ -289,6 +290,8 @@ pub struct MainState {
     /// the Usage page's last reading
     pub usage: serde_json::Value,
     pub sampler: crate::usage::Sampler,
+    /// what is left on each subscription, null until asked
+    pub limits: serde_json::Value,
     watch: crate::speak::Watch,
 }
 
@@ -364,6 +367,7 @@ impl MainState {
             stats: serde_json::Value::Null,
             usage: serde_json::Value::Null,
             sampler: Default::default(),
+            limits: serde_json::Value::Null,
             watch: Default::default(),
         };
         s.load_chat();
@@ -1188,6 +1192,7 @@ impl MainState {
                     }
                 }
                 AppMsg::Note(line) => self.push_chat(MsgRole::System, ZWAKE, &line),
+                AppMsg::Limits(found) => self.limits = found,
                 AppMsg::Dropped(done) => {
                     self.files = self.droppoint_files();
                     let mut kept = Vec::new();

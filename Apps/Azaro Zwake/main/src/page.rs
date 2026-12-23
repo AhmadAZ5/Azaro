@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// One line about this version, on the start screen (CLAUDE.md rule 8)
-pub const NEWS: &str = "I do small jobs myself now, open and close things on your laptop, and show each job live in this chat.";
+pub const NEWS: &str = "Your subscription limits are on the Usage page, and the start has a new second act.";
 
 /// Longer than any real message, short enough that a broken page can't fill the memory
 const MAX_COMMAND: usize = 4_000_000;
@@ -45,6 +45,7 @@ pub enum Cmd {
     ExportMetrics(String),
     Usage,
     EndApp(String),
+    Limits,
     WelcomeDone,
     Quit,
     /// Only the hidden self check sends this, the window ignores it otherwise
@@ -97,6 +98,7 @@ impl Cmd {
             "metrics" => Cmd::Metrics,
             "usage" => Cmd::Usage,
             "end_app" => Cmd::EndApp(text("name")?),
+            "limits" => Cmd::Limits,
             "export_metrics" => Cmd::ExportMetrics(text("html")?),
             "welcome_done" => Cmd::WelcomeDone,
             "quit" => Cmd::Quit,
@@ -169,6 +171,7 @@ pub fn apply(s: &mut MainState, cmd: Cmd) {
         },
         Cmd::Metrics => s.stats = stats::gather(s),
         Cmd::Usage => s.usage = s.sampler.sample(),
+        Cmd::Limits => s.read_limits(),
         Cmd::EndApp(name) => {
             s.status_line = usage::end(&name);
             s.usage = s.sampler.sample();
@@ -231,6 +234,7 @@ pub fn sections(s: &MainState) -> Vec<(&'static str, Value)> {
         ("theme", theme_json(s)),
         ("stats", s.stats.clone()),
         ("usage", s.usage.clone()),
+        ("limits", s.limits.clone()),
         ("chat", s.chat.iter().map(message).collect()),
         ("turn", turn(s)),
         ("asks", asks(s)),
@@ -407,6 +411,7 @@ pub fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/app.js" => ("text/javascript; charset=utf-8", include_bytes!("../ui/app.js")),
         "/mark.png" => ("image/png", include_bytes!("../../docs/icon/azaro-zwake-32.png")),
         "/zwake48.txt" => ("text/plain; charset=utf-8", include_bytes!("../../docs/icon/zwake48.txt")),
+        "/blade.svg" => ("image/svg+xml", include_bytes!("../ui/blade.svg")),
         "/wordmark.svg" => ("image/svg+xml", include_bytes!("../../../../brand/logo/svg/wordmark.svg")),
         _ => return None,
     })

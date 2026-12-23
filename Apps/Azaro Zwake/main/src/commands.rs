@@ -138,7 +138,7 @@ impl MainState {
         let (tx, wake) = (self.tx.clone(), self.wake_cb.clone());
         std::thread::spawn(move || {
             let mut lines = Vec::new();
-            for kind in [Kind::Claude, Kind::Gemini] {
+            for kind in Kind::ALL {
                 match limits::fetch(kind) {
                     Ok(found) => lines.extend(found.iter().map(|l| format!("{} {}: {}% left, resets in {}", kind.name(), l.label, l.left, limits::resets_in(l.resets)))),
                     Err(e) => lines.push(format!("{}: {e}", kind.name())),
@@ -148,6 +148,26 @@ impl MainState {
             wake();
         });
         Ok("Asking for the limits".into())
+    }
+
+    /// For the Usage page: [program, window, percent left, resets in] or [program, why not]
+    pub fn read_limits(&mut self) {
+        if self.offline {
+            return;
+        }
+        let (tx, wake) = (self.tx.clone(), self.wake_cb.clone());
+        std::thread::spawn(move || {
+            let rows: Vec<serde_json::Value> = Kind::ALL
+                .into_iter()
+                .flat_map(|kind| match limits::fetch(kind) {
+                    Ok(found) if !found.is_empty() => found.iter().map(|l| serde_json::json!([kind.name(), l.label, l.left, limits::resets_in(l.resets)])).collect(),
+                    Ok(_) => vec![serde_json::json!([kind.name(), "it gave no figures"])],
+                    Err(e) => vec![serde_json::json!([kind.name(), e.to_string()])],
+                })
+                .collect();
+            let _ = tx.send(AppMsg::Limits(rows.into()));
+            wake();
+        });
     }
 
     fn day(&mut self, word: &str, arg: &str) -> Said {

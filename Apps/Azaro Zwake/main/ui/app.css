@@ -228,6 +228,9 @@ dialog h2 { font-size: 24px; margin-bottom: 10px; }
 dialog footer { display: flex; align-items: center; gap: 6px; margin-top: 22px; } #w-step { flex: 1; color: var(--muted); font-size: 14px; }
 
 #intro { position: fixed; inset: 0; z-index: 30; display: grid; place-content: center; justify-items: center; gap: 22px; background: #000; color: #ebebeb; transition: opacity .25s; }
+#intro .art { display: grid; place-items: center; } #intro .art > * { grid-area: 1 / 1; transition: opacity .45s, transform .45s; }
+#intro img { width: 260px; opacity: 0; transform: scale(.85); }
+#intro.blade img { opacity: 1; transform: none; } #intro.blade canvas { opacity: 0; }
 #intro canvas { width: 480px; height: 195px; image-rendering: pixelated; }
 #intro p { font-size: 18px; opacity: 0; transition: opacity .3s; } #intro.named p { opacity: 1; } #intro.out { opacity: 0; }
 
@@ -324,3 +327,9 @@ button:disabled { cursor: inherit; }
 .job { display: flex; align-items: center; gap: 10px; background: var(--surface); padding: 8px 12px; margin-bottom: 2px; }
 .job p { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .job time { color: var(--muted); } .job button { flex: none; padding: 2px 8px; }
+
+/* subscription limits */
+#u-limits { margin-bottom: 24px; max-width: 860px; } #u-limits h2 { font-size: 15px; margin-bottom: 8px; }
+.limit { display: grid; grid-template-columns: 160px 1fr 230px; gap: 12px; align-items: center; margin: 4px 0; }
+.limit > div { height: 10px; background: var(--line); } .limit i { display: block; height: 100%; background: var(--busy); } .limit i.low { background: var(--bad); }
+.limit em { font-style: normal; text-align: right; color: var(--muted); } .limit p { grid-column: 2 / -1; color: var(--muted); }
