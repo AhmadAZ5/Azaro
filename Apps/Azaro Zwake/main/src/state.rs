@@ -176,10 +176,12 @@ const DIRECTIVES: [&str; 18] = [
 const CHECK_RULES: &str = "6- To look at folders without changing anything, propose: CHECK: room_name_or_full_folder_path => what to find out\n\
     It follows rule 4 like RUN: one plain sentence, ask if that is right, nothing else. When he names what he works on today (one thing or several), \
     propose one CHECK line for each, at most 3. After the reports are in the chat, suggest the next step and wait for his go.\n\
-    7- The only slash commands in this window are /model /check /timer /sync /drop /clear /help. /model alone lists each room's agents, /model room agent model changes one. Never ask him for any other.";
+    7- Slash commands in this window: /model /add /remove /mute /promote /save /undo (all followed by a room name), /limiter /limits /task /remind /cal /room /open /check /timer /sync /drop /copy /settings /stop /clear /help. Never ask him for any other.";
 
-const HELP: &str = "/model shows or changes who works in each room\n/check <folder> <question> reads a folder with several agents\n\
-    /timer <minutes> starts a focus timer\n/sync reads your calendars again\n/drop <path> saves a file\n/clear empties this chat";
+const HELP: &str = "Room team: /model /add /remove /mute /promote\n\
+Safety: /save <room> /undo <room> /limiter /limits\n\
+Your day: /task /remind /cal /room /open\n\
+Also: /check /timer /sync /drop /copy /settings /stop /clear /help";
 
 /// He asked for results, not questions. After this many in one job something is off and it goes to him
 const AUTO_ANSWERS: u32 = 3;
@@ -267,7 +269,7 @@ pub struct MainState {
     pub undo: Option<Desk>,
     /// Dropped files that go with the next message
     pub attached: Vec<String>,
-    wake_cb: Arc<dyn Fn() + Send + Sync>,
+    pub(crate) wake_cb: Arc<dyn Fn() + Send + Sync>,
     watch: crate::speak::Watch,
 }
 
@@ -727,6 +729,12 @@ impl MainState {
                 self.push_chat(MsgRole::System, ZWAKE, "Say which file: /drop <path>");
                 true
             }
+            word if let Some(said) = self.command(word, arg) => {
+                self.push_chat(MsgRole::You, "You", &format!("/{rest}"));
+                let said = said.unwrap_or_else(|why| why);
+                self.push_chat(MsgRole::System, ZWAKE, &said);
+                true
+            }
             // a mistyped or terminal-only command is answered here, a model could only guess at it
             word if word.chars().all(|c| c.is_ascii_alphabetic()) => {
                 self.push_chat(MsgRole::System, ZWAKE, &format!("There is no /{word} here.\n{HELP}"));
@@ -759,8 +767,7 @@ impl MainState {
             [agent, model] => (agent.to_string(), model),
             _ => return Err(format!("Say which agent and model: /model {} <agent> <model>. Agents: {}", room.name, names.join(", "))),
         };
-        let known = ["default", "sonnet", "opus", "haiku", "gemini"].contains(&model) || ["claude-", "gemini-", "omni:"].iter().any(|p| model.starts_with(p));
-        if !known {
+        if !crate::commands::known_model(model) {
             return Err(format!("I don't know the model {model}. Use sonnet, opus, haiku, gemini, or a full model name"));
         }
         let member = team.iter_mut().find(|m| m.name.eq_ignore_ascii_case(&agent)).ok_or_else(|| format!("{} has no agent called {agent}", room.name))?;

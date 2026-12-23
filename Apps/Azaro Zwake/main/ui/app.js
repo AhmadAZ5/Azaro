@@ -118,17 +118,18 @@ function submit(text) {
   showChat();
   toEnd();
 }
-$('box').addEventListener('submit', (e) => { e.preventDefault(); const text = say.value; say.value = ''; submit(text); sizeBox(); say.focus(); });
+$('box').addEventListener('submit', (e) => { e.preventDefault(); const text = say.value; say.value = ''; const here = HERE[text.trim().toLowerCase()]; if (here) here(); else submit(text); sizeBox(); say.focus(); });
 $('box').addEventListener('mousedown', (e) => { if (e.target === $('box') || e.target.id === 'hint') { e.preventDefault(); say.focus(); } });
 say.addEventListener('input', sizeBox);
 /* typing / lists the commands */
-const COMMANDS = [['/model', 'who works in each room, or change it'], ['/check', 'folder and question, agents read and report'], ['/timer', 'minutes, a focus timer'], ['/sync', 'read your calendars again'], ['/drop', 'path, save a file'], ['/clear', 'empty this chat'], ['/help', 'list these']];
+const COMMANDS = [['/model', '[room agent model] who works where'], ['/add', 'room name [model]'], ['/remove', 'room agent'], ['/mute', 'room agent, again to undo'], ['/promote', 'room agent, the right hand'], ['/save', 'room, keep a copy'], ['/undo', 'room, back to the last copy'], ['/limiter', '[1 to 100 or off] your daily limit'], ['/limits', 'what is left'], ['/task', 'what to do'], ['/remind', '[date] time, then what'], ['/cal', 'open the calendar'], ['/room', 'name folder'], ['/open', 'room, in Zwake Code'], ['/check', 'folder and question, agents read and report'], ['/timer', 'minutes, a focus timer'], ['/sync', 'read your calendars again'], ['/drop', 'path, save a file'], ['/copy', 'the last answer'], ['/settings', 'colours and calendars'], ['/stop', 'stop the answer'], ['/clear', 'empty this chat'], ['/help', 'list these']];
 let chosen = 0;
 const offered = () => (/^\/\S*$/.test(say.value) ? COMMANDS.filter(([c]) => c.startsWith(say.value.toLowerCase())) : []);
 function showSlash() {
   const list = offered();
   chosen = Math.min(chosen, Math.max(0, list.length - 1));
   $('slash').hidden = !list.length;
+  setTimeout(() => $('slash').querySelector('.on')?.scrollIntoView({ block: 'nearest' }));
   $('slash').replaceChildren(...list.map(([cmd, what], i) => el('button', { type: 'button', role: 'option', class: i === chosen ? 'on' : null, 'aria-selected': String(i === chosen), onclick: () => complete(cmd) }, el('b', null, cmd), el('span', null, what))));
 }
 function complete(cmd) { say.value = `${cmd} `; chosen = 0; showSlash(); say.focus(); }
@@ -147,6 +148,13 @@ say.addEventListener('keydown', (e) => {
   if (step) showSlash();
 });
 $('box').addEventListener('submit', () => { $('slash').hidden = true; });
+// these three are about this window only, so Rust never sees them
+const HERE = {
+  '/cal': () => view('calendar'),
+  '/settings': () => panel('settings'),
+  '/copy': () => { const last = [...document.querySelectorAll('#new .m.zwake')].pop(); if (last) navigator.clipboard.writeText(last.textContent).then(() => toast('Copied')); },
+};
+
 say.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('box').requestSubmit(); } });
 $('stop').onclick = () => { tell('stop'); say.focus(); };
 

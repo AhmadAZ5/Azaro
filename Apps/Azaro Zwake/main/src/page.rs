@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// One line about this version, on the start screen (CLAUDE.md rule 8)
-pub const NEWS: &str = "Fewer interruptions: looking in folders no longer asks, and I answer the team's questions for you.";
+pub const NEWS: &str = "23 commands behind /: room teams, save and undo, limits, tasks and reminders.";
 
 /// Longer than any real message, short enough that a broken page can't fill the memory
 const MAX_COMMAND: usize = 4_000_000;

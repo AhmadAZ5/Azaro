@@ -285,8 +285,8 @@ button:disabled { cursor: inherit; }
 @keyframes from-left { from { opacity: 0; transform: translateX(-40px); } }
 @media (max-width: 1000px) { #chat ~ #calendar { flex-direction: column; } .month, .day { flex: none; } #cal-grid { flex: none; } .line { display: none; } }
 
-#slash { display: flex; flex-direction: column; margin-bottom: 8px; padding: 6px; background: var(--raised); border-radius: 12px; animation: rise .15s ease-out; }
-#slash button { display: flex; gap: 14px; padding: 6px 10px; text-align: left; border-left: 3px solid transparent; border-radius: 0; }
+#slash { max-height: 44vh; overflow-y: auto; display: flex; flex-direction: column; margin-bottom: 8px; padding: 6px; background: var(--raised); border-radius: 12px; animation: rise .15s ease-out; }
+#slash button { flex: none; display: flex; gap: 14px; padding: 6px 10px; text-align: left; border-left: 3px solid transparent; border-radius: 0; }
 #slash button.on, #slash button:hover { background: var(--surface); border-left-color: var(--accent); }
 #slash b { min-width: 68px; color: var(--accent); }
 #slash span { color: var(--muted); }
