@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// One line about this version, on the start screen (CLAUDE.md rule 8)
-pub const NEWS: &str = "Old talk folds away, New chat starts clean, and I only read the talk you are in.";
+pub const NEWS: &str = "A new chat still remembers what the last ones were about.";
 
 /// Longer than any real message, short enough that a broken page can't fill the memory
 const MAX_COMMAND: usize = 4_000_000;

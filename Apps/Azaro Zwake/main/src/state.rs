@@ -195,6 +195,7 @@ Also: /check /timer /sync /drop /copy /settings /stop /clear /help";
 const AUTO_ANSWERS: u32 = 3;
 /// this long without talking and the next message starts a new chat
 const TALK_QUIET_SECS: u64 = 30 * 60;
+const TALKS: &str = "talks.md";
 const AUTO_ANSWER: &str = "Zwake answering for Eng.Awni: take the option you recommend (the safest one if you recommend none) and carry on. \
     Never delete, submit, send, push to main, spend money or use saved keys or passwords. List every choice you made this way in your final report.";
 
@@ -436,7 +437,35 @@ impl MainState {
     }
 
     pub fn new_chat(&mut self) {
+        self.remember_talk();
         self.talk_from = self.next_msg_id;
+    }
+
+    /// A finished talk shrinks to one line, what he asked and how it ended, so the AI keeps the thread
+    fn remember_talk(&self) {
+        let talk = || self.chat.iter().filter(|m| m.id >= self.talk_from);
+        let Some(asked) = talk().find(|m| m.role == MsgRole::You) else { return };
+        let short = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect::<String>();
+        let ended = talk().filter(|m| m.role != MsgRole::You).last().map_or("no answer".into(), |m| format!("{}: {}", m.sender, short(&m.text)));
+        let line = format!("- asked: {} | ended: {ended}", short(&asked.text));
+        let path = self.main_dir.join(TALKS);
+        let mut lines: Vec<String> = fs::read_to_string(&path).unwrap_or_default().lines().map(String::from).collect();
+        // a restart can close the same talk again
+        if lines.last() != Some(&line) {
+            lines.push(line);
+            let from = lines.len().saturating_sub(50);
+            let _ = fs::write(path, lines[from..].join("\n"));
+        }
+    }
+
+    fn earlier_talks(&self) -> String {
+        let all = fs::read_to_string(self.main_dir.join(TALKS)).unwrap_or_default();
+        let lines: Vec<&str> = all.lines().collect();
+        if lines.is_empty() {
+            return String::new();
+        }
+        let last = lines[lines.len().saturating_sub(5)..].join("\n");
+        format!("Earlier talks, background only (full messages in {}):\n{last}\n\n", self.main_dir.join("main-chat.json").display())
     }
 
     fn message_id(&mut self) -> u64 {
@@ -984,10 +1013,11 @@ impl MainState {
             .map(|m| format!("{}: {}", m.sender, m.text))
             .collect::<Vec<_>>()
             .join("\n");
+        let earlier = self.earlier_talks();
         let full_prompt = if is_wake {
             format!("<zwake>\n{brief}\n{CHECK_RULES}\n{DO_RULES}\n</zwake>\n\n{user_prompt}")
         } else {
-            format!("<zwake>\n{brief}\n{CHECK_RULES}\n{DO_RULES}\n</zwake>\n\nRecent conversation:\n{history}\n\nEng.Awni says: {user_prompt}")
+            format!("<zwake>\n{brief}\n{CHECK_RULES}\n{DO_RULES}\n</zwake>\n\n{earlier}Recent conversation:\n{history}\n\nEng.Awni says: {user_prompt}")
         };
         let free = user_prompt.to_lowercase().starts_with("you do it");
         let team_wanted = user_prompt.to_lowercase().starts_with("team:");
@@ -1661,6 +1691,8 @@ pub mod tests {
         let mut quiet = open();
         quiet.talked -= std::time::Duration::from_secs(TALK_QUIET_SECS + 60);
         quiet.push_chat(MsgRole::You, "You", "next day");
+        assert!(quiet.earlier_talks().contains("asked: new job"));
+        assert_eq!(quiet.earlier_talks().matches("asked: old job").count(), 1);
         assert_eq!(quiet.chat.last().map(|m| m.id), Some(quiet.talk_from));
         let _ = fs::remove_dir_all(root);
     }
