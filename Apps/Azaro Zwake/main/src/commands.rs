@@ -209,6 +209,7 @@ impl MainState {
             "undo" => self.undo_save(arg),
             "limiter" => self.limiter(arg),
             "limits" => self.ask_limits(),
+            "night" => self.night_command(arg),
             "task" | "remind" | "room" | "open" => self.day(word, arg),
             "stop" => {
                 self.stop_turn();

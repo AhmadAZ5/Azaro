@@ -338,3 +338,7 @@ button:disabled { cursor: inherit; }
 .check { display: flex; gap: 8px; align-items: center; } .check input { accent-color: var(--accent); }
 
 details.m summary { cursor: pointer; }
+
+/* proof card */
+.job.proved { flex-wrap: wrap; } .proof { flex-basis: 100%; font-size: 13.5px; } .proof summary { cursor: pointer; } .proof ul { max-height: 160px; overflow: auto; list-style: none; padding: 4px 0; white-space: pre-wrap; color: var(--muted); }
+.verdict { padding: 1px 6px; border-radius: 3px; color: #000; } .verdict.pass { background: var(--busy); } .verdict.fail { background: var(--bad); } .verdict.off { background: var(--muted); }

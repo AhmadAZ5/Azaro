@@ -4,11 +4,13 @@
 mod board;
 mod actions;
 mod brain;
+mod night;
 mod commands;
 mod limits;
 mod stats;
 mod usage;
 mod page;
+mod proof;
 mod platform;
 mod speak;
 mod state;

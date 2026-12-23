@@ -109,6 +109,8 @@ pub struct FinishedJob {
     /// done, waiting (it needs you) or stopped
     pub state: &'static str,
     pub summary: String,
+    /// see proof::card, null when there was no save point to compare with
+    pub proof: Value,
     pub started: u64,
     pub ended: u64,
     pub log: Vec<(u64, String)>,
@@ -145,6 +147,8 @@ pub enum AppMsg {
     CalSynced(Result<Vec<CalEvent>, String>),
     Note(String),
     Limits(serde_json::Value),
+    /// the save point of a room job, taken before its team starts
+    Saved(u64, crate::proof::Before),
 }
 
 /// Resolves the shared `azaro-zwake-data` directory so Main shares state with Zwake.
@@ -188,6 +192,7 @@ const CHECK_RULES: &str = "6- To look at folders without changing anything, prop
 
 const HELP: &str = "Room team: /model /add /remove /mute /promote\n\
 Safety: /save <room> /undo <room> /limiter /limits\n\
+Night: /night <room> <job>, /night, /night pause|go|clear\n\
 Your day: /task /remind /cal /metrics /usage /room /open\n\
 Also: /check /timer /sync /drop /copy /settings /stop /clear /help";
 
@@ -267,6 +272,9 @@ pub struct MainState {
     pub queued: Vec<String>,
     pub room_jobs: Vec<ActiveRoomJob>,
     pub finished: Vec<FinishedJob>,
+    /// by job id, kept as long as its card so Undo works
+    pub befores: std::collections::HashMap<u64, crate::proof::Before>,
+    pub night: crate::night::Night,
     pub sent: HashMap<String, SentCommand>,
     pub next_job_id: u64,
     /// (its number, the job that asks, the question), oldest first
@@ -358,6 +366,8 @@ impl MainState {
             queued: Vec::new(),
             room_jobs: Vec::new(),
             finished: Vec::new(),
+            befores: Default::default(),
+            night: Default::default(),
             sent: HashMap::new(),
             next_job_id: 1,
             gates: Vec::new(),
@@ -384,6 +394,7 @@ impl MainState {
         };
         s.read_limits();
         s.load_chat();
+        s.load_night();
         s.chat.retain(|m| !(m.role == MsgRole::You && (m.text == "Allowed" || m.text == "Denied")));
         s.refresh();
         if !offline && !s.desk.cal_urls.is_empty() {
@@ -521,6 +532,7 @@ impl MainState {
             self.push_chat(MsgRole::System, "Timer", "Focus time is over.");
         }
         self.speak_first();
+        self.night_tick();
     }
 
     /// What is due or changed, said once and remembered across restarts
@@ -964,6 +976,25 @@ impl MainState {
         }
     }
 
+    pub fn undo_job(&mut self, id: u64) {
+        let Some(job) = self.finished.iter_mut().find(|j| j.id == id) else { return };
+        let Some(before) = self.befores.get(&id) else { return };
+        if self.room_jobs.iter().any(|j| j.room_name == job.room_name) {
+            self.status_line = format!("{} is working, stop it before undoing", job.room_name);
+            return;
+        }
+        match crate::proof::undo(before) {
+            Ok(n) => {
+                job.proof["undo"] = false.into();
+                job.proof["undone"] = true.into();
+                let said = format!("Undid the last job: {n} files are as they were before it");
+                let room = job.room_name.clone();
+                self.push_chat(MsgRole::System, &room, &said);
+            }
+            Err(e) => self.status_line = format!("Not undone: {e}"),
+        }
+    }
+
     /// Runs a finished job again with the same goal
     pub fn go_again(&mut self, id: u64) {
         let Some(pos) = self.finished.iter().position(|j| j.id == id) else { return };
@@ -1200,7 +1231,12 @@ impl MainState {
                 cfg.claude_model = Some(model.into());
                 self.push_chat(MsgRole::System, &room.name, &format!("I put this team on {model}: {why}"));
             }
-            room_run::spawn(cfg);
+            let saved = self.tx.clone();
+            let folder = cfg.room_path.clone();
+            thread::spawn(move || {
+                let _ = saved.send(AppMsg::Saved(id, crate::proof::take(&folder)));
+                room_run::spawn(cfg);
+            });
             let tx = self.tx.clone();
             let wake = self.wake_cb.clone();
             thread::spawn(move || {
@@ -1271,6 +1307,9 @@ impl MainState {
                 }
                 AppMsg::Note(line) => self.push_chat(MsgRole::System, ZWAKE, &line),
                 AppMsg::Limits(found) => self.limits = found,
+                AppMsg::Saved(id, before) => {
+                    self.befores.insert(id, before);
+                }
                 AppMsg::Dropped(done) => {
                     self.files = self.droppoint_files();
                     let mut kept = Vec::new();
@@ -1397,9 +1436,11 @@ impl MainState {
                     self.save_desk();
                 }
                 job.log.push((unix_now(), if stopped { "Stopped" } else if confirmed { "Finished" } else { "Ended, not confirmed" }.into()));
+                let proof = self.befores.get(&id).map_or(Value::Null, |before| crate::proof::card(before, &job.room_name, &self.workspace.join("checks"), &job.goal, &summary, confirmed, stopped));
                 self.finished.insert(
                     0,
                     FinishedJob {
+                        proof,
                         id,
                         room_name: job.room_name.clone(),
                         goal: job.goal.clone(),
@@ -1411,7 +1452,12 @@ impl MainState {
                     },
                 );
                 self.finished.truncate(FINISHED_KEPT);
-                if stopped {
+                let proof = &self.finished[0].proof;
+                let verdict = proof["verdict"].as_str().unwrap_or(if confirmed { "NOT CHECKED" } else { "NOT DONE" }).to_string();
+                let files = proof["count"].as_u64().unwrap_or(0);
+                // the night's jobs go in the brief, no model is woken for each
+                if self.night_done(id, &verdict, files) {
+                } else if stopped {
                     self.push_chat(MsgRole::System, &job.room_name, "Stopped.");
                 } else {
                     let msg = desk::wake_prompt(&job.room_name, &job.goal, confirmed, &summary);

@@ -10,10 +10,14 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// One line about this version, on the start screen (CLAUDE.md rule 8)
-pub const NEWS: &str = "A new chat still remembers what the last ones were about.";
+pub const NEWS: &str = "/night queues jobs for while you sleep, and every finished job shows its proof with Undo.";
 
 /// Longer than any real message, short enough that a broken page can't fill the memory
 const MAX_COMMAND: usize = 4_000_000;
+
+fn job_id(card: &str) -> Option<u64> {
+    card.strip_prefix("job:")?.parse().ok()
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {
@@ -40,6 +44,8 @@ pub enum Cmd {
     CardOpen(String),
     CardClear(String),
     CardFolder(String),
+    CardUndo(String),
+    CardShots(String),
     OpenDropPoint,
     Metrics,
     ExportMetrics(String),
@@ -98,6 +104,8 @@ impl Cmd {
             "card_open" => Cmd::CardOpen(text("id")?),
             "card_clear" => Cmd::CardClear(text("id")?),
             "card_folder" => Cmd::CardFolder(text("id")?),
+            "card_undo" => Cmd::CardUndo(text("id")?),
+            "card_shots" => Cmd::CardShots(text("id")?),
             "open_droppoint" => Cmd::OpenDropPoint,
             "metrics" => Cmd::Metrics,
             "usage" => Cmd::Usage,
@@ -158,6 +166,17 @@ pub fn apply(s: &mut MainState, cmd: Cmd) {
             Some(CardId::Session(name)) => s.send_command(&name, "go"),
             None => {}
         },
+        Cmd::CardUndo(id) => {
+            if let Some(id) = job_id(&id) {
+                s.undo_job(id);
+            }
+        }
+        Cmd::CardShots(id) => {
+            let folder = job_id(&id).and_then(|id| s.finished.iter().find(|j| j.id == id)).and_then(|j| j.proof["shots"].as_str());
+            if let Some(folder) = folder {
+                platform::open_folder(std::path::Path::new(folder));
+            }
+        }
         Cmd::CardFolder(id) => {
             // the page names a card, never a path
             let folder = cards(s, unix_now()).as_array().and_then(|all| all.iter().find(|c| c["id"] == id.as_str())).and_then(|c| c["folder"].as_str().map(PathBuf::from));
@@ -360,7 +379,7 @@ pub fn cards(s: &MainState, now: u64) -> Value {
             rank(j.state, needs.is_some()),
             json!({
                 "id": format!("job:{}", j.id), "name": j.room_name, "folder": folder_of(&j.room_name), "foreman": "", "task": j.goal, "doing": j.goal,
-                "state": j.state, "since": j.started, "ended": j.ended, "needs": needs, "go": true, "clear": true, "result": j.summary, "log": log(&j.log),
+                "state": j.state, "since": j.started, "ended": j.ended, "needs": needs, "go": true, "clear": true, "result": j.summary, "proof": j.proof, "log": log(&j.log),
             }),
         ));
     }

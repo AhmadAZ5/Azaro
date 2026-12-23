@@ -92,9 +92,10 @@ dependencies = [
 
 [[package]]
 name = "azaro-zwake-main"
-version = "0.15.1"
+version = "0.16.0"
 dependencies = [
  "azaro-zwake",
+ "serde",
  "serde_json",
  "tao",
  "windows-sys 0.61.2",

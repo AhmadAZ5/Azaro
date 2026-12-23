@@ -133,7 +133,7 @@ $('box').addEventListener('submit', (e) => { e.preventDefault(); const text = sa
 $('box').addEventListener('mousedown', (e) => { if (e.target === $('box') || e.target.id === 'hint') { e.preventDefault(); say.focus(); } });
 say.addEventListener('input', sizeBox);
 /* typing / lists the commands */
-const COMMANDS = [['/model', '[room agent model] who works where'], ['/add', 'room name [model]'], ['/remove', 'room agent'], ['/mute', 'room agent, again to undo'], ['/promote', 'room agent, the right hand'], ['/save', 'room, keep a copy'], ['/undo', 'room, back to the last copy'], ['/limiter', '[1 to 100 or off] your daily limit'], ['/limits', 'what is left'], ['/task', 'what to do'], ['/remind', '[date] time, then what'], ['/cal', 'open the calendar'], ['/metrics', 'cost, tokens, time and builds'], ['/usage', 'memory, CPU, disks and apps'], ['/room', 'name folder'], ['/open', 'room, in Zwake Code'], ['/check', 'folder and question, agents read and report'], ['/timer', 'minutes, a focus timer'], ['/sync', 'read your calendars again'], ['/drop', 'path, save a file'], ['/copy', 'the last answer'], ['/settings', 'colours and calendars'], ['/stop', 'stop the answer'], ['/clear', 'empty this chat'], ['/help', 'list these']];
+const COMMANDS = [['/model', '[room agent model] who works where'], ['/add', 'room name [model]'], ['/remove', 'room agent'], ['/mute', 'room agent, again to undo'], ['/promote', 'room agent, the right hand'], ['/save', 'room, keep a copy'], ['/undo', 'room, back to the last copy'], ['/limiter', '[1 to 100 or off] your daily limit'], ['/limits', 'what is left'], ['/night', '[room what to do] queue it for the night'], ['/task', 'what to do'], ['/remind', '[date] time, then what'], ['/cal', 'open the calendar'], ['/metrics', 'cost, tokens, time and builds'], ['/usage', 'memory, CPU, disks and apps'], ['/room', 'name folder'], ['/open', 'room, in Zwake Code'], ['/check', 'folder and question, agents read and report'], ['/timer', 'minutes, a focus timer'], ['/sync', 'read your calendars again'], ['/drop', 'path, save a file'], ['/copy', 'the last answer'], ['/settings', 'colours and calendars'], ['/stop', 'stop the answer'], ['/clear', 'empty this chat'], ['/help', 'list these']];
 let chosen = 0;
 const offered = () => (/^\/\S*$/.test(say.value) ? COMMANDS.filter(([c]) => c.startsWith(say.value.toLowerCase())) : []);
 function showSlash() {
@@ -212,17 +212,33 @@ function cardButtons(c) {
     c.go && b('Go', 'card_go'), c.open && b('Open', 'card_open'), c.clear && b('Remove', 'card_clear'), c.stop && b('Stop', 'card_stop'),
   ];
 }
+/* what a finished job can show for itself. Undo takes two clicks */
+function proofBox(c) {
+  const p = c.proof;
+  const bits = [p.count ? many(p.count, 'file') : 'no files changed', p.turns && many(p.turns, 'turn'), p.tokens && `${p.tokens.toLocaleString('en-GB')} tokens`, p.cost != null && `$${p.cost.toFixed(2)}`].filter(Boolean);
+  const undo = el('button', { class: 'quiet', onclick: () => {
+    if (undo.sure) return tell('card_undo', { id: c.id });
+    undo.sure = true;
+    undo.textContent = `Click again to put ${many(p.count, 'file')} back`;
+  } }, 'Undo');
+  return el('div', { class: 'proof' },
+    el('p', null, el('b', { class: `verdict ${p.verdict === 'PASS' ? 'pass' : p.verdict === 'STOPPED' ? 'off' : 'fail'}` }, p.verdict), ` ${bits.join(', ')}`),
+    el('p', { class: 'say' }, `You asked: ${p.asked.split('\n')[0]}`),
+    p.count > 0 && el('details', null, el('summary', null, 'What changed'), el('ul', null, ...p.files.map(([how, file]) => el('li', null, `${how}  ${file}`)), p.count > p.files.length && el('li', null, `and ${p.count - p.files.length} more`))),
+    el('div', { class: 'btns' }, p.shots && el('button', { class: 'quiet', onclick: () => tell('card_shots', { id: c.id }) }, 'Screenshots'), p.undo && undo, p.undone && el('em', null, 'Undone'), p.no_undo && el('em', null, `No undo: ${p.no_undo}`)));
+}
 /* the same jobs inside the chat: running ones, and ended ones until removed or half an hour old */
 function showLive() {
   const list = S.cards.filter((c) => c.id.startsWith('job:') && (!c.ended || now() - c.ended < 1800));
-  sync($('livejobs'), list.map((c) => ({ ...c, key: c.id })), (c) => el('div', { class: 'job' },
+  sync($('livejobs'), list.map((c) => ({ ...c, key: c.id })), (c) => el('div', { class: `job${c.proof ? ' proved' : ''}` },
     el('span', { class: `mark ${c.needs ? 'need' : c.state}` }),
     el('p', null, el('b', null, `${c.name}: `), c.ended ? `${STATE[c.state]}. ${c.task.split('\n')[0]}` : `${c.doing}. ${c.task.split('\n')[0]}`),
     !c.ended && cardTime(c),
     el('button', { class: 'quiet', onclick: () => tell('card_folder', { id: c.id }) }, 'Open folder'),
     el('button', { class: 'quiet', onclick: () => panel('card', c.id) }, c.ended ? 'Result' : 'Steps'),
     c.stop && el('button', { class: 'quiet', onclick: () => tell('card_stop', { id: c.id }) }, 'Stop'),
-    c.clear && el('button', { class: 'quiet', onclick: () => tell('card_clear', { id: c.id }) }, 'Remove')));
+    c.clear && el('button', { class: 'quiet', onclick: () => tell('card_clear', { id: c.id }) }, 'Remove'),
+    c.proof && proofBox(c)));
 }
 function showCards() {
   showLive();
@@ -397,6 +413,7 @@ const PANELS = {
       ...(c.note ? [el('p', { class: 'say' }, c.note)] : []),
       el('div', { class: 'btns' }, ...cardButtons(c).filter(Boolean)),
       el('h3', null, 'About'), el('dl', { class: 'facts' }, ...facts.flatMap(([k, v]) => [el('dt', null, k), el('dd', null, v)]), el('dt', null, c.ended ? 'Ended' : c.since ? 'Working for' : 'Last heard'), el('dd', null, cardTime(c) || 'never')),
+      ...(c.proof ? section('Proof', proofBox(c)) : []),
       ...(c.result ? section('Result', el('p', { class: 'result' }, c.result)) : []),
       ...(c.log && c.log.length ? section('What happened', el('ol', { class: 'story' }, ...c.log.map(([at, what]) => el('li', null, el('time', null, new Date(at * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })), el('span', null, what))))) : []));
     moveTime();
