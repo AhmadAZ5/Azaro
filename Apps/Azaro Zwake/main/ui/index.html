@@ -13,6 +13,7 @@
   <button class="nav" data-view="chat">Chat<i id="n-chat"></i></button>
   <button class="nav" data-view="ops">Operations<i id="n-ops"></i></button>
   <button class="nav" data-view="calendar">Calendar</button>
+  <button class="nav" data-view="metrics">Metrics</button>
   <div class="gap"></div>
   <button class="nav" data-panel="today">Today<i id="n-today"></i></button>
   <button class="nav" data-panel="tasks">Tasks<i id="n-tasks"></i></button>
@@ -67,6 +68,11 @@
       <p>Tell Zwake what you want done. When you say yes to its plan, the session shows up here and you can watch it, stop it or open it.</p>
       <button class="go" data-view="chat">Go to chat</button>
     </div>
+  </section>
+
+  <section id="metrics" aria-label="Metrics" hidden>
+    <header><h1>Metrics</h1><div id="m-period" role="group" aria-label="Period"></div><button class="go" id="m-export">Save as HTML</button></header>
+    <div id="m-body"></div>
   </section>
 
   <section id="calendar" aria-label="Calendar" hidden>

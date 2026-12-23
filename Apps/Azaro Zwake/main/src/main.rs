@@ -3,6 +3,7 @@
 
 mod board;
 mod commands;
+mod stats;
 mod page;
 mod platform;
 mod speak;

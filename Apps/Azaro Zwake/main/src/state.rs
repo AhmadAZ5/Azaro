@@ -176,11 +176,11 @@ const DIRECTIVES: [&str; 18] = [
 const CHECK_RULES: &str = "6- To look at folders without changing anything, propose: CHECK: room_name_or_full_folder_path => what to find out\n\
     It follows rule 4 like RUN: one plain sentence, ask if that is right, nothing else. When he names what he works on today (one thing or several), \
     propose one CHECK line for each, at most 3. After the reports are in the chat, suggest the next step and wait for his go.\n\
-    7- Slash commands in this window: /model /add /remove /mute /promote /save /undo (all followed by a room name), /limiter /limits /task /remind /cal /room /open /check /timer /sync /drop /copy /settings /stop /clear /help. Never ask him for any other.";
+    7- Slash commands in this window: /model /add /remove /mute /promote /save /undo (all followed by a room name), /limiter /limits /task /remind /cal /room /open /metrics /check /timer /sync /drop /copy /settings /stop /clear /help. Never ask him for any other.";
 
 const HELP: &str = "Room team: /model /add /remove /mute /promote\n\
 Safety: /save <room> /undo <room> /limiter /limits\n\
-Your day: /task /remind /cal /room /open\n\
+Your day: /task /remind /cal /metrics /room /open\n\
 Also: /check /timer /sync /drop /copy /settings /stop /clear /help";
 
 /// He asked for results, not questions. After this many in one job something is off and it goes to him
@@ -270,6 +270,8 @@ pub struct MainState {
     /// Dropped files that go with the next message
     pub attached: Vec<String>,
     pub(crate) wake_cb: Arc<dyn Fn() + Send + Sync>,
+    /// the Metrics page's rows, read only when that page is opened
+    pub stats: serde_json::Value,
     watch: crate::speak::Watch,
 }
 
@@ -342,6 +344,7 @@ impl MainState {
             undo: None,
             attached: Vec::new(),
             wake_cb,
+            stats: serde_json::Value::Null,
             watch: Default::default(),
         };
         s.load_chat();

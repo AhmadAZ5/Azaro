@@ -122,7 +122,7 @@ $('box').addEventListener('submit', (e) => { e.preventDefault(); const text = sa
 $('box').addEventListener('mousedown', (e) => { if (e.target === $('box') || e.target.id === 'hint') { e.preventDefault(); say.focus(); } });
 say.addEventListener('input', sizeBox);
 /* typing / lists the commands */
-const COMMANDS = [['/model', '[room agent model] who works where'], ['/add', 'room name [model]'], ['/remove', 'room agent'], ['/mute', 'room agent, again to undo'], ['/promote', 'room agent, the right hand'], ['/save', 'room, keep a copy'], ['/undo', 'room, back to the last copy'], ['/limiter', '[1 to 100 or off] your daily limit'], ['/limits', 'what is left'], ['/task', 'what to do'], ['/remind', '[date] time, then what'], ['/cal', 'open the calendar'], ['/room', 'name folder'], ['/open', 'room, in Zwake Code'], ['/check', 'folder and question, agents read and report'], ['/timer', 'minutes, a focus timer'], ['/sync', 'read your calendars again'], ['/drop', 'path, save a file'], ['/copy', 'the last answer'], ['/settings', 'colours and calendars'], ['/stop', 'stop the answer'], ['/clear', 'empty this chat'], ['/help', 'list these']];
+const COMMANDS = [['/model', '[room agent model] who works where'], ['/add', 'room name [model]'], ['/remove', 'room agent'], ['/mute', 'room agent, again to undo'], ['/promote', 'room agent, the right hand'], ['/save', 'room, keep a copy'], ['/undo', 'room, back to the last copy'], ['/limiter', '[1 to 100 or off] your daily limit'], ['/limits', 'what is left'], ['/task', 'what to do'], ['/remind', '[date] time, then what'], ['/cal', 'open the calendar'], ['/metrics', 'cost, tokens, time and builds'], ['/room', 'name folder'], ['/open', 'room, in Zwake Code'], ['/check', 'folder and question, agents read and report'], ['/timer', 'minutes, a focus timer'], ['/sync', 'read your calendars again'], ['/drop', 'path, save a file'], ['/copy', 'the last answer'], ['/settings', 'colours and calendars'], ['/stop', 'stop the answer'], ['/clear', 'empty this chat'], ['/help', 'list these']];
 let chosen = 0;
 const offered = () => (/^\/\S*$/.test(say.value) ? COMMANDS.filter(([c]) => c.startsWith(say.value.toLowerCase())) : []);
 function showSlash() {
@@ -151,6 +151,7 @@ $('box').addEventListener('submit', () => { $('slash').hidden = true; });
 // these three are about this window only, so Rust never sees them
 const HERE = {
   '/cal': () => view('calendar'),
+  '/metrics': () => view('metrics'),
   '/settings': () => panel('settings'),
   '/copy': () => { const last = [...document.querySelectorAll('#new .m.zwake')].pop(); if (last) navigator.clipboard.writeText(last.textContent).then(() => toast('Copied')); },
 };
@@ -420,6 +421,8 @@ function view(name) {
   $('ops').hidden = name !== 'ops';
   $('calendar').hidden = name !== 'calendar';
   if (name === 'calendar') showCalendar();
+  $('metrics').hidden = name !== 'metrics';
+  if (name === 'metrics') { tell('metrics'); showMetrics(); }
   if (open && open.name === 'card' && name === 'chat') panel(null);
   if (name === 'chat') { sizeBox(); say.focus(); }
   marks();
@@ -437,7 +440,7 @@ addEventListener('keydown', (e) => {
   if (!$('intro').hidden) { e.preventDefault(); return endIntro(); }
   if ($('welcome').open) return undefined;
   const key = { F1: 'today', F2: 'tasks', F3: 'study', F4: 'projects' }[e.key];
-  if (key) { e.preventDefault(); panel(key); } else if (e.ctrlKey && (e.key === '1' || e.key === '2' || e.key === '3')) { e.preventDefault(); view(['chat', 'ops', 'calendar'][e.key - 1]); } else if (e.key === 'Escape') { if (open) panel(null); else if (S.turn) tell('stop'); }
+  if (key) { e.preventDefault(); panel(key); } else if (e.ctrlKey && (e.key >= '1' && e.key <= '4')) { e.preventDefault(); view(['chat', 'ops', 'calendar', 'metrics'][e.key - 1]); } else if (e.key === 'Escape') { if (open) panel(null); else if (S.turn) tell('stop'); }
   return undefined;
 });
 
@@ -711,6 +714,41 @@ $('cal-grid').addEventListener('keydown', (e) => {
 const deskShown = show.desk;
 show.desk = () => { deskShown(); showCalendar(); };
 let started = false;
+/* the metrics page: rows of [day, room, model, turns, tokens, cost, seconds, passed, failed, uncounted] */
+const PERIODS = [['Today', 1], ['7 days', 7], ['All time', 0]];
+let period = 7;
+const short = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : `${Math.round(n)}`);
+const money = (n) => `$${n.toFixed(2)}`;
+const hours = (s) => (s >= 3600 ? `${(s / 3600).toFixed(1)} h` : `${Math.round(s / 60)} min`);
+function showMetrics() {
+  if ($('metrics').hidden) return;
+  const { today = '', rows = [] } = S.stats || {};
+  const from = period && today ? new Date(Date.parse(today) - (period - 1) * 864e5).toISOString().slice(0, 10) : '';
+  const picked = rows.filter((r) => r[0] >= from);
+  const sum = (list, i) => list.reduce((n, r) => n + r[i], 0);
+  const bars = (title, key, value, format, byName) => {
+    const totals = new Map();
+    picked.forEach((r) => { const k = r[key]; if (k) totals.set(k, (totals.get(k) || 0) + r[value]); });
+    const list = [...totals].filter(([, n]) => n > 0).sort(byName ? (a, b) => (a[0] < b[0] ? -1 : 1) : (a, b) => b[1] - a[1]).slice(byName ? -14 : -100);
+    const top = Math.max(1e-9, ...list.map(([, n]) => n));
+    return list.length ? [el('h2', {}, title), ...list.map(([name, n]) => {
+      const bar = el('i');
+      bar.style.width = `${Math.max(1, (100 * n) / top)}%`;
+      return el('div', { class: 'row', title: `${name}: ${format(n)}` }, el('span', {}, name), el('div', {}, bar), el('em', {}, format(n)));
+    })] : [];
+  };
+  const tile = (value, label) => el('div', { class: 'tile' }, el('b', {}, value), el('span', {}, label));
+  const passed = sum(picked, 7); const failed = sum(picked, 8); const uncounted = sum(picked, 9);
+  $('m-period').replaceChildren(...PERIODS.map(([label, days]) => el('button', { class: days === period ? 'on' : 'quiet', 'aria-pressed': String(days === period), onclick: () => { period = days; showMetrics(); } }, label)));
+  $('m-body').replaceChildren(...(picked.length ? [
+    el('div', { class: 'tiles' }, tile(money(sum(picked, 5)), 'at API prices, not a bill'), tile(short(sum(picked, 4)), 'tokens'), tile(`${sum(picked, 3)}`, 'agent turns'), tile(hours(sum(picked, 6)), 'agents working'), tile(`${passed} of ${passed + failed}`, 'builds passed')),
+    ...bars('Tokens per day', 0, 4, short, true), ...bars('Cost per day', 0, 5, money, true), ...bars('Cost per room', 1, 5, money), ...bars('Tokens per room', 1, 4, short), ...bars('Cost per model', 2, 5, money), ...bars('Tokens per model', 2, 4, short),
+    el('p', { class: 'note' }, uncounted ? `${uncounted} turns reported no token count. Chat with Zwake itself is not counted here.` : 'Chat with Zwake itself is not counted here.'),
+  ] : [el('p', { class: 'note' }, 'Nothing recorded in this period. Numbers appear once a room has worked.')]));
+}
+show.stats = showMetrics;
+$('m-export').onclick = () => tell('export_metrics', { html: new XMLSerializer().serializeToString($('m-body')) });
+
 window.zwake = {
   receive(parts) {
     Object.assign(S, parts);

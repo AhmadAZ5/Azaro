@@ -290,3 +290,16 @@ button:disabled { cursor: inherit; }
 #slash button.on, #slash button:hover { background: var(--surface); border-left-color: var(--accent); }
 #slash b { min-width: 68px; color: var(--accent); }
 #slash span { color: var(--muted); }
+
+/* metrics: one colour, the bar length is the number */
+#metrics { flex: 1; min-height: 0; overflow-y: auto; padding: 44px 40px; }
+#metrics header { display: flex; align-items: center; gap: 16px; margin-bottom: 20px; } #metrics header h1 { margin-right: auto; }
+#m-period button { padding: 4px 12px; color: var(--muted); } #m-period button.on { background: var(--raised); color: var(--fg); }
+#m-body { max-width: 860px; } #m-body h2 { font-size: 15px; margin: 28px 0 8px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 2px; }
+.tile { background: var(--surface); padding: 14px; } .tile b { display: block; font-size: 26px; font-weight: 600; } .tile span, #m-body .note { color: var(--muted); }
+#m-body .row { display: grid; grid-template-columns: 200px 1fr 90px; gap: 12px; align-items: center; margin: 4px 0; }
+#m-body .row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#m-body .row i { display: block; height: 10px; background: var(--accent); border-radius: 0 4px 4px 0; }
+#m-body .row em { font-style: normal; text-align: right; font-variant-numeric: tabular-nums; }
+#m-body .note { margin-top: 24px; }

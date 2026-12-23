@@ -1,4 +1,5 @@
 // The border between the page and Rust: which commands the page may send, and what data it gets back.
+use crate::stats;
 use crate::board::Card;
 use crate::platform;
 use crate::state::{List, MainState, MsgRole, PendingGate, QUIET_SECS, readable, unix_now};
@@ -7,7 +8,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// One line about this version, on the start screen (CLAUDE.md rule 8)
-pub const NEWS: &str = "23 commands behind /: room teams, save and undo, limits, tasks and reminders.";
+pub const NEWS: &str = "Metrics page: cost, tokens, time and builds for every room, and save it as HTML.";
 
 /// Longer than any real message, short enough that a broken page can't fill the memory
 const MAX_COMMAND: usize = 4_000_000;
@@ -37,6 +38,8 @@ pub enum Cmd {
     CardOpen(String),
     CardClear(String),
     OpenDropPoint,
+    Metrics,
+    ExportMetrics(String),
     WelcomeDone,
     Quit,
     /// Only the hidden self check sends this, the window ignores it otherwise
@@ -85,6 +88,8 @@ impl Cmd {
             "card_open" => Cmd::CardOpen(text("id")?),
             "card_clear" => Cmd::CardClear(text("id")?),
             "open_droppoint" => Cmd::OpenDropPoint,
+            "metrics" => Cmd::Metrics,
+            "export_metrics" => Cmd::ExportMetrics(text("html")?),
             "welcome_done" => Cmd::WelcomeDone,
             "quit" => Cmd::Quit,
             "check" => Cmd::Check(v["result"].clone()),
@@ -147,6 +152,14 @@ pub fn apply(s: &mut MainState, cmd: Cmd) {
             Some(CardId::Session(name)) => s.clear_card(&name),
             None => {}
         },
+        Cmd::Metrics => s.stats = stats::gather(s),
+        Cmd::ExportMetrics(body) => match stats::export(&s.data_dir, &body) {
+            Ok(file) => {
+                s.status_line = format!("Saved {}", file.display());
+                platform::open_folder(file.parent().unwrap_or(&s.data_dir));
+            }
+            Err(why) => s.status_line = format!("Could not save the page: {why}"),
+        },
         Cmd::OpenDropPoint => platform::open_folder(&s.workspace.join("DropPoint")),
         Cmd::WelcomeDone => s.finish_welcome(),
     }
@@ -196,6 +209,7 @@ pub fn sections(s: &MainState) -> Vec<(&'static str, Value)> {
     vec![
         ("about", json!({"version": env!("CARGO_PKG_VERSION"), "news": NEWS, "welcome": s.welcome})),
         ("theme", theme_json(s)),
+        ("stats", s.stats.clone()),
         ("chat", s.chat.iter().map(message).collect()),
         ("turn", turn(s)),
         ("asks", asks(s)),
