@@ -182,7 +182,7 @@ pub fn sunrise(area: Rect, buffer: &mut Buffer, rise: f32, time: f32) {
 }
 
 pub const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
-pub const NEWS: &str = "reading folders no longer asks for permission";
+pub const NEWS: &str = "teams keep deliverables in FINAL and working files in .zwake";
 
 /// Keyed on both the version and line so either a bump or a rewording shows once
 pub fn seen_key() -> String {

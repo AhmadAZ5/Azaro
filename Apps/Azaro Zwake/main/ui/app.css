@@ -318,3 +318,9 @@ button:disabled { cursor: inherit; }
 .app { display: grid; grid-template-columns: 1fr 90px 70px 230px; gap: 12px; align-items: center; padding: 3px 0; border-bottom: 1px solid var(--line); }
 .app > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .app em { text-align: right; } .app button { justify-self: end; }
 .app.head { color: var(--muted); } .app .sure { background: var(--bad); color: var(--bg); }
+
+/* jobs shown inside the chat */
+#livejobs { max-height: 26vh; overflow-y: auto; }
+.job { display: flex; align-items: center; gap: 10px; background: var(--surface); padding: 8px 12px; margin-bottom: 2px; }
+.job p { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job time { color: var(--muted); } .job button { flex: none; padding: 2px 8px; }

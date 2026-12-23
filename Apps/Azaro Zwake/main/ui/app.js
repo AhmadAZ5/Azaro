@@ -173,7 +173,7 @@ function showAsks() {
       yes = button('Yes, start', 'go', () => tell('plan', { yes: true }));
       no = button('No', 'quiet', () => tell('plan', { yes: false }));
     } else if (a.kind === 'allow') {
-      line = [`${a.room}: ${a.who} wants to use ${a.what}`, el('code', null, a.details)];
+      line = [`${a.room === a.who ? '' : `${a.room}: `}${a.who} wants to use ${a.what}`, el('code', null, a.details)];
       yes = button('Allow', 'go', () => tell('gate', { id: a.id, yes: true }));
       no = button('Deny', 'quiet', () => tell('gate', { id: a.id, yes: false }));
     } else {
@@ -201,7 +201,20 @@ function cardButtons(c) {
     c.go && b('Go', 'card_go'), c.open && b('Open', 'card_open'), c.clear && b('Remove', 'card_clear'), c.stop && b('Stop', 'card_stop'),
   ];
 }
+/* the same jobs inside the chat: running ones, and ended ones until removed or half an hour old */
+function showLive() {
+  const list = S.cards.filter((c) => c.id.startsWith('job:') && (!c.ended || now() - c.ended < 1800));
+  sync($('livejobs'), list.map((c) => ({ ...c, key: c.id })), (c) => el('div', { class: 'job' },
+    el('span', { class: `mark ${c.needs ? 'need' : c.state}` }),
+    el('p', null, el('b', null, `${c.name}: `), c.ended ? `${STATE[c.state]}. ${c.task.split('\n')[0]}` : `${c.doing}. ${c.task.split('\n')[0]}`),
+    !c.ended && cardTime(c),
+    el('button', { class: 'quiet', onclick: () => tell('card_folder', { id: c.id }) }, 'Open folder'),
+    el('button', { class: 'quiet', onclick: () => panel('card', c.id) }, c.ended ? 'Result' : 'Steps'),
+    c.stop && el('button', { class: 'quiet', onclick: () => tell('card_stop', { id: c.id }) }, 'Stop'),
+    c.clear && el('button', { class: 'quiet', onclick: () => tell('card_clear', { id: c.id }) }, 'Remove')));
+}
 function showCards() {
+  showLive();
   sync($('cards'), S.cards.map((c) => ({ ...c, key: c.id })), (c) => el('article', { class: 'card' },
     el('div', { class: 'top' },
       el('span', { class: `mark ${c.needs ? 'need' : c.state}` }),

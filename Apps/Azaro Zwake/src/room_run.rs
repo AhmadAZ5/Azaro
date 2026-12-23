@@ -244,6 +244,7 @@ fn room_briefing(member: &Member, team: &[Member], store: &Store) -> String {
         "You are {me}, working in Azaro Zwake. This is the global chat, other AIs read it too.\n{crown}{AUTOPILOT}{MEMORY_HOWTO}The team: {}.\n\
          Eng.Awni uses slash commands (/plan, /save, /undo, /setup, /fullsecurity, /model name model, /pick free|haiku|sonnet|opus|team, /help); do not run them yourself. They are Zwake's own commands, never Claude Code commands, and Zwake is a multi AI chat, not a Claude Code wrapper.\n\
          Read AGENTS.md first if present. Never open or change another AI's folder inside .zwake.\n\
+         {HOUSE_RULE}\n\
          Run and show things with Azaro apps (Azaro Terminal and the others), never open a cmd or PowerShell window. \
          When an Azaro app lacks something you need, add one line to {}\\<app>\\docs\\Missing features.md.\n\n{}",
         roster.join(", "),
@@ -251,6 +252,24 @@ fn room_briefing(member: &Member, team: &[Member], store: &Store) -> String {
         store.briefing()
     );
     crate::chat::trim_at_boundary(&full, crate::store::system_cap(&store.data))
+}
+
+/// Eng.Awni's folders hold only what should be there
+const HOUSE_RULE: &str = "Keep his folders clean: deliverables (reports, notebooks) go in the project's FINAL folder when it has one. \
+    Every script, draft, figure source and working file you need goes in .zwake/work inside that project. Leave nothing else behind.";
+
+/// New or edited files of a project with a FINAL folder that are neither there nor in .zwake
+fn strays(room: &std::path::Path, changed: &[String]) -> Vec<String> {
+    changed
+        .iter()
+        .filter_map(|line| line.strip_suffix(" (added)"))
+        .filter(|file| {
+            let file = std::path::Path::new(file);
+            let inside = file.components().any(|c| c.as_os_str().eq_ignore_ascii_case("FINAL") || c.as_os_str() == ".zwake");
+            !inside && file.ancestors().skip(1).any(|folder| room.join(folder).join("FINAL").is_dir())
+        })
+        .map(String::from)
+        .collect()
 }
 
 fn changed_files(room_path: &std::path::Path, save_name: Option<&str>) -> Vec<String> {
@@ -577,7 +596,14 @@ where
             cfg.goal
         );
         let (confirmed, summary) = match run_member_turn(&mut team, &head, "head_check:global", head_prompt) {
-            Ok(head_reply) => parse_head_verdict(&head_reply),
+            Ok(head_reply) => {
+                let (confirmed, mut summary) = parse_head_verdict(&head_reply);
+                let left = strays(&cfg.room_path, &changed);
+                if !left.is_empty() {
+                    summary.push_str(&format!("\nAdded outside FINAL and .zwake: {}", left.join(", ")));
+                }
+                (confirmed, summary)
+            }
             Err((why, stopped)) => return cfg.send(RoomEvent::Finished { confirmed: false, summary: why, stopped }),
         };
         if !confirmed {
@@ -633,6 +659,14 @@ mod tests {
     use crate::store::tests::scratch;
     use std::fs;
     use std::sync::mpsc::Receiver;
+
+    #[test]
+    fn files_left_outside_final_are_listed() {
+        let room = scratch();
+        fs::create_dir_all(room.join("Mining/FINAL")).unwrap();
+        let changed = ["Mining/AB/build.py (added)", "Mining/FINAL/report.docx (added)", "Mining/.zwake/work/x.py (added)", "Mining/AB/spec.md (edited)", "app/src/a.rs (added)"].map(String::from);
+        assert_eq!(strays(&room, &changed), ["Mining/AB/build.py"]);
+    }
 
     #[test]
     fn room_briefing_carries_zwake_md_and_still_points_to_agents_md() {

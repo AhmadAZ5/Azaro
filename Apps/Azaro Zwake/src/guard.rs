@@ -41,7 +41,7 @@ pub fn loosens(input: &Value) -> bool {
 }
 
 /// True when every part of a command line is a known reader, with nothing that writes or runs something else
-fn only_reads(command: &str) -> bool {
+pub fn only_reads(command: &str) -> bool {
     const READERS: [&str; 21] = ["cd", "ls", "dir", "cat", "head", "tail", "grep", "rg", "find", "wc", "pwd", "echo", "sort", "uniq", "file", "stat", "tree", "which", "get-childitem", "get-content", "type"];
     let text = command.to_lowercase().replace("2>/dev/null", " ").replace("2>$null", " ").replace("2>&1", " ");
     // secrets still ask, and so does anything run inside another command

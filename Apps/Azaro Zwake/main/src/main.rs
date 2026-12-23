@@ -2,7 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod board;
+mod actions;
 mod commands;
+mod limits;
 mod stats;
 mod usage;
 mod page;

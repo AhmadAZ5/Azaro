@@ -74,6 +74,16 @@ impl Sampler {
     }
 }
 
+/// Names of the running apps he may close
+pub fn running() -> Vec<String> {
+    let all = os::processes();
+    let mine = ours(&all);
+    let mut names: Vec<String> = all.into_iter().filter(|p| !mine.contains(&p.pid) && !protected(&p.name)).map(|p| p.name).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// Closes every process of one app, what he sees is what he gets told
 pub fn end(name: &str) -> String {
     if protected(name) {
@@ -230,7 +240,7 @@ mod tests {
         let name = format!("zwake-end-test-{}.exe", std::process::id());
         let copy = std::env::temp_dir().join(&name);
         std::fs::copy(std::path::Path::new(&std::env::var("SystemRoot").unwrap()).join("System32/ping.exe"), &copy).unwrap();
-        let mut child = std::process::Command::new(&copy).args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let mut child = azaro_zwake::link::new_hidden(&copy).args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));
         let seen = sampler.sample();
         assert!(seen["cpu"].is_array() && seen["memory"][1].as_u64() > Some(0) && !seen["disks"].as_array().unwrap().is_empty());

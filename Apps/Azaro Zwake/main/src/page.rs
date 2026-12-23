@@ -1,5 +1,6 @@
 // The border between the page and Rust: which commands the page may send, and what data it gets back.
 use crate::stats;
+use std::path::PathBuf;
 use crate::usage;
 use crate::board::Card;
 use crate::platform;
@@ -9,7 +10,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// One line about this version, on the start screen (CLAUDE.md rule 8)
-pub const NEWS: &str = "Usage page: memory, CPU and disks of your laptop as pies, Details lists the apps and can close one.";
+pub const NEWS: &str = "I do small jobs myself now, open and close things on your laptop, and show each job live in this chat.";
 
 /// Longer than any real message, short enough that a broken page can't fill the memory
 const MAX_COMMAND: usize = 4_000_000;
@@ -38,6 +39,7 @@ pub enum Cmd {
     CardGo(String),
     CardOpen(String),
     CardClear(String),
+    CardFolder(String),
     OpenDropPoint,
     Metrics,
     ExportMetrics(String),
@@ -90,6 +92,7 @@ impl Cmd {
             "card_go" => Cmd::CardGo(text("id")?),
             "card_open" => Cmd::CardOpen(text("id")?),
             "card_clear" => Cmd::CardClear(text("id")?),
+            "card_folder" => Cmd::CardFolder(text("id")?),
             "open_droppoint" => Cmd::OpenDropPoint,
             "metrics" => Cmd::Metrics,
             "usage" => Cmd::Usage,
@@ -145,6 +148,13 @@ pub fn apply(s: &mut MainState, cmd: Cmd) {
             Some(CardId::Session(name)) => s.send_command(&name, "go"),
             None => {}
         },
+        Cmd::CardFolder(id) => {
+            // the page names a card, never a path
+            let folder = cards(s, unix_now()).as_array().and_then(|all| all.iter().find(|c| c["id"] == id.as_str())).and_then(|c| c["folder"].as_str().map(PathBuf::from));
+            if let Some(folder) = folder {
+                platform::open_folder(&folder);
+            }
+        }
         Cmd::CardOpen(id) => {
             if let Some(CardId::Session(name)) = card_id(s, &id)
                 && let Some(folder) = s.cards.iter().find(|c| c.name == name).map(|c| c.folder.clone())

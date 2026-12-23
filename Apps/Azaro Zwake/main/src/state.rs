@@ -1,5 +1,6 @@
 // What Zwake Main knows and does, independent of the window so everything is unit-testable.
 
+use crate::limits::Meter;
 use crate::board::Card;
 use crate::platform;
 use azaro_zwake::desk::{self, CalEvent, Desk, PlanItem, ReminderItem, RoomItem, StudyItem, TaskItem, TaskState, Timer, WeekGoal};
@@ -15,7 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, channel, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -126,6 +127,8 @@ pub struct DeskTurn {
     pub cancel: Arc<AtomicBool>,
     pub draft: String,
     pub activity: String,
+    /// what he asked for, to hand to a team if it turns out big
+    pub asked: String,
 }
 
 pub enum AppMsg {
@@ -134,6 +137,10 @@ pub enum AppMsg {
     DeskTurnChunk(u64, String),
     DeskTurnTool(u64, String),
     DeskTurnDone { turn: u64, reply: Result<String, String> },
+    /// Zwake wants to change or run something during its own small job
+    DeskAsk { turn: u64, name: String, details: Vec<String>, reply: Sender<bool> },
+    /// the job hit a limit and was stopped: why, what it looked at and changed, what it had said
+    DeskTooBig { turn: u64, why: &'static str, steps: Vec<String>, files: Vec<String>, said: String },
     Dropped(Vec<(PathBuf, Result<PathBuf, String>)>),
     CalSynced(Result<Vec<CalEvent>, String>),
     Note(String),
@@ -187,6 +194,13 @@ Also: /check /timer /sync /drop /copy /settings /stop /clear /help";
 const AUTO_ANSWERS: u32 = 3;
 const AUTO_ANSWER: &str = "Zwake answering for Eng.Awni: take the option you recommend (the safest one if you recommend none) and carry on. \
     Never delete, submit, send, push to main, spend money or use saved keys or passwords. List every choice you made this way in your final report.";
+
+/// The job number of Zwake's own permission cards, no room job has it
+pub const DESK: u64 = u64::MAX;
+
+const DO_RULES: &str = "8- In this window rule 2 is different: do small jobs yourself (find, open, read, a change to one or two files, one short command). Use full paths. \
+    Every change or command asks him on a card, so just try it. Zwake stops you after 10 steps, 2 changed files or a minute on one command and offers the job to a team, \
+    so for anything clearly bigger go straight to RUN:. Start a message with what you did, not what you will do. To open a file for him run: explorer \"full path\"";
 
 /// Marks a proposed job that only reads
 const CHECK: &str = "check: ";
@@ -353,6 +367,7 @@ impl MainState {
             watch: Default::default(),
         };
         s.load_chat();
+        s.chat.retain(|m| !(m.role == MsgRole::You && (m.text == "Allowed" || m.text == "Denied")));
         s.refresh();
         if !offline && !s.desk.cal_urls.is_empty() {
             s.sync_calendars();
@@ -658,7 +673,7 @@ impl MainState {
             // any other message is a new talk, the old plan is dropped
             self.pending_runs.clear();
         }
-        if text.strip_prefix('/').is_some_and(|rest| self.handle_slash(rest)) {
+        if text.strip_prefix('/').is_some_and(|rest| self.handle_slash(rest)) || self.action(&text) {
             return;
         }
         self.send_to_desk(&text);
@@ -832,7 +847,6 @@ impl MainState {
         match self.gates.remove(pos).2 {
             PendingGate::Approval { reply, .. } => {
                 let _ = reply.send(answer.is_some());
-                self.push_chat(MsgRole::You, "You", if answer.is_some() { "Allowed" } else { "Denied" });
             }
             PendingGate::Product { reply, .. } => {
                 self.push_chat(MsgRole::You, "You", answer.as_deref().unwrap_or("Skipped"));
@@ -846,6 +860,7 @@ impl MainState {
         let Some(turn) = self.desk_turn.take() else { return };
         halt(&turn.stop, &turn.cancel);
         self.queued.clear();
+        self.gates.retain(|(_, j, _)| *j != DESK);
         let said = readable(&turn.draft, false);
         self.push_chat(MsgRole::Desk, ZWAKE, &said);
         self.push_chat(MsgRole::System, ZWAKE, "Stopped.");
@@ -923,10 +938,13 @@ impl MainState {
             .collect::<Vec<_>>()
             .join("\n");
         let full_prompt = if is_wake {
-            format!("<zwake>\n{brief}\n{CHECK_RULES}\n</zwake>\n\n{user_prompt}")
+            format!("<zwake>\n{brief}\n{CHECK_RULES}\n{DO_RULES}\n</zwake>\n\n{user_prompt}")
         } else {
-            format!("<zwake>\n{brief}\n{CHECK_RULES}\n</zwake>\n\nRecent conversation:\n{history}\n\nEng.Awni says: {user_prompt}")
+            format!("<zwake>\n{brief}\n{CHECK_RULES}\n{DO_RULES}\n</zwake>\n\nRecent conversation:\n{history}\n\nEng.Awni says: {user_prompt}")
         };
+        let free = user_prompt.to_lowercase().starts_with("you do it");
+        let team_wanted = user_prompt.to_lowercase().starts_with("team:");
+        let full_prompt = if team_wanted { format!("{full_prompt}\n\nHe wants a team for this one: do not do it yourself, propose it with RUN:") } else { full_prompt };
         let stop = Stopper::default();
         let cancel = Arc::new(AtomicBool::new(false));
         let turn = self.next_turn_id;
@@ -938,6 +956,7 @@ impl MainState {
             cancel: cancel.clone(),
             draft: String::new(),
             activity: String::new(),
+            asked: user_prompt.clone(),
         });
 
         if self.offline {
@@ -970,6 +989,7 @@ impl MainState {
                     stop: stop.clone(),
                     system: None,
                 };
+                let stopper = stop.clone();
                 let handle = thread::spawn(move || match kind {
                     Kind::Claude => claude::turn(job, &link),
                     Kind::Gemini => gemini::turn(job, &link),
@@ -977,7 +997,20 @@ impl MainState {
                 });
                 let mut reply = String::new();
                 let mut err_note = None;
-                while let Ok(Msg::From(_, ev)) = lrx.recv() {
+                let mut meter = Meter { free, ..Default::default() };
+                let too_big = loop {
+                    let ev = match lrx.recv_timeout(Duration::from_secs(1)) {
+                        Ok(Msg::From(_, ev)) => ev,
+                        Err(RecvTimeoutError::Timeout) => match meter.too_long() {
+                            Some(why) => break Some(why),
+                            None => continue,
+                        },
+                        Ok(_) => continue,
+                        Err(RecvTimeoutError::Disconnected) => break None,
+                    };
+                    if !matches!(ev, Event::Tool { .. } | Event::Ask { .. }) {
+                        meter.settled();
+                    }
                     match ev {
                         Event::Say(s) => {
                             if !reply.is_empty() && !reply.ends_with('\n') {
@@ -993,11 +1026,26 @@ impl MainState {
                             wake();
                         }
                         Event::Tool { label: t, .. } => {
+                            if let Some(why) = meter.step(&t) {
+                                break Some(why);
+                            }
                             let _ = tx.send(AppMsg::DeskTurnTool(turn, hq::short(&t)));
                             wake();
                         }
-                        Event::Ask { looks, reply: answer, .. } => {
-                            let _ = answer.send(looks);
+                        Event::Ask { name, input, looks, reply: answer } => {
+                            if !crate::limits::needs_him(&name, &input, looks) {
+                                let _ = answer.send(true);
+                                continue;
+                            }
+                            if let Some(why) = meter.change(&input) {
+                                let _ = answer.send(false);
+                                break Some(why);
+                            }
+                            let (ask, got) = channel();
+                            let _ = tx.send(AppMsg::DeskAsk { turn, name, details: crate::limits::details(&input), reply: ask });
+                            wake();
+                            let _ = answer.send(got.recv().unwrap_or(false));
+                            meter.answered();
                         }
                         Event::Limits(ls) if kind == Kind::Claude => {
                             if let (Some(data), Some(week)) = (&store_opt, ls.iter().find(|l| l.label == "week"))
@@ -1011,6 +1059,13 @@ impl MainState {
                         Event::Note(n) if n.starts_with("turn ended with an error") => err_note = Some(n),
                         _ => {}
                     }
+                };
+                if let Some(why) = too_big {
+                    stopper.stop();
+                    let _ = handle.join();
+                    let _ = tx.send(AppMsg::DeskTooBig { turn, why, steps: meter.steps, files: meter.files, said: reply });
+                    wake();
+                    return;
                 }
                 match handle.join() {
                     Ok(Ok(())) if err_note.is_none() && !reply.trim().is_empty() => {
@@ -1103,6 +1158,24 @@ impl MainState {
                         t.activity = tool;
                     }
                 }
+                AppMsg::DeskAsk { turn, name, details, reply } => {
+                    // a stopped turn's question is dropped, which answers it with no
+                    if self.desk_turn.as_ref().is_some_and(|t| t.id == turn) {
+                        self.ask_you(DESK, PendingGate::Approval { room: ZWAKE.into(), who: ZWAKE.into(), name, details, reply });
+                    }
+                }
+                AppMsg::DeskTooBig { turn, why, steps, files, said } => {
+                    if self.desk_turn.as_ref().is_none_or(|t| t.id != turn) {
+                        continue;
+                    }
+                    let asked = self.desk_turn.take().map(|t| t.asked).unwrap_or_default();
+                    self.gates.retain(|(_, j, _)| *j != DESK);
+                    self.hand_over(why, &asked, &steps, &files, &said);
+                    if !self.queued.is_empty() {
+                        let next = std::mem::take(&mut self.queued).join("\n\n");
+                        self.launch_desk_prompt(next, false);
+                    }
+                }
                 AppMsg::DeskTurnDone { turn, reply } => {
                     if self.desk_turn.as_ref().is_none_or(|t| t.id != turn) {
                         continue;
@@ -1175,6 +1248,31 @@ impl MainState {
         }
     }
 
+    /// A job too big for Zwake becomes a plan for the team whose folder it was in
+    fn hand_over(&mut self, why: &str, asked: &str, steps: &[String], files: &[String], said: &str) {
+        let low = |text: &str| text.to_lowercase().replace('\\', "/");
+        let touched: Vec<String> = steps.iter().chain(files).map(|s| low(s)).chain([low(asked)]).collect();
+        // the deepest room folder that holds what it was working on
+        let room = self
+            .desk
+            .rooms
+            .iter()
+            .filter(|r| Path::new(&r.path).is_dir() && touched.iter().any(|t| t.contains(&low(&r.path))))
+            .max_by_key(|r| r.path.len())
+            .map(|r| r.name.clone());
+        if !said.trim().is_empty() {
+            self.push_chat(MsgRole::Desk, ZWAKE, &readable(said, false));
+        }
+        let looked: Vec<String> = steps.iter().take(10).map(|s| hq::short(s)).collect();
+        match room {
+            Some(room) => {
+                self.push_chat(MsgRole::System, ZWAKE, &format!("I stopped: this needs {why}, so it is a team job. Say yes to give it to {room}"));
+                self.pending_runs = vec![(room, format!("{asked}\nZwake already did this much, do not repeat it: {}", looked.join("; ")))];
+            }
+            None => self.push_chat(MsgRole::System, ZWAKE, &format!("I stopped: this needs {why}. Tell me which room should take it, or start with \"you do it:\"")),
+        }
+    }
+
     fn handle_room_event(&mut self, id: u64, event: RoomEvent) {
         let Some(pos) = self.room_jobs.iter().position(|j| j.id == id) else { return };
         let room_name = self.room_jobs[pos].room_name.clone();
@@ -1244,7 +1342,7 @@ impl MainState {
         }
     }
 
-    fn ask_you(&mut self, job: u64, gate: PendingGate) {
+    pub(crate) fn ask_you(&mut self, job: u64, gate: PendingGate) {
         self.gates.push((self.next_gate_id, job, gate));
         self.next_gate_id += 1;
     }

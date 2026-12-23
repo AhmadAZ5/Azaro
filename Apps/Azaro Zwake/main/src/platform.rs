@@ -10,6 +10,12 @@ pub fn chime() {
     }
 }
 
+/// A file or a shortcut, with whatever Windows opens it with
+pub fn open_path(path: &Path) {
+    let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
+    let _ = azaro_zwake::link::new_hidden(program).arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+}
+
 pub fn open_folder(path: &Path) {
     if path.is_dir() {
         let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
