@@ -5334,6 +5334,8 @@ impl App {
             let Some(pos) = self.room_jobs.iter().position(|j| j.id == id) else { return };
             match room_ev {
                 RoomEvent::Stage(stage) => self.room_jobs[pos].stage = stage,
+                // the terminal already shows the work as it happens
+                RoomEvent::Doing(_) => {}
                 RoomEvent::AskApproval { who, name, details, reply } => {
                     self.enqueue_or_show_ask(who, name, details, reply);
                 }

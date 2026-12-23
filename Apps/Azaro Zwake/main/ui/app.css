@@ -57,7 +57,7 @@ main > section { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 
 /* chat */
 #log { flex: 1; overflow-y: auto; outline: 0; scrollbar-gutter: stable both-edges; }
-#col { max-width: 720px; margin: 0 auto; padding: 24px 24px 12px; }
+#col { max-width: 748px; margin: 0 auto; padding: 24px 14px 12px; }
 .m { white-space: pre-wrap; overflow-wrap: anywhere; }
 .m.you { width: fit-content; max-width: 85%; margin: 24px 0 20px auto; padding: 9px 14px; background: var(--raised); border-radius: 12px 12px 2px 12px; }
 .m.zwake { margin: 14px 0 4px; }
@@ -342,3 +342,5 @@ details.m summary { cursor: pointer; }
 /* proof card */
 .job.proved { flex-wrap: wrap; } .proof { flex-basis: 100%; font-size: 13.5px; } .proof summary { cursor: pointer; } .proof ul { max-height: 160px; overflow: auto; list-style: none; padding: 4px 0; white-space: pre-wrap; color: var(--muted); }
 .verdict { padding: 1px 6px; border-radius: 3px; color: #000; } .verdict.pass { background: var(--busy); } .verdict.fail { background: var(--bad); } .verdict.off { background: var(--muted); }
+
+.job { cursor: url(cursor-hand.svg) 11 1, pointer; } .story span { overflow-wrap: anywhere; min-width: 0; }

@@ -230,12 +230,12 @@ function proofBox(c) {
 /* the same jobs inside the chat: running ones, and ended ones until removed or half an hour old */
 function showLive() {
   const list = S.cards.filter((c) => c.id.startsWith('job:') && (!c.ended || now() - c.ended < 1800));
-  sync($('livejobs'), list.map((c) => ({ ...c, key: c.id })), (c) => el('div', { class: `job${c.proof ? ' proved' : ''}` },
+  sync($('livejobs'), list.map((c) => ({ ...c, key: c.id })), (c) => el('div', { class: `job${c.proof ? ' proved' : ''}`, onclick: (e) => { if (!e.target.closest('button, summary, ul')) panel('card', c.id); } },
     el('span', { class: `mark ${c.needs ? 'need' : c.state}` }),
     el('p', null, el('b', null, `${c.name}: `), c.ended ? `${STATE[c.state]}. ${c.task.split('\n')[0]}` : `${c.doing}. ${c.task.split('\n')[0]}`),
     !c.ended && cardTime(c),
     el('button', { class: 'quiet', onclick: () => tell('card_folder', { id: c.id }) }, 'Open folder'),
-    el('button', { class: 'quiet', onclick: () => panel('card', c.id) }, c.ended ? 'Result' : 'Steps'),
+    el('button', { class: 'quiet', onclick: () => panel('card', c.id) }, c.ended ? 'Result' : 'Watch'),
     c.stop && el('button', { class: 'quiet', onclick: () => tell('card_stop', { id: c.id }) }, 'Stop'),
     c.clear && el('button', { class: 'quiet', onclick: () => tell('card_clear', { id: c.id }) }, 'Remove'),
     c.proof && proofBox(c)));
@@ -415,7 +415,7 @@ const PANELS = {
       el('h3', null, 'About'), el('dl', { class: 'facts' }, ...facts.flatMap(([k, v]) => [el('dt', null, k), el('dd', null, v)]), el('dt', null, c.ended ? 'Ended' : c.since ? 'Working for' : 'Last heard'), el('dd', null, cardTime(c) || 'never')),
       ...(c.proof ? section('Proof', proofBox(c)) : []),
       ...(c.result ? section('Result', el('p', { class: 'result' }, c.result)) : []),
-      ...(c.log && c.log.length ? section('What happened', el('ol', { class: 'story' }, ...c.log.map(([at, what]) => el('li', null, el('time', null, new Date(at * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })), el('span', null, what))))) : []));
+      ...(c.log && c.log.length ? section(c.ended ? 'What happened' : 'Live, newest first', el('ol', { class: 'story' }, ...[...c.log].reverse().map(([at, what]) => el('li', null, el('time', null, new Date(at * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })), el('span', null, what))))) : []));
     moveTime();
     return undefined;
   }],

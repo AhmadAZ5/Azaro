@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 
 pub enum RoomEvent {
     Stage(String),
+    /// one step inside a stage, so the job's card can show what is going on
+    Doing(String),
     AskApproval { who: String, name: String, details: Vec<String>, reply: Sender<bool> },
     AskProduct { who: String, question: String, reply: Sender<Option<String>> },
     Finished { confirmed: bool, summary: String, stopped: bool },

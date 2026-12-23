@@ -28,6 +28,8 @@ const LIMITS_CAP: Duration = Duration::from_secs(3);
 /// A session writes its status file every 5 s, silent this long means it is gone
 pub const QUIET_SECS: u64 = 120;
 const FINISHED_KEPT: usize = 20;
+/// steps a job's live view holds, the oldest drop off
+const STEPS_KEPT: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MsgRole {
@@ -1141,13 +1143,17 @@ impl MainState {
                             wake();
                         }
                         Event::Ask { name, input, looks, reply: answer } => {
+                            // the file limit counts every change, asked about or not
+                            if !looks
+                                && !matches!(name.as_str(), "Read" | "Glob" | "Grep")
+                                && let Some(why) = meter.change(&input)
+                            {
+                                let _ = answer.send(false);
+                                break Some(why);
+                            }
                             if !crate::limits::needs_him(&name, &input, looks) {
                                 let _ = answer.send(true);
                                 continue;
-                            }
-                            if let Some(why) = meter.change(&input) {
-                                let _ = answer.send(false);
-                                break Some(why);
                             }
                             let (ask, got) = channel();
                             let _ = tx.send(AppMsg::DeskAsk { turn, name, details: crate::limits::details(&input), reply: ask });
@@ -1406,6 +1412,13 @@ impl MainState {
                     job.stage = stage.clone();
                 }
                 job.log.push((unix_now(), stage));
+            }
+            RoomEvent::Doing(step) => {
+                let log = &mut self.room_jobs[pos].log;
+                log.push((unix_now(), step));
+                if log.len() > STEPS_KEPT {
+                    log.remove(0);
+                }
             }
             RoomEvent::AskApproval { who, name, details, reply } => {
                 self.room_jobs[pos].log.push((unix_now(), format!("{who} asked to use {name}")));

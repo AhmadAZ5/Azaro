@@ -462,6 +462,7 @@ where
                     }
                 }
                 Event::Usage(u) => usage = Some(u),
+                Event::Tool { label, .. } => cfg.send(RoomEvent::Doing(format!("{name}: {}", hq::short(&label)))),
                 Event::Ask { name: tool_name, input, looks: _, reply: ans_tx } => {
                     match allow_decision(cfg.main_allow, &tool_name, &input) {
                         Ok(()) => {
@@ -484,6 +485,10 @@ where
                 }
                 _ => {}
             }
+        }
+        let said: String = reply.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
+        if !said.is_empty() {
+            cfg.send(RoomEvent::Doing(format!("{name} said: {said}")));
         }
         metrics::record(
             &store.zwake,
@@ -842,7 +847,7 @@ shot a
                     finished = Some((confirmed, summary, stopped));
                     break;
                 }
-                RoomEvent::Stage(_) => {}
+                RoomEvent::Stage(_) | RoomEvent::Doing(_) => {}
             }
         }
         handle.join().unwrap();

@@ -32,7 +32,11 @@ pub fn loosens(input: &Value) -> bool {
     input.as_object().into_iter().flatten().any(|(key, value)| {
         let key = key.to_lowercase();
         let named = key.contains("path") || key.contains("command") || key == "cmd" || key == "title";
-        let text = value.to_string().to_lowercase().replace("\\\\", "/");
+        let mut text = value.to_string().to_lowercase().replace("\\\\", "/");
+        // the house rule sends working files to .zwake/work, asking for each would be Zwake asking about itself
+        if !text.contains("..") {
+            text = text.replace(".zwake/work/", "");
+        }
         named
             && [".claude", ".gemini", ".zwake", "azaro-zwake-data", ".git/"].iter().any(|part| text.contains(part))
             // a command that only looks changes nothing, so naming those folders is fine
@@ -123,6 +127,8 @@ mod tests {
             assert!(asks(writes), "{writes}");
         }
         assert!(loosens(&json!({"file_path": ".claude/settings.json"})), "writing a file there still asks");
+        assert!(!loosens(&json!({"file_path": "D:\\Uni\\.zwake\\work\\build.py"})) && !asks("python .zwake/work/build.py"));
+        assert!(loosens(&json!({"file_path": ".zwake/work/../settings.json"})) && asks("cp x .zwake/rules.md .zwake/work/y"));
     }
 
     #[test]

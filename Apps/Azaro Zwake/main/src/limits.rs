@@ -63,11 +63,19 @@ pub fn details(input: &Value) -> Vec<String> {
     out
 }
 
-/// Reading never asks unless it is a key or a password file, anything else gets a card
+/// He asked to be bothered for risky things only: deleting, git push, force, secrets, Zwake's own
+/// settings, anything written on C, and any tool not listed here
 pub fn needs_him(name: &str, input: &Value, looks: bool) -> bool {
-    let target = ["file_path", "path", "pattern"].iter().filter_map(|k| input[*k].as_str()).collect::<String>().to_lowercase();
-    let reader = matches!(name, "Read" | "Glob" | "Grep") && !["credential", ".env", ".ssh", "secret"].iter().any(|s| target.contains(s));
-    !(looks || reader || name == "Bash" && input["command"].as_str().is_some_and(azaro_zwake::guard::only_reads))
+    if looks {
+        return false;
+    }
+    const PLAIN: [&str; 11] = ["Read", "Glob", "Grep", "Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "PowerShell", "WebSearch", "WebFetch"];
+    let target = ["file_path", "path", "pattern", "command"].iter().filter_map(|k| input[*k].as_str()).collect::<Vec<_>>().join(" ").to_lowercase();
+    let secret = ["credential", ".env", ".ssh", "secret"].iter().any(|s| target.contains(s));
+    let reader = matches!(name, "Read" | "Glob" | "Grep");
+    let on_c = !reader && input["file_path"].as_str().is_some_and(|p| p.to_lowercase().starts_with("c:"));
+    let only_looks = reader || input["command"].as_str().is_some_and(azaro_zwake::guard::only_reads);
+    !PLAIN.contains(&name) || secret || on_c || (!only_looks && (azaro_zwake::guard::risky(name, input).is_some() || azaro_zwake::guard::loosens(input)))
 }
 
 #[cfg(test)]
@@ -88,7 +96,19 @@ mod tests {
         let mut free = Meter { free: true, ..Default::default() };
         assert!((0..30).all(|_| free.step("x").is_none()) && free.too_long().is_none());
         assert!(!needs_him("Bash", &json!({"command": "ls D:/Uni | head"}), false));
-        assert!(needs_him("Bash", &json!({"command": "rm a"}), false) && needs_him("Write", &json!({"file_path": "a"}), false));
+        for (tool, input) in [("Write", json!({"file_path": "D:/a.txt"})), ("Edit", json!({"file_path": "D:/p/.zwake/work/b.py"})), ("Bash", json!({"command": "cargo test"}))] {
+            assert!(!needs_him(tool, &input, false), "{tool} {input}");
+        }
+        for (tool, input) in [
+            ("Bash", json!({"command": "rm a"})),
+            ("Bash", json!({"command": "git push"})),
+            ("Bash", json!({"command": "type C:/u/.env"})),
+            ("Write", json!({"file_path": "C:/Users/a/startup.bat"})),
+            ("Write", json!({"file_path": "D:/p/.claude/settings.json"})),
+            ("mcp__supabase__execute_sql", json!({"query": "drop table x"})),
+        ] {
+            assert!(needs_him(tool, &input, false), "{tool} {input}");
+        }
         assert!(!needs_him("Read", &json!({"file_path": "D:/x.txt"}), false) && needs_him("Read", &json!({"file_path": "C:/u/.claude/.credentials.json"}), false));
     }
 }
