@@ -39,6 +39,8 @@ pub struct RoomJobConfig {
     pub checks: PathBuf,
     /// Azaro Terminal, which drives the app in the final check
     pub terminal: Option<PathBuf>,
+    /// the Claude model Zwake picked for this job, None keeps each member's own
+    pub claude_model: Option<String>,
 }
 
 impl RoomJobConfig {
@@ -55,7 +57,7 @@ impl RoomJobConfig {
     ) -> Self {
         let checks = data_dir.join("checks");
         let terminal = desk::find_app_exe(&std::env::current_exe().unwrap_or_default(), "Azaro Terminal");
-        Self { id, room_name, room_path, data_dir, goal, main_allow: true, stop, cancel, tx, checks, terminal }
+        Self { id, room_name, room_path, data_dir, goal, main_allow: true, stop, cancel, tx, checks, terminal, claude_model: None }
     }
 
     #[cfg(test)]
@@ -399,7 +401,8 @@ where
         let paid = team[index].paid();
         let judging = key.starts_with("check:") && paid;
         let effort = judging.then_some("low");
-        let base_model = team[index].model.clone().or_else(|| judging.then(|| "sonnet".to_string()));
+        let picked = cfg.claude_model.clone().filter(|_| kind == Kind::Claude);
+        let base_model = picked.or_else(|| team[index].model.clone()).or_else(|| judging.then(|| "sonnet".to_string()));
         let model = if options.cheaper && paid { options::cheaper(base_model) } else { base_model };
         let mcp = match kind {
             Kind::Claude => paid && options.claude_mcp,

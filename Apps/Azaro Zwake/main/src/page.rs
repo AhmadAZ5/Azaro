@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// One line about this version, on the start screen (CLAUDE.md rule 8)
-pub const NEWS: &str = "Your subscription limits are on the Usage page, and the start has a new second act.";
+pub const NEWS: &str = "I pick the model for each job now, and your ZWAKE.md rules are in Settings.";
 
 /// Longer than any real message, short enough that a broken page can't fill the memory
 const MAX_COMMAND: usize = 4_000_000;
@@ -46,6 +46,9 @@ pub enum Cmd {
     Usage,
     EndApp(String),
     Limits,
+    Rules,
+    SaveRules(String),
+    AutoModels(bool),
     WelcomeDone,
     Quit,
     /// Only the hidden self check sends this, the window ignores it otherwise
@@ -99,6 +102,9 @@ impl Cmd {
             "usage" => Cmd::Usage,
             "end_app" => Cmd::EndApp(text("name")?),
             "limits" => Cmd::Limits,
+            "rules" => Cmd::Rules,
+            "save_rules" => Cmd::SaveRules(text("text")?),
+            "auto_models" => Cmd::AutoModels(v["on"].as_bool()?),
             "export_metrics" => Cmd::ExportMetrics(text("html")?),
             "welcome_done" => Cmd::WelcomeDone,
             "quit" => Cmd::Quit,
@@ -172,6 +178,9 @@ pub fn apply(s: &mut MainState, cmd: Cmd) {
         Cmd::Metrics => s.stats = stats::gather(s),
         Cmd::Usage => s.usage = s.sampler.sample(),
         Cmd::Limits => s.read_limits(),
+        Cmd::Rules => s.read_rules(),
+        Cmd::SaveRules(text) => s.save_rules(&text),
+        Cmd::AutoModels(on) => s.set_auto_models(on),
         Cmd::EndApp(name) => {
             s.status_line = usage::end(&name);
             s.usage = s.sampler.sample();
@@ -235,6 +244,7 @@ pub fn sections(s: &MainState) -> Vec<(&'static str, Value)> {
         ("stats", s.stats.clone()),
         ("usage", s.usage.clone()),
         ("limits", s.limits.clone()),
+        ("rules", s.rules.clone()),
         ("chat", s.chat.iter().map(message).collect()),
         ("turn", turn(s)),
         ("asks", asks(s)),

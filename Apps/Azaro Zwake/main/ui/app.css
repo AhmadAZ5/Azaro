@@ -333,3 +333,6 @@ button:disabled { cursor: inherit; }
 .limit { display: grid; grid-template-columns: 160px 1fr 230px; gap: 12px; align-items: center; margin: 4px 0; }
 .limit > div { height: 10px; background: var(--line); } .limit i { display: block; height: 100%; background: var(--busy); } .limit i.low { background: var(--bad); }
 .limit em { font-style: normal; text-align: right; color: var(--muted); } .limit p { grid-column: 2 / -1; color: var(--muted); }
+
+#panel textarea { width: 100%; resize: vertical; background: var(--surface); border: 1px solid var(--line); border-radius: 4px; padding: 8px; font: 13px/1.5 Consolas, monospace; }
+.check { display: flex; gap: 8px; align-items: center; } .check input { accent-color: var(--accent); }

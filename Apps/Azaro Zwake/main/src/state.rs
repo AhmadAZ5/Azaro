@@ -292,6 +292,8 @@ pub struct MainState {
     pub sampler: crate::usage::Sampler,
     /// what is left on each subscription, null until asked
     pub limits: serde_json::Value,
+    /// the Settings panel's copy of ZWAKE.md, empty until opened
+    pub rules: serde_json::Value,
     watch: crate::speak::Watch,
 }
 
@@ -368,8 +370,10 @@ impl MainState {
             usage: serde_json::Value::Null,
             sampler: Default::default(),
             limits: serde_json::Value::Null,
+            rules: serde_json::Value::Null,
             watch: Default::default(),
         };
+        s.read_limits();
         s.load_chat();
         s.chat.retain(|m| !(m.role == MsgRole::You && (m.text == "Allowed" || m.text == "Denied")));
         s.refresh();
@@ -929,7 +933,11 @@ impl MainState {
 
     fn launch_desk_prompt(&mut self, user_prompt: String, is_wake: bool) {
         let today = desk::today_ymd();
-        let brief = desk::briefing(&self.desk, &self.workspace, &today);
+        let mut brief = desk::briefing(&self.desk, &self.workspace, &today);
+        if let Some(store) = &self.store {
+            brief.push_str(&format!("\nHis general rules (ZWAKE.md):\n{}", store.zwake_core()));
+        }
+        let picked = self.auto_models().then(|| crate::brain::choose(&user_prompt, self.claude_week()).0.to_string());
         let history: String = self
             .chat
             .iter()
@@ -984,7 +992,7 @@ impl MainState {
                 let link = Link { who: "desk".into(), tx: ltx };
                 let job = Job {
                     prompt: full_prompt.clone(),
-                    model,
+                    model: if kind == Kind::Claude { picked.clone().or(model) } else { model },
                     session: None,
                     effort: (kind == Kind::Claude).then_some("low"),
                     mcp: false,
@@ -1122,6 +1130,11 @@ impl MainState {
             let (ztx, zrx) = channel();
             let mut cfg = RoomJobConfig::from_main(id, room.name.clone(), room_path, self.data_dir.clone(), goal.to_string(), stop.clone(), cancel.clone(), ztx);
             cfg.checks = self.workspace.join("checks");
+            if self.auto_models() {
+                let (model, why) = crate::brain::choose(goal, self.claude_week());
+                cfg.claude_model = Some(model.into());
+                self.push_chat(MsgRole::System, &room.name, &format!("I put this team on {model}: {why}"));
+            }
             room_run::spawn(cfg);
             let tx = self.tx.clone();
             let wake = self.wake_cb.clone();

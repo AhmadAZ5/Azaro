@@ -3,6 +3,7 @@
 
 mod board;
 mod actions;
+mod brain;
 mod commands;
 mod limits;
 mod stats;

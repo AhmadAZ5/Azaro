@@ -346,7 +346,14 @@ const PANELS = {
     const link = el('form', { class: 'adder', onsubmit: (e) => { e.preventDefault(); tell('add_calendar', { url: e.target.url.value }); e.target.reset(); } },
       el('input', { name: 'url', placeholder: 'Paste a private .ics link', 'aria-label': 'Private calendar link', autocomplete: 'off' }), el('button', { class: 'go' }, 'Add'));
     const keys = [['Enter', 'Send'], ['Shift+Enter', 'New line'], ['Esc', 'Close the panel, or stop the answer'], ['Ctrl+1', 'Chat'], ['Ctrl+2', 'Operations'], ['F1 to F4', 'Today, Tasks, Study, Projects'], ['Ctrl + and -', 'Bigger and smaller']];
-    body.append(...section('Colours', themes), ...section('Calendar', cals, link, again), ...section('Keys', el('dl', { class: 'facts' }, ...keys.flatMap(([k, what]) => [el('dt', null, k), el('dd', null, what)]))),
+    const auto = el('input', { type: 'checkbox', onchange: (e) => tell('auto_models', { on: e.target.checked }) });
+    const rules = el('textarea', { rows: '14', spellcheck: 'false', 'aria-label': 'ZWAKE.md', oninput: () => { rules.dirty = true; } });
+    const where = el('p', { class: 'say' });
+    const save = el('button', { class: 'go', onclick: () => { tell('save_rules', { text: rules.value }); rules.dirty = false; toast('Rules saved'); } }, 'Save rules');
+    tell('rules');
+    body.append(...section('Models', el('label', { class: 'check' }, auto, ' Zwake picks the model for each job')),
+      ...section('Your rules for every Zwake (ZWAKE.md)', where, rules, save),
+      ...section('Colours', themes), ...section('Calendar', cals, link, again), ...section('Keys', el('dl', { class: 'facts' }, ...keys.flatMap(([k, what]) => [el('dt', null, k), el('dd', null, what)]))),
       ...section('Closing', el('p', { class: 'say' }, 'Closing the window lets running work finish. Open Zwake again to see it.'), el('button', { class: 'wide bad', onclick: () => tell('quit') }, 'Stop all work and quit')),
       ...section(`Version ${S.about.version}`, el('p', { class: 'say' }, S.about.news)));
     return () => {
@@ -354,6 +361,12 @@ const PANELS = {
         const swatch = [t.bg, t.fg, t.accent].map((c) => { const b = el('b'); b.style.background = c; return b; });
         return el('button', { class: 'theme', 'data-f': 'theme', 'aria-pressed': String(t.on), onclick: () => tell('theme', { name: t.name }) }, el('i', null, ...swatch), t.label, t.on && el('em', null, 'In use'));
       });
+      if (S.rules) {
+        auto.checked = S.rules.auto;
+        where.textContent = S.rules.path;
+        // never over what he is typing
+        if (!rules.dirty && rules.value !== S.rules.text) rules.value = S.rules.text;
+      }
       const n = S.desk.calendars || 0;
       cals.textContent = n ? `${many(n, 'calendar')} connected.` : 'Connect Google or Outlook with their private .ics link.';
       again.hidden = !n;
@@ -822,6 +835,7 @@ function showLimits() {
   }));
 }
 show.limits = showLimits;
+show.rules = () => { if (open && open.name === 'settings') open.update(); };
 setInterval(() => { if (!$('usage').hidden && !document.hidden) tell('limits'); }, 300000);
 $('u-more').onclick = () => {
   const open_ = $('u-apps').hidden;
