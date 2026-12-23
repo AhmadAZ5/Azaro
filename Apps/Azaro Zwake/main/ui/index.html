@@ -14,6 +14,7 @@
   <button class="nav" data-view="ops">Operations<i id="n-ops"></i></button>
   <button class="nav" data-view="calendar">Calendar</button>
   <button class="nav" data-view="metrics">Metrics</button>
+  <button class="nav" data-view="usage">Usage</button>
   <div class="gap"></div>
   <button class="nav" data-panel="today">Today<i id="n-today"></i></button>
   <button class="nav" data-panel="tasks">Tasks<i id="n-tasks"></i></button>
@@ -73,6 +74,12 @@
   <section id="metrics" aria-label="Metrics" hidden>
     <header><h1>Metrics</h1><div id="m-period" role="group" aria-label="Period"></div><button class="go" id="m-export">Save as HTML</button></header>
     <div id="m-body"></div>
+  </section>
+
+  <section id="usage" aria-label="Usage" hidden>
+    <header><h1>Usage</h1><button class="quiet" id="u-more" aria-expanded="false">Details</button></header>
+    <div id="u-pies"></div>
+    <div id="u-apps" hidden></div>
   </section>
 
   <section id="calendar" aria-label="Calendar" hidden>

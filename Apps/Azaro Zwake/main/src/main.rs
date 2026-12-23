@@ -4,6 +4,7 @@
 mod board;
 mod commands;
 mod stats;
+mod usage;
 mod page;
 mod platform;
 mod speak;

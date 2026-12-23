@@ -122,7 +122,7 @@ $('box').addEventListener('submit', (e) => { e.preventDefault(); const text = sa
 $('box').addEventListener('mousedown', (e) => { if (e.target === $('box') || e.target.id === 'hint') { e.preventDefault(); say.focus(); } });
 say.addEventListener('input', sizeBox);
 /* typing / lists the commands */
-const COMMANDS = [['/model', '[room agent model] who works where'], ['/add', 'room name [model]'], ['/remove', 'room agent'], ['/mute', 'room agent, again to undo'], ['/promote', 'room agent, the right hand'], ['/save', 'room, keep a copy'], ['/undo', 'room, back to the last copy'], ['/limiter', '[1 to 100 or off] your daily limit'], ['/limits', 'what is left'], ['/task', 'what to do'], ['/remind', '[date] time, then what'], ['/cal', 'open the calendar'], ['/metrics', 'cost, tokens, time and builds'], ['/room', 'name folder'], ['/open', 'room, in Zwake Code'], ['/check', 'folder and question, agents read and report'], ['/timer', 'minutes, a focus timer'], ['/sync', 'read your calendars again'], ['/drop', 'path, save a file'], ['/copy', 'the last answer'], ['/settings', 'colours and calendars'], ['/stop', 'stop the answer'], ['/clear', 'empty this chat'], ['/help', 'list these']];
+const COMMANDS = [['/model', '[room agent model] who works where'], ['/add', 'room name [model]'], ['/remove', 'room agent'], ['/mute', 'room agent, again to undo'], ['/promote', 'room agent, the right hand'], ['/save', 'room, keep a copy'], ['/undo', 'room, back to the last copy'], ['/limiter', '[1 to 100 or off] your daily limit'], ['/limits', 'what is left'], ['/task', 'what to do'], ['/remind', '[date] time, then what'], ['/cal', 'open the calendar'], ['/metrics', 'cost, tokens, time and builds'], ['/usage', 'memory, CPU, disks and apps'], ['/room', 'name folder'], ['/open', 'room, in Zwake Code'], ['/check', 'folder and question, agents read and report'], ['/timer', 'minutes, a focus timer'], ['/sync', 'read your calendars again'], ['/drop', 'path, save a file'], ['/copy', 'the last answer'], ['/settings', 'colours and calendars'], ['/stop', 'stop the answer'], ['/clear', 'empty this chat'], ['/help', 'list these']];
 let chosen = 0;
 const offered = () => (/^\/\S*$/.test(say.value) ? COMMANDS.filter(([c]) => c.startsWith(say.value.toLowerCase())) : []);
 function showSlash() {
@@ -152,6 +152,7 @@ $('box').addEventListener('submit', () => { $('slash').hidden = true; });
 const HERE = {
   '/cal': () => view('calendar'),
   '/metrics': () => view('metrics'),
+  '/usage': () => view('usage'),
   '/settings': () => panel('settings'),
   '/copy': () => { const last = [...document.querySelectorAll('#new .m.zwake')].pop(); if (last) navigator.clipboard.writeText(last.textContent).then(() => toast('Copied')); },
 };
@@ -423,6 +424,8 @@ function view(name) {
   if (name === 'calendar') showCalendar();
   $('metrics').hidden = name !== 'metrics';
   if (name === 'metrics') { tell('metrics'); showMetrics(); }
+  $('usage').hidden = name !== 'usage';
+  if (name === 'usage') { tell('usage'); showUsage(); }
   if (open && open.name === 'card' && name === 'chat') panel(null);
   if (name === 'chat') { sizeBox(); say.focus(); }
   marks();
@@ -440,7 +443,7 @@ addEventListener('keydown', (e) => {
   if (!$('intro').hidden) { e.preventDefault(); return endIntro(); }
   if ($('welcome').open) return undefined;
   const key = { F1: 'today', F2: 'tasks', F3: 'study', F4: 'projects' }[e.key];
-  if (key) { e.preventDefault(); panel(key); } else if (e.ctrlKey && (e.key >= '1' && e.key <= '4')) { e.preventDefault(); view(['chat', 'ops', 'calendar', 'metrics'][e.key - 1]); } else if (e.key === 'Escape') { if (open) panel(null); else if (S.turn) tell('stop'); }
+  if (key) { e.preventDefault(); panel(key); } else if (e.ctrlKey && (e.key >= '1' && e.key <= '5')) { e.preventDefault(); view(['chat', 'ops', 'calendar', 'metrics', 'usage'][e.key - 1]); } else if (e.key === 'Escape') { if (open) panel(null); else if (S.turn) tell('stop'); }
   return undefined;
 });
 
@@ -748,6 +751,56 @@ function showMetrics() {
 }
 show.stats = showMetrics;
 $('m-export').onclick = () => tell('export_metrics', { html: new XMLSerializer().serializeToString($('m-body')) });
+
+/* the usage page: pies, and the app list only when asked for. It reads the laptop only while open */
+const gb = (mb) => (mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb} MB`);
+let ending = '';
+let endingUntil = 0;
+function pie(title, big, slices) {
+  const total = slices.reduce((n, [, v]) => n + v, 0) || 1;
+  let at = 0;
+  const circle = el('div', { class: 'pie', role: 'img', 'aria-label': `${title}: ${slices.map(([name, , text]) => `${name} ${text}`).join(', ')}` });
+  circle.style.background = `conic-gradient(${slices.map(([, v, , colour]) => `var(${colour}) ${(100 * at) / total}% ${(100 * (at += v)) / total}%`).join(', ')})`;
+  return el('figure', {}, el('figcaption', {}, el('b', {}, title), el('span', {}, big)), circle,
+    el('ul', {}, ...slices.map(([name, , text, colour]) => {
+      const dot = el('i');
+      dot.style.background = `var(${colour})`;
+      return el('li', {}, dot, el('span', {}, name), el('em', {}, text));
+    })));
+}
+function showUsage() {
+  if ($('usage').hidden) return;
+  const u = S.usage;
+  if (!u) return $('u-pies').replaceChildren(el('p', { class: 'note' }, 'Reading your laptop...'));
+  const [mine, total, free] = u.memory;
+  const used = total - free;
+  const own = Math.min(mine, used);
+  const pies = [pie('Memory', `${gb(used)} of ${gb(total)}`, [['Zwake and agents', own, gb(own), '--accent'], ['Other apps', used - own, gb(used - own), '--busy'], ['Free', free, gb(free), '--line']])];
+  if (u.cpu) {
+    const [z, all] = u.cpu;
+    const ours = Math.min(z, all);
+    pies.push(pie('CPU', `${Math.round(all)}% busy`, [['Zwake and agents', ours, `${ours.toFixed(1)}%`, '--accent'], ['Other apps', all - ours, `${(all - ours).toFixed(1)}%`, '--busy'], ['Free', 100 - all, `${(100 - all).toFixed(1)}%`, '--line']]));
+  }
+  u.disks.forEach(([name, size, left]) => pies.push(pie(`Disk ${name}`, `${size - left} of ${size} GB`, [['Used', size - left, `${size - left} GB`, '--busy'], ['Free', left, `${left} GB`, '--line']])));
+  $('u-pies').replaceChildren(...pies);
+  if ($('u-apps').hidden) return;
+  if (Date.now() > endingUntil) ending = '';
+  $('u-apps').replaceChildren(el('div', { class: 'app head' }, el('span', {}, 'App'), el('em', {}, 'Memory'), el('em', {}, 'CPU'), el('span', {})),
+    ...u.apps.map(([name, mem, cpu, count, zwake, canEnd]) => el('div', { class: 'app' },
+      el('span', { title: name }, `${name}${count > 1 ? ` (${count})` : ''}${zwake ? ', Zwake' : ''}`), el('em', {}, gb(mem)), el('em', {}, `${cpu.toFixed(1)}%`),
+      canEnd ? el('button', { class: ending === name ? 'sure' : 'quiet', onclick: () => {
+        if (ending === name) { ending = ''; tell('end_app', { name }); } else { ending = name; endingUntil = Date.now() + 5000; showUsage(); }
+      } }, ending === name ? 'Sure? unsaved work is lost' : 'End') : el('span', {}))));
+}
+show.usage = showUsage;
+$('u-more').onclick = () => {
+  const open_ = $('u-apps').hidden;
+  $('u-apps').hidden = !open_;
+  $('u-more').textContent = open_ ? 'Hide details' : 'Details';
+  $('u-more').setAttribute('aria-expanded', String(open_));
+  showUsage();
+};
+setInterval(() => { if (!$('usage').hidden && !document.hidden) tell('usage'); }, 2000);
 
 window.zwake = {
   receive(parts) {

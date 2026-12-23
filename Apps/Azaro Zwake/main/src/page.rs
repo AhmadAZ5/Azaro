@@ -1,5 +1,6 @@
 // The border between the page and Rust: which commands the page may send, and what data it gets back.
 use crate::stats;
+use crate::usage;
 use crate::board::Card;
 use crate::platform;
 use crate::state::{List, MainState, MsgRole, PendingGate, QUIET_SECS, readable, unix_now};
@@ -8,7 +9,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// One line about this version, on the start screen (CLAUDE.md rule 8)
-pub const NEWS: &str = "Metrics page: cost, tokens, time and builds for every room, and save it as HTML.";
+pub const NEWS: &str = "Usage page: memory, CPU and disks of your laptop as pies, Details lists the apps and can close one.";
 
 /// Longer than any real message, short enough that a broken page can't fill the memory
 const MAX_COMMAND: usize = 4_000_000;
@@ -40,6 +41,8 @@ pub enum Cmd {
     OpenDropPoint,
     Metrics,
     ExportMetrics(String),
+    Usage,
+    EndApp(String),
     WelcomeDone,
     Quit,
     /// Only the hidden self check sends this, the window ignores it otherwise
@@ -89,6 +92,8 @@ impl Cmd {
             "card_clear" => Cmd::CardClear(text("id")?),
             "open_droppoint" => Cmd::OpenDropPoint,
             "metrics" => Cmd::Metrics,
+            "usage" => Cmd::Usage,
+            "end_app" => Cmd::EndApp(text("name")?),
             "export_metrics" => Cmd::ExportMetrics(text("html")?),
             "welcome_done" => Cmd::WelcomeDone,
             "quit" => Cmd::Quit,
@@ -153,6 +158,11 @@ pub fn apply(s: &mut MainState, cmd: Cmd) {
             None => {}
         },
         Cmd::Metrics => s.stats = stats::gather(s),
+        Cmd::Usage => s.usage = s.sampler.sample(),
+        Cmd::EndApp(name) => {
+            s.status_line = usage::end(&name);
+            s.usage = s.sampler.sample();
+        }
         Cmd::ExportMetrics(body) => match stats::export(&s.data_dir, &body) {
             Ok(file) => {
                 s.status_line = format!("Saved {}", file.display());
@@ -210,6 +220,7 @@ pub fn sections(s: &MainState) -> Vec<(&'static str, Value)> {
         ("about", json!({"version": env!("CARGO_PKG_VERSION"), "news": NEWS, "welcome": s.welcome})),
         ("theme", theme_json(s)),
         ("stats", s.stats.clone()),
+        ("usage", s.usage.clone()),
         ("chat", s.chat.iter().map(message).collect()),
         ("turn", turn(s)),
         ("asks", asks(s)),
