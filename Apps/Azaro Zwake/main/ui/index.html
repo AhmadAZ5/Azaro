@@ -9,7 +9,7 @@
 <body>
 <canvas id="dots" aria-hidden="true"></canvas>
 <nav id="side" aria-label="Main">
-  <div class="brand"><img src="mark.png" width="32" height="32" alt=""><span>Zwake</span></div>
+  <button class="brand" data-view="chat" title="Back to the main chat"><img src="mark.png" width="32" height="32" alt=""><span>Zwake</span></button>
   <button class="nav" data-view="chat">Chat<i id="n-chat"></i></button>
   <button class="nav" data-view="ops">Operations<i id="n-ops"></i></button>
   <button class="nav" data-view="calendar">Calendar</button>
@@ -66,11 +66,25 @@
 
   <section id="ops" aria-label="Operations" hidden>
     <header><h1>Operations</h1><p id="ops-sum"></p></header>
+    <div id="rooms"></div>
     <div id="cards"></div>
     <div id="ops-empty">
       <h2>Nothing is running</h2>
       <p>Tell Zwake what you want done. When you say yes to its plan, the session shows up here and you can watch it, stop it or open it.</p>
       <button class="go" data-view="chat">Go to chat</button>
+    </div>
+  </section>
+
+  <section id="room" aria-label="Room chat" hidden>
+    <header><button class="quiet" data-view="ops">&lsaquo; Operations</button><h1 id="r-name"></h1><p id="r-state"></p></header>
+    <div id="r-log" role="log" aria-live="polite"></div>
+    <div id="r-dock">
+      <div id="r-asks"></div>
+      <div id="r-acts"></div>
+      <form id="r-box">
+        <textarea id="r-say" rows="1" spellcheck="true"></textarea>
+        <button type="submit" class="go">Send</button>
+      </form>
     </div>
   </section>
 

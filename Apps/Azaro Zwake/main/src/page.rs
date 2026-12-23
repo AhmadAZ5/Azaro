@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// One line about this version, on the start screen (CLAUDE.md rule 8)
-pub const NEWS: &str = "I can now stop, write a dropoff and update myself, and /doctor checks what is wrong.";
+pub const NEWS: &str = "Each room has its own chat with big buttons, click Zwake to come back, and Settings can replay the intro.";
 
 /// Longer than any real message, short enough that a broken page can't fill the memory
 const MAX_COMMAND: usize = 4_000_000;
@@ -46,6 +46,7 @@ pub enum Cmd {
     CardFolder(String),
     CardUndo(String),
     AllowJob(u64),
+    Answer { id: u64, text: String },
     Update,
     CardShots(String),
     OpenDropPoint,
@@ -83,6 +84,7 @@ impl Cmd {
             "plan" => Cmd::Plan(flag("yes")?),
             "gate" => Cmd::Gate { id: number("id")?, yes: flag("yes")? },
             "allow_job" => Cmd::AllowJob(number("id")?),
+            "answer" => Cmd::Answer { id: number("id")?, text: text("text")? },
             "update" => Cmd::Update,
             "detach" => Cmd::Detach(text("name")?),
             "toggle" => Cmd::Toggle { list: list()?, i: index("i")?, text: text("text")? },
@@ -144,6 +146,8 @@ pub fn apply(s: &mut MainState, cmd: Cmd) {
         Cmd::Plan(yes) => s.plan_answer(yes),
         Cmd::Gate { id, yes } => s.answer_gate(id, yes.then(|| "yes".into())),
         Cmd::AllowJob(id) => s.allow_for_job(id),
+        Cmd::Answer { id, text } if !text.trim().is_empty() => s.answer_gate(id, Some(text.trim().to_string())),
+        Cmd::Answer { .. } => {}
         Cmd::Detach(name) => s.attached.retain(|f| *f != name),
         Cmd::Toggle { list, i, text } if s.is_item(list, i, &text) => s.toggle(list, i),
         Cmd::Delete { list, i, text } if s.is_item(list, i, &text) => s.delete(list, i),
@@ -319,7 +323,7 @@ fn message(m: &crate::state::ChatMsg) -> Value {
 
 fn turn(s: &MainState) -> Value {
     match &s.desk_turn {
-        Some(t) => json!({"since": t.started, "doing": t.activity.trim_matches(['[', ']']), "text": readable(&t.draft, true), "queued": s.queued.len()}),
+        Some(t) => json!({"since": t.started, "doing": t.activity.trim_matches(['[', ']']), "text": readable(&t.draft, true), "queued": s.queued.len(), "about": t.about}),
         None => Value::Null,
     }
 }

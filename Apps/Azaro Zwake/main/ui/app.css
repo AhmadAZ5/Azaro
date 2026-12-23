@@ -348,3 +348,20 @@ details.m summary { cursor: pointer; }
 .ask footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 10px; }
 .go.big { padding: 9px 28px; font-size: 15px; border-radius: 8px; }
 #asks { max-height: 62vh; overflow-y: auto; }
+
+/* rooms and their own chats */
+button.brand { width: 100%; text-align: left; border-radius: 8px; } button.brand:hover { background: var(--surface); }
+#rooms { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; margin-bottom: 18px; }
+.tile-room { display: grid; grid-template-columns: auto 1fr; gap: 6px 10px; align-items: center; min-height: 104px; padding: 16px 18px; text-align: left; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
+.tile-room:hover { background: var(--raised); border-color: var(--accent); }
+.tile-room b { font-size: 18px; overflow-wrap: anywhere; } .tile-room small { grid-column: 1 / -1; font-size: 14px; color: var(--muted); overflow-wrap: anywhere; }
+#room { display: flex; flex-direction: column; min-height: 0; flex: 1; } #room[hidden] { display: none; }
+#room header { display: flex; align-items: baseline; gap: 14px; padding: 20px 24px 8px; } #room h1 { font-size: 22px; } #r-state { color: var(--muted); }
+#r-log, #r-dock { width: 100%; max-width: 768px; margin: 0 auto; padding-inline: 24px; }
+#r-log { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-bottom: 12px; } #r-log > * { flex: none; }
+#r-dock { padding-bottom: 20px; } #r-asks { max-height: 46vh; overflow-y: auto; }
+#r-acts { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 10px; }
+.act { flex: 1 1 160px; padding: 14px 12px; font-size: 16px; border: 1px solid var(--line); border-radius: 10px; } .act:not(.go) { background: var(--surface); } .act:not(.go):hover { background: var(--raised); border-color: var(--accent); }
+#r-box { display: flex; align-items: flex-end; gap: 10px; padding: 10px 10px 10px 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; } #r-box:focus-within { border-color: var(--accent); }
+#r-say { flex: 1; resize: none; min-height: 28px; max-height: 120px; background: none; border: 0; outline: 0; color: var(--fg); font: inherit; }
+#r-log .proof .btns .go { display: none; }

@@ -189,8 +189,15 @@ function showUpdate() {
 /* what waits on him: a card with its own buttons */
 function showAsks() {
   const stay = atEnd();
-  sync($('asks'), S.asks.map((a) => ({ ...a, key: a.kind + (a.id || '') })), (a) => {
-    const button = (label, kind, run) => el('button', { class: kind, 'data-f': label, onclick: () => { run(); say.focus(); } }, label);
+  sync($('asks'), keyedAsks(S.asks), askCard);
+  const top = S.asks[0];
+  say.placeholder = !top ? 'Tell Zwake what you want done' : top.kind === 'question' ? `Answer ${top.who}, or press a button` : top.kind === 'plan' ? 'Say what to change, or press Go' : 'Tell Zwake what you want done';
+  if (stay) toEnd();
+}
+const keyedAsks = (asks) => asks.map((a) => ({ ...a, key: a.kind + (a.id || '') }));
+const typing = () => (shown === 'room' ? $('r-say') : say);
+function askCard(a) {
+    const button = (label, kind, run) => el('button', { class: kind, 'data-f': label, onclick: () => { run(); typing().focus(); } }, label);
     let title;
     let body;
     let buttons;
@@ -207,14 +214,10 @@ function showAsks() {
       const options = [...a.what.matchAll(/^\s*([a-d])[).]\s+(.+)$/gm)];
       title = `${a.room} needs your call`;
       body = el('p', { class: 'words' }, a.what.replace(/^\s*[a-d][).]\s+.+$\n?/gm, '').trim());
-      const answer = (text) => () => { say.value = text; $('box').requestSubmit(); };
+      const answer = (text) => () => tell('answer', { id: a.id, text });
       buttons = [button('Skip', 'quiet', () => tell('gate', { id: a.id, yes: false })), ...options.map(([, letter, label], i) => button(label, i ? 'quiet' : 'go big', answer(letter))).reverse()];
     }
     return el('div', { class: 'ask', role: 'group', 'aria-label': title }, el('header', null, el('span', { class: 'mark need' }), el('h3', null, title)), body, el('footer', null, ...buttons.filter(Boolean)));
-  });
-  const top = S.asks[0];
-  say.placeholder = !top ? 'Tell Zwake what you want done' : top.kind === 'question' ? `Answer ${top.who}, or press a button` : top.kind === 'plan' ? 'Say what to change, or press Go' : 'Tell Zwake what you want done';
-  if (stay) toEnd();
 }
 
 /* operations */
@@ -241,7 +244,7 @@ function proofBox(c) {
     el('p', null, el('b', { class: `verdict ${p.verdict === 'PASS' ? 'pass' : p.verdict === 'STOPPED' ? 'off' : 'fail'}` }, p.verdict), ` ${bits.join(', ')}`),
     el('p', { class: 'say' }, `You asked: ${p.asked.split('\n')[0]}`),
     p.count > 0 && el('details', null, el('summary', null, 'What changed'), el('ul', null, ...p.files.map(([how, file]) => el('li', null, `${how}  ${file}`)), p.count > p.files.length && el('li', null, `and ${p.count - p.files.length} more`))),
-    el('div', { class: 'btns' }, el('button', { class: 'go', onclick: () => { say.value = `What now? The ${c.name} job ended ${p.verdict}. It was: ${p.asked.split('\n')[0].slice(0, 200)}. Give me the next steps as a short list.`; $('box').requestSubmit(); view('chat'); } }, 'What now?'), p.shots && el('button', { class: 'quiet', onclick: () => tell('card_shots', { id: c.id }) }, 'Screenshots'), p.undo && undo, p.undone && el('em', null, 'Undone'), p.no_undo && el('em', null, `No undo: ${p.no_undo}`)));
+    el('div', { class: 'btns' }, el('button', { class: 'go', onclick: () => whatNow(c) }, 'What now?'), p.shots && el('button', { class: 'quiet', onclick: () => tell('card_shots', { id: c.id }) }, 'Screenshots'), p.undo && undo, p.undone && el('em', null, 'Undone'), p.no_undo && el('em', null, `No undo: ${p.no_undo}`)));
 }
 /* the same jobs inside the chat: running ones, and ended ones until removed or half an hour old */
 function showLive() {
@@ -252,13 +255,16 @@ function showLive() {
     !c.ended && cardTime(c),
     el('button', { class: 'quiet', onclick: () => tell('card_folder', { id: c.id }) }, 'Open folder'),
     el('button', { class: 'quiet', onclick: () => panel('card', c.id) }, c.ended ? 'Result' : 'Watch'),
+    el('button', { class: 'quiet', onclick: () => openRoom(c.name) }, 'Chat'),
     c.stop && el('button', { class: 'quiet', onclick: () => tell('card_stop', { id: c.id }) }, 'Stop'),
     c.clear && el('button', { class: 'quiet', onclick: () => tell('card_clear', { id: c.id }) }, 'Remove'),
     c.proof && proofBox(c)));
 }
 function showCards() {
   showLive();
-  sync($('cards'), S.cards.map((c) => ({ ...c, key: c.id })), (c) => el('article', { class: 'card' },
+  showRooms();
+  const sessions = S.cards.filter((c) => !c.id.startsWith('job:'));
+  sync($('cards'), sessions.map((c) => ({ ...c, key: c.id })), (c) => el('article', { class: 'card' },
     el('div', { class: 'top' },
       el('span', { class: `mark ${c.needs ? 'need' : c.state}` }),
       el('button', { class: 'name', 'data-f': 'name', onclick: () => panel('card', c.id) }, c.name),
@@ -269,10 +275,86 @@ function showCards() {
   const need = S.cards.filter((c) => c.needs).length;
   const work = S.cards.filter((c) => c.state === 'working' || c.state === 'stopping').length;
   $('ops-sum').textContent = S.cards.length ? [work ? `${work} working` : 'Nothing working right now', need && `${need} ${need === 1 ? 'needs' : 'need'} you`].filter(Boolean).join(', ') : '';
-  $('ops-empty').hidden = S.cards.length > 0;
-  $('cards').hidden = !S.cards.length;
+  $('ops-empty').hidden = S.cards.length > 0 || (S.desk.room || []).length > 0;
+  $('cards').hidden = !sessions.length;
   moveTime();
 }
+
+/* a chat for each room: its own messages, its questions, and buttons for what can be done now */
+let inRoom = '';
+const jobOf = (name) => {
+  const jobs = S.cards.filter((c) => c.id.startsWith('job:') && c.name === name);
+  return jobs.find((c) => !c.ended) || jobs.sort((a, b) => b.ended - a.ended)[0];
+};
+const asksOf = (name) => S.asks.filter((a) => (a.kind === 'plan' ? a.jobs.some((j) => j.room === name) : a.room === name));
+function stateOf(room) {
+  const c = jobOf(room.text);
+  if (asksOf(room.text).length) return ['need', 'Needs you'];
+  if (c && !c.ended) return ['working', c.doing];
+  if (c) return [c.state, c.proof ? `${STATE[c.state]}, ${c.proof.verdict}` : STATE[c.state]];
+  return ['', room.status || 'Idle'];
+}
+function showRooms() {
+  const rooms = (S.desk.room || []).map((r) => ({ key: r.text, name: r.text, state: stateOf(r) }));
+  sync($('rooms'), rooms, (r) => el('button', { class: 'tile-room', 'data-f': 'room', onclick: () => openRoom(r.name) },
+    el('span', { class: `mark ${r.state[0]}` }), el('b', null, r.name), el('small', null, r.state[1])));
+}
+function openRoom(name) {
+  inRoom = name;
+  $('r-say').value = '';
+  view('room');
+  $('r-log').scrollTop = $('r-log').scrollHeight;
+  $('r-say').focus();
+}
+const sayRoom = (text) => tell('send', { text: `About ${inRoom}: ${text}`, cid: ++cid });
+function whatNow(c) {
+  openRoom(c.name);
+  sayRoom(`what now? The job ended ${c.proof.verdict}. Give me the next steps as a short list.`);
+}
+function showRoom() {
+  if (shown !== 'room') return;
+  const i = (S.desk.room || []).findIndex((r) => r.text === inRoom);
+  if (i < 0) return view('ops');
+  const room = S.desk.room[i];
+  const mine = `About ${inRoom}: `;
+  const c = jobOf(inRoom);
+  const running = c && !c.ended;
+  const log = $('r-log');
+  const stay = log.scrollHeight - log.scrollTop - log.clientHeight < 90;
+  $('r-name').textContent = inRoom;
+  $('r-state').textContent = stateOf(room)[1];
+  $('r-say').placeholder = `Tell Zwake about ${inRoom}`;
+  const items = S.chat.filter((m) => m.from === inRoom || (m.role === 'you' && m.text.startsWith(mine)))
+    .map((m) => ({ key: m.id, role: m.role, from: m.role === 'note' ? 'Zwake' : m.from, text: m.role === 'you' ? m.text.slice(mine.length) : m.text }));
+  if (S.turn && S.turn.about === inRoom) items.push({ key: 'live', role: S.turn.text ? 'zwake' : 'note', from: 'Zwake', text: S.turn.text || 'Thinking' });
+  if (running) items.push({ key: 'doing', role: 'note', from: 'Zwake', text: `Now: ${c.doing}` });
+  if (c && c.proof) items.push({ key: 'proof', card: c });
+  if (!items.length) items.push({ key: 'none', role: 'note', from: 'Zwake', text: `Nothing said about ${inRoom} yet. Press a button or type below.` });
+  sync(log, items, (m) => (m.card ? proofBox(m.card) : bubble(m)));
+  sync($('r-asks'), keyedAsks(asksOf(inRoom)), askCard);
+  const job = (label, goal) => [label, () => tell('room_run', { i, text: inRoom, goal })];
+  const card = (label, cmd) => [label, () => tell(cmd, { id: c.id })];
+  const acts = running
+    ? [["What's happening", () => panel('card', c.id)], c.stop && card('Stop', 'card_stop')]
+    : [c && c.proof && ['What now?', () => whatNow(c)],
+      c && c.proof && c.proof.verdict !== 'PASS' && job('Fix what failed', `Fix what failed in the last job: ${c.task.split('\n')[0]}`),
+      job('Continue from dropoff', "Continue from the newest entry in this folder's dropoff.md and finish it"),
+      ['Check the work', () => sayRoom('check the work and list what is missing, change nothing')]];
+  if (c) acts.push(card('Show files', 'card_folder'));
+  sync($('r-acts'), acts.filter(Boolean).map(([label, run], n) => ({ key: `${label}${c ? c.id : ''}${i}`, label, run, first: n === 0 })),
+    (b) => el('button', { class: b.first ? 'act go' : 'act', 'data-f': b.label, onclick: b.run }, b.label));
+  if (stay) log.scrollTop = log.scrollHeight;
+}
+$('r-box').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const text = $('r-say').value.trim();
+  if (!text) return;
+  $('r-say').value = '';
+  const question = asksOf(inRoom).find((a) => a.kind === 'question');
+  if (question) tell('answer', { id: question.id, text });
+  else sayRoom(text);
+});
+$('r-say').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('r-box').requestSubmit(); } });
 
 /* the side panel */
 let open = null; // { name, arg, update }
@@ -396,6 +478,7 @@ const PANELS = {
     tell('rules');
     body.append(...section('Models', el('label', { class: 'check' }, auto, ' Zwake picks the model for each job')),
       ...section('Your rules for every Zwake (ZWAKE.md)', where, rules, save),
+      ...section('Intro', el('button', { class: 'wide', onclick: () => { panel(null); $('intro').classList.remove('out', 'named', 'blade'); intro(); } }, 'Replay intro')),
       ...section('Colours', themes), ...section('Calendar', cals, link, again), ...section('Keys', el('dl', { class: 'facts' }, ...keys.flatMap(([k, what]) => [el('dt', null, k), el('dd', null, what)]))),
       ...section('Closing', el('p', { class: 'say' }, 'Closing the window lets running work finish. Open Zwake again to see it.'), el('button', { class: 'wide bad', onclick: () => tell('quit') }, 'Stop all work and quit')),
       ...section(`Version ${S.about.version}`, el('p', { class: 'say' }, S.about.news)));
@@ -490,6 +573,8 @@ function view(name) {
   shown = name;
   $('chat').hidden = name !== 'chat';
   $('ops').hidden = name !== 'ops';
+  $('room').hidden = name !== 'room';
+  if (name === 'room') showRoom();
   $('calendar').hidden = name !== 'calendar';
   if (name === 'calendar') showCalendar();
   $('metrics').hidden = name !== 'metrics';
@@ -502,7 +587,7 @@ function view(name) {
 }
 function marks() {
   for (const b of document.querySelectorAll('.nav')) {
-    const on = b.dataset.view ? b.dataset.view === shown : !!open && open.name === b.dataset.panel;
+    const on = b.dataset.view ? b.dataset.view === (shown === 'room' ? 'ops' : shown) : !!open && open.name === b.dataset.panel;
     b.classList.toggle('on', on && b.id !== 'side-timer');
     b.setAttribute(b.dataset.view ? 'aria-current' : 'aria-expanded', String(on));
   }
@@ -513,7 +598,7 @@ addEventListener('keydown', (e) => {
   if (!$('intro').hidden) { e.preventDefault(); return endIntro(); }
   if ($('welcome').open) return undefined;
   const key = { F1: 'today', F2: 'tasks', F3: 'study', F4: 'projects' }[e.key];
-  if (key) { e.preventDefault(); panel(key); } else if (e.ctrlKey && (e.key >= '1' && e.key <= '5')) { e.preventDefault(); view(['chat', 'ops', 'calendar', 'metrics', 'usage'][e.key - 1]); } else if (e.key === 'Escape') { if (open) panel(null); else if (S.turn) tell('stop'); }
+  if (key) { e.preventDefault(); panel(key); } else if (e.ctrlKey && (e.key >= '1' && e.key <= '5')) { e.preventDefault(); view(['chat', 'ops', 'calendar', 'metrics', 'usage'][e.key - 1]); } else if (e.key === 'Escape') { if (open) panel(null); else if (shown === 'room') view('ops'); else if (S.turn) tell('stop'); }
   return undefined;
 });
 
@@ -897,6 +982,8 @@ window.zwake = {
     Object.assign(S, parts);
     for (const name of Object.keys(parts)) if (show[name]) show[name]();
     if (open) open.update();
+    if (parts.desk) showRooms();
+    showRoom();
     if (!started) {
       started = true;
       sizeStart();

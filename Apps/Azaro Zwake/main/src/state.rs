@@ -141,6 +141,8 @@ pub struct DeskTurn {
     pub activity: String,
     /// what he asked for, to hand to a team if it turns out big
     pub asked: String,
+    /// the room whose own chat this answer belongs to
+    pub about: Option<String>,
 }
 
 pub enum AppMsg {
@@ -760,6 +762,10 @@ impl MainState {
         if text.is_empty() {
             return;
         }
+        // said inside a room's own chat: never an answer to another room's question
+        if self.room_of(&text).is_some() {
+            return self.send_to_desk(&text);
+        }
         let word = text.to_ascii_lowercase();
         let yes = matches!(word.as_str(), "y" | "yes" | "allow" | "ok" | "go");
         let no = matches!(word.as_str(), "n" | "no" | "deny");
@@ -780,6 +786,12 @@ impl MainState {
             return;
         }
         self.send_to_desk(&text);
+    }
+
+    /// The room a message from a room's own chat names, `About <room>: ...`
+    fn room_of(&self, text: &str) -> Option<String> {
+        let said = text.strip_prefix("About ")?;
+        self.desk.rooms.iter().find(|r| said.strip_prefix(r.name.as_str()).is_some_and(|rest| rest.starts_with(": "))).map(|r| r.name.clone())
     }
 
     /// The Yes and No on the plan: yes starts every job, no asks the desk what to change
@@ -1082,6 +1094,11 @@ impl MainState {
         } else {
             format!("<zwake>\n{brief}\n{CHECK_RULES}\n{DO_RULES}\n</zwake>\n\n{earlier}Recent conversation:\n{history}\n\nEng.Awni says: {user_prompt}")
         };
+        let about = self.room_of(&user_prompt);
+        let full_prompt = match &about {
+            Some(room) => format!("{full_prompt}\n\nHe is in the {room} room's own chat: talk about {room} only"),
+            None => full_prompt,
+        };
         let free = user_prompt.to_lowercase().starts_with("you do it");
         let team_wanted = user_prompt.to_lowercase().starts_with("team:");
         let full_prompt = if team_wanted { format!("{full_prompt}\n\nHe wants a team for this one: do not do it yourself, propose it with RUN:") } else { full_prompt };
@@ -1097,6 +1114,7 @@ impl MainState {
             draft: String::new(),
             activity: String::new(),
             asked: user_prompt.clone(),
+            about,
         });
 
         if self.offline {
@@ -1335,8 +1353,10 @@ impl MainState {
                     if self.desk_turn.as_ref().is_none_or(|t| t.id != turn) {
                         continue;
                     }
-                    self.desk_turn = None;
+                    let about = self.desk_turn.take().and_then(|t| t.about);
+                    let first = self.chat.len();
                     self.finish_turn(reply);
+                    self.tag(first, about);
                     if !self.queued.is_empty() {
                         let next = std::mem::take(&mut self.queued).join("\n\n");
                         self.launch_desk_prompt(next, false);
@@ -1387,6 +1407,15 @@ impl MainState {
             }
         }
         changed
+    }
+
+    /// Puts Zwake's answers since `first` into that room's chat too
+    fn tag(&mut self, first: usize, about: Option<String>) {
+        let Some(room) = about else { return };
+        for m in self.chat.iter_mut().skip(first).filter(|m| m.role != MsgRole::You) {
+            m.sender = room.clone();
+        }
+        self.save_chat();
     }
 
     fn finish_turn(&mut self, reply: Result<String, String>) {
@@ -1525,6 +1554,9 @@ impl MainState {
                     let msg = desk::wake_prompt(&job.room_name, &job.goal, confirmed, &summary);
                     if self.desk_turn.is_none() && !self.offline {
                         self.launch_desk_prompt(msg, true);
+                        if let Some(turn) = &mut self.desk_turn {
+                            turn.about = Some(job.room_name.clone());
+                        }
                     } else {
                         self.push_chat(MsgRole::System, &job.room_name, &summary);
                     }
@@ -1548,6 +1580,25 @@ fn halt(stop: &Stopper, cancel: &AtomicBool) {
 
 #[cfg(test)]
 pub mod tests {
+    #[test]
+    fn a_room_chat_never_answers_another_rooms_question() {
+        let root = std::env::temp_dir().join(format!("zwake-roomchat-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("lab")).unwrap();
+        let mut s = MainState::with_paths(root.join("data"), root.join("ws"), None, true, Arc::new(|| {}));
+        s.command("room", &format!("lab {}", root.join("lab").display())).unwrap().unwrap();
+        let (reply, asked) = std::sync::mpsc::channel();
+        s.ask_you(1, PendingGate::Product { room: "uni".into(), who: "z".into(), question: "which?".into(), reply });
+        s.send_input("About lab: what is left");
+        assert!(asked.try_recv().is_err() && s.gates.len() == 1);
+        assert_eq!(s.desk_turn.as_ref().unwrap().about.as_deref(), Some("lab"));
+        let first = s.chat.len();
+        s.push_chat(MsgRole::Desk, ZWAKE, "two things");
+        s.tag(first, Some("lab".into()));
+        assert_eq!(s.chat.last().unwrap().sender, "lab");
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn model_changes_a_rooms_agent_and_an_unknown_command_never_reaches_a_model() {
         let root = std::env::temp_dir().join(format!("zwake-model-{}", std::process::id()));

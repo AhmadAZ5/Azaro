@@ -24,6 +24,8 @@
     for (let i = 0; i < 3; i++) $('#w-next').click();
     seen.welcomeClosed = !$('#welcome').open;
 
+    type('/room Uni .');
+    await wait('room added', () => !$('#work').checkVisibility() && document.querySelector('.tile-room'));
     seen.first = type('check my uni folder');
     seen.working = !$('#work').hidden;
     await wait('Rust took the message', () => settled() && !$('#stop').hidden);
@@ -31,17 +33,28 @@
     await wait('plan card', () => $('.ask'));
     seen.reply = $('#new .m.zwake').textContent;
     seen.hacked = window.hacked === 1 || !!$('#new script');
-    seen.plan = $('.ask p').textContent;
-    [...document.querySelectorAll('.ask button')].find((b) => b.textContent === 'Yes, start').click();
-    await wait('job card', () => $('.card .mark.working'));
+    seen.plan = $('.ask .plan').textContent;
+    const press = (where, label) => [...document.querySelectorAll(`${where} button`)].find((b) => b.textContent === label).click();
+    press('.ask', 'Go');
+    await wait('job line', () => $('#livejobs .mark.working'));
     $('[data-view=ops]').click();
-    seen.card = $('.card').textContent;
-    [...document.querySelectorAll('.card button')].find((b) => b.textContent === 'Stop').click();
-    await wait('stopped card', () => $('.card .mark.stopped'));
+    seen.card = $('.tile-room').textContent;
+    $('.tile-room').click();
+    await wait('room chat', () => !$('#room').hidden && $('#r-name').textContent === 'Uni');
+    press('#r-acts', 'Stop');
+    await wait('stopped room', () => [...document.querySelectorAll('#r-acts button')].some((b) => b.textContent === 'Continue from dropoff'));
+    seen.room = $('#r-log').textContent.slice(0, 200);
+    $('.brand').click();
+    seen.home = !$('#chat').hidden;
 
     $('[data-panel=settings]').click();
     [...document.querySelectorAll('.theme')].find((b) => b.textContent.startsWith('Azaro')).click();
     await wait('theme', () => document.documentElement.style.getPropertyValue('--accent') === '#00F1E7');
+
+    press('#panel', 'Replay intro');
+    await wait('intro again', () => !$('#intro').hidden);
+    $('#intro').click();
+    await wait('intro closed', () => $('#intro').hidden);
 
     $('[data-view=chat]').click();
     const big = 'word '.repeat(10000) + 'end';
