@@ -102,6 +102,11 @@ impl MainState {
         !left("5h").is_some_and(|n| n < FIVE_HOUR_FLOOR) && !left("week").is_some_and(|n| n < WEEK_FLOOR)
     }
 
+    /// Queued work keeps a closed window's process alive, or the night would end with it
+    pub fn night_pending(&self) -> bool {
+        !self.night.paused && !self.night.queue.is_empty()
+    }
+
     /// Once a second: park a stuck job, or start the next one
     pub fn night_tick(&mut self) {
         stay_awake(!self.night.paused && !self.night.queue.is_empty());

@@ -170,7 +170,14 @@ fn build_page(window: &Window, context: &mut WebContext, proxy: &EventLoopProxy<
     }
 }
 
+/// When this exe was last written, a later time means an update was installed over it
+fn built(exe: &std::path::Path) -> Option<std::time::SystemTime> {
+    fs::metadata(exe).and_then(|m| m.modified()).ok()
+}
+
 fn main() {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let started_as = built(&exe);
     let args = args();
     let data = args.data.clone().or_else(|| state::resolve_data_folder().ok()).unwrap_or_else(|| PathBuf::from("azaro-zwake-data"));
     let main_dir = data.join("main");
@@ -225,6 +232,21 @@ fn main() {
                 }
             }
             Event::UserEvent(Ui::Show) => {
+                // opening it again is the moment to load an update, but never at the cost of running work
+                if built(&exe).is_some_and(|now| Some(now) != started_as) {
+                    if state.busy() {
+                        state.status_line = "An update is ready. It loads once this work ends and you open Zwake again".into();
+                    } else {
+                        // the new one must find the lock free, or it hands over to this dying one
+                        if let Ok(lock) = &lock {
+                            let _ = lock.unlock();
+                        }
+                        if azaro_zwake::link::new_hidden(&exe).args(std::env::args_os().skip(1)).spawn().is_ok() {
+                            *flow = ControlFlow::Exit;
+                            return;
+                        }
+                    }
+                }
                 hidden = false;
                 quitting = None;
                 window.set_visible(true);
@@ -290,7 +312,7 @@ fn main() {
             window.set_focus();
         }
         seen_gates = state.gates.len();
-        if hidden && !state.busy() && quitting.is_none_or(|at| at.elapsed() >= QUIT_GRACE) {
+        if hidden && !state.busy() && (quitting.is_some() || !state.night_pending()) && quitting.is_none_or(|at| at.elapsed() >= QUIT_GRACE) {
             *flow = ControlFlow::Exit;
             return;
         }
