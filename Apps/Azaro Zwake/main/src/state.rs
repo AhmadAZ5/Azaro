@@ -157,6 +157,7 @@ pub enum AppMsg {
     CalSynced(Result<Vec<CalEvent>, String>),
     Note(String),
     Limits(serde_json::Value),
+    Doctor { report: String, problem: String },
     /// the save point of a room job, taken before its team starts
     Saved(u64, crate::proof::Before),
 }
@@ -203,6 +204,7 @@ const CHECK_RULES: &str = "6- To look at folders without changing anything, prop
 const HELP: &str = "Room team: /model /add /remove /mute /promote\n\
 Safety: /save <room> /undo <room> /limiter /limits\n\
 Night: /night <room> <job>, /night, /night pause|go|clear\n\
+Fix: /doctor [what is wrong]\n\
 Your day: /task /remind /cal /metrics /usage /room /open\n\
 Also: /check /timer /sync /drop /copy /settings /stop /clear /help";
 
@@ -285,6 +287,9 @@ pub struct MainState {
     /// by job id, kept as long as its card so Undo works
     pub befores: std::collections::HashMap<u64, crate::proof::Before>,
     pub night: crate::night::Night,
+    /// a newer exe was installed over this one
+    pub update_ready: bool,
+    pub stopping_for_update: bool,
     pub allowed_more: std::collections::HashSet<(u64, String)>,
     pub sent: HashMap<String, SentCommand>,
     pub next_job_id: u64,
@@ -379,6 +384,8 @@ impl MainState {
             finished: Vec::new(),
             befores: Default::default(),
             night: Default::default(),
+            update_ready: false,
+            stopping_for_update: false,
             allowed_more: Default::default(),
             sent: HashMap::new(),
             next_job_id: 1,
@@ -407,6 +414,7 @@ impl MainState {
         s.read_limits();
         s.load_chat();
         s.load_night();
+        s.load_resume();
         s.chat.retain(|m| !(m.role == MsgRole::You && (m.text == "Allowed" || m.text == "Denied")));
         s.refresh();
         if !offline && !s.desk.cal_urls.is_empty() {
@@ -1336,6 +1344,12 @@ impl MainState {
                 }
                 AppMsg::Note(line) => self.push_chat(MsgRole::System, ZWAKE, &line),
                 AppMsg::Limits(found) => self.limits = found,
+                AppMsg::Doctor { report, problem } => {
+                    self.push_chat(MsgRole::System, ZWAKE, &report);
+                    if !problem.is_empty() && self.desk_turn.is_none() {
+                        self.launch_desk_prompt(format!("Quick checks of Zwake and this laptop:\n{report}\n\nWhat he says is wrong: {problem}\nFind the cause and say what to do"), true);
+                    }
+                }
                 AppMsg::Saved(id, before) => {
                     self.befores.insert(id, before);
                 }

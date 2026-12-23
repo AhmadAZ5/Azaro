@@ -44,7 +44,7 @@ pub fn verdict(summary: &str, confirmed: bool, stopped: bool) -> &'static str {
     }
 }
 
-fn changed(before: &Before) -> Vec<(&'static str, String)> {
+pub fn changed(before: &Before) -> Vec<(&'static str, String)> {
     let Ok(name) = &before.save else { return Vec::new() };
     let Ok(changes) = save::changes(&before.room, name) else { return Vec::new() };
     let shown = |p: &PathBuf| p.display().to_string().replace('\\', "/");

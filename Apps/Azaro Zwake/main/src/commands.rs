@@ -210,6 +210,7 @@ impl MainState {
             "limiter" => self.limiter(arg),
             "limits" => self.ask_limits(),
             "night" => self.night_command(arg),
+            "doctor" => self.run_doctor(arg),
             "task" | "remind" | "room" | "open" => self.day(word, arg),
             "stop" => {
                 self.stop_turn();

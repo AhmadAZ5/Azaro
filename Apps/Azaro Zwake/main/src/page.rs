@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// One line about this version, on the start screen (CLAUDE.md rule 8)
-pub const NEWS: &str = "Coursework gets a check list you approve and can pass it, and my questions have real buttons.";
+pub const NEWS: &str = "I can now stop, write a dropoff and update myself, and /doctor checks what is wrong.";
 
 /// Longer than any real message, short enough that a broken page can't fill the memory
 const MAX_COMMAND: usize = 4_000_000;
@@ -46,6 +46,7 @@ pub enum Cmd {
     CardFolder(String),
     CardUndo(String),
     AllowJob(u64),
+    Update,
     CardShots(String),
     OpenDropPoint,
     Metrics,
@@ -82,6 +83,7 @@ impl Cmd {
             "plan" => Cmd::Plan(flag("yes")?),
             "gate" => Cmd::Gate { id: number("id")?, yes: flag("yes")? },
             "allow_job" => Cmd::AllowJob(number("id")?),
+            "update" => Cmd::Update,
             "detach" => Cmd::Detach(text("name")?),
             "toggle" => Cmd::Toggle { list: list()?, i: index("i")?, text: text("text")? },
             "delete" => Cmd::Delete { list: list()?, i: index("i")?, text: text("text")? },
@@ -129,7 +131,7 @@ impl Cmd {
 /// Does what the page asked. Ready, Quit and Check belong to the window and do nothing here
 pub fn apply(s: &mut MainState, cmd: Cmd) {
     match cmd {
-        Cmd::Ready | Cmd::Quit | Cmd::Check(_) => {}
+        Cmd::Ready | Cmd::Quit | Cmd::Update | Cmd::Check(_) => {}
         Cmd::Send { text, .. } => {
             let mut text = text;
             if !s.attached.is_empty() {
@@ -274,6 +276,7 @@ pub fn sections(s: &MainState) -> Vec<(&'static str, Value)> {
         ("talk", s.talk_from.into()),
         ("turn", turn(s)),
         ("asks", asks(s)),
+        ("update", serde_json::json!(s.update_ready.then(|| s.room_jobs.iter().map(|j| j.room_name.clone()).collect::<Vec<_>>()))),
         ("cards", cards(s, unix_now())),
         ("desk", desk(s)),
         ("timer", json!({"total": s.timer.total_secs, "left": s.timer.remaining, "running": s.timer.running})),

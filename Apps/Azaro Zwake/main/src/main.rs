@@ -14,6 +14,7 @@ mod proof;
 mod platform;
 mod speak;
 mod state;
+mod update;
 
 use page::{Cmd, Pusher};
 use state::MainState;
@@ -175,6 +176,15 @@ fn built(exe: &std::path::Path) -> Option<std::time::SystemTime> {
     fs::metadata(exe).and_then(|m| m.modified()).ok()
 }
 
+/// Starts the newly installed exe in this one's place
+fn restart(exe: &std::path::Path, lock: &std::io::Result<fs::File>) -> bool {
+    // the new one must find the lock free, or it hands over to this dying one
+    if let Ok(lock) = lock {
+        let _ = lock.unlock();
+    }
+    azaro_zwake::link::new_hidden(exe).args(std::env::args_os().skip(1)).spawn().is_ok()
+}
+
 fn main() {
     let exe = std::env::current_exe().unwrap_or_default();
     let started_as = built(&exe);
@@ -214,6 +224,7 @@ fn main() {
     let mut page_ready = false;
     let mut hidden = false;
     let mut quitting: Option<Instant> = None;
+    let mut updating: Option<Instant> = None;
     let mut dirty = false;
     let mut last_push = Instant::now();
     let mut seen_gates = 0;
@@ -225,6 +236,7 @@ fn main() {
             Event::UserEvent(Ui::Wake) => {}
             Event::UserEvent(Ui::Tick) => {
                 state.tick();
+                state.update_ready = state.update_ready || built(&exe).is_some_and(|now| Some(now) != started_as);
                 dirty = true;
                 // a page that can't start must still leave a window you can see and close
                 if !page_ready && !hidden && opened_at.elapsed() > Duration::from_secs(4) {
@@ -237,11 +249,7 @@ fn main() {
                     if state.busy() {
                         state.status_line = "An update is ready. It loads once this work ends and you open Zwake again".into();
                     } else {
-                        // the new one must find the lock free, or it hands over to this dying one
-                        if let Ok(lock) = &lock {
-                            let _ = lock.unlock();
-                        }
-                        if azaro_zwake::link::new_hidden(&exe).args(std::env::args_os().skip(1)).spawn().is_ok() {
+                        if restart(&exe, &lock) {
                             *flow = ControlFlow::Exit;
                             return;
                         }
@@ -272,6 +280,16 @@ fn main() {
                         let _ = webview.focus();
                         if args.self_check.is_some() {
                             let _ = webview.evaluate_script(include_str!("../ui/selfcheck.js"));
+                        }
+                    }
+                    Some(Cmd::Update) if updating.is_none() => {
+                        if !state.busy() {
+                            updating = Some(Instant::now());
+                        } else {
+                            match state.drop_off_and_stop() {
+                                Ok(()) => updating = Some(Instant::now()),
+                                Err(why) => state.status_line = why,
+                            }
                         }
                     }
                     Some(Cmd::Quit) => {
@@ -306,6 +324,15 @@ fn main() {
             _ => return,
         }
         dirty |= state.drain_messages();
+        // the stopped programs get a moment to die, and one that will not is not waited for
+        if updating.is_some_and(|at| at.elapsed() >= QUIT_GRACE && (!state.busy() || at.elapsed() >= QUIT_GRACE * 10)) {
+            updating = None;
+            if restart(&exe, &lock) {
+                *flow = ControlFlow::Exit;
+                return;
+            }
+            state.status_line = "The new version would not start".into();
+        }
         if state.gates.len() > seen_gates && hidden && quitting.is_none() {
             hidden = false;
             window.set_visible(true);

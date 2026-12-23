@@ -124,7 +124,7 @@ impl MainState {
             }
             return;
         }
-        if self.night.paused || self.night.queue.is_empty() || !self.room_jobs.is_empty() || self.desk_turn.is_some() {
+        if self.stopping_for_update || self.night.paused || self.night.queue.is_empty() || !self.room_jobs.is_empty() || self.desk_turn.is_some() {
             return;
         }
         if self.night.asked_limits.is_none_or(|at| at.elapsed() > LIMITS_EVERY) {

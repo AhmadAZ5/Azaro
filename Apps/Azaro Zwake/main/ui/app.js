@@ -133,7 +133,7 @@ $('box').addEventListener('submit', (e) => { e.preventDefault(); const text = sa
 $('box').addEventListener('mousedown', (e) => { if (e.target === $('box') || e.target.id === 'hint') { e.preventDefault(); say.focus(); } });
 say.addEventListener('input', sizeBox);
 /* typing / lists the commands */
-const COMMANDS = [['/model', '[room agent model] who works where'], ['/add', 'room name [model]'], ['/remove', 'room agent'], ['/mute', 'room agent, again to undo'], ['/promote', 'room agent, the right hand'], ['/save', 'room, keep a copy'], ['/undo', 'room, back to the last copy'], ['/limiter', '[1 to 100 or off] your daily limit'], ['/limits', 'what is left'], ['/night', '[room what to do] queue it for the night'], ['/task', 'what to do'], ['/remind', '[date] time, then what'], ['/cal', 'open the calendar'], ['/metrics', 'cost, tokens, time and builds'], ['/usage', 'memory, CPU, disks and apps'], ['/room', 'name folder'], ['/open', 'room, in Zwake Code'], ['/check', 'folder and question, agents read and report'], ['/timer', 'minutes, a focus timer'], ['/sync', 'read your calendars again'], ['/drop', 'path, save a file'], ['/copy', 'the last answer'], ['/settings', 'colours and calendars'], ['/stop', 'stop the answer'], ['/clear', 'empty this chat'], ['/help', 'list these']];
+const COMMANDS = [['/model', '[room agent model] who works where'], ['/add', 'room name [model]'], ['/remove', 'room agent'], ['/mute', 'room agent, again to undo'], ['/promote', 'room agent, the right hand'], ['/save', 'room, keep a copy'], ['/undo', 'room, back to the last copy'], ['/limiter', '[1 to 100 or off] your daily limit'], ['/limits', 'what is left'], ['/night', '[room what to do] queue it for the night'], ['/doctor', '[what is wrong] check Zwake and the laptop'], ['/task', 'what to do'], ['/remind', '[date] time, then what'], ['/cal', 'open the calendar'], ['/metrics', 'cost, tokens, time and builds'], ['/usage', 'memory, CPU, disks and apps'], ['/room', 'name folder'], ['/open', 'room, in Zwake Code'], ['/check', 'folder and question, agents read and report'], ['/timer', 'minutes, a focus timer'], ['/sync', 'read your calendars again'], ['/drop', 'path, save a file'], ['/copy', 'the last answer'], ['/settings', 'colours and calendars'], ['/stop', 'stop the answer'], ['/clear', 'empty this chat'], ['/help', 'list these']];
 let chosen = 0;
 const offered = () => (/^\/\S*$/.test(say.value) ? COMMANDS.filter(([c]) => c.startsWith(say.value.toLowerCase())) : []);
 function showSlash() {
@@ -171,6 +171,21 @@ const HERE = {
 say.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('box').requestSubmit(); } });
 $('stop').onclick = () => { tell('stop'); say.focus(); };
 
+/* a newer version was installed while this one was open */
+let later = false;
+function showUpdate() {
+  const jobs = S.update;
+  $('update').hidden = !jobs || later;
+  if ($('update').hidden) return;
+  const same = JSON.stringify(jobs);
+  if ($('update').same === same) return;
+  $('update').same = same;
+  const go = el('button', { class: 'go big', onclick: () => { go.disabled = true; go.textContent = 'Updating'; tell('update'); } }, jobs.length ? 'Stop, dropoff and update' : 'Update now');
+  $('update').replaceChildren(el('div', { class: 'ask', role: 'group', 'aria-label': 'Update' },
+    el('header', null, el('h3', null, 'A new Zwake is installed')),
+    el('p', { class: 'words' }, jobs.length ? `${jobs.join(', ')} still working. I write where each stands in its dropoff.md, stop, update, and offer them back with a Go button.` : 'Nothing is running, this takes a few seconds.'),
+    el('footer', null, el('button', { class: 'quiet', onclick: () => { later = true; showUpdate(); } }, 'Later'), go)));
+}
 /* what waits on him: a card with its own buttons */
 function showAsks() {
   const stay = atEnd();
@@ -864,6 +879,7 @@ function showLimits() {
   }));
 }
 show.limits = showLimits;
+show.update = showUpdate;
 show.talk = () => showChat();
 show.rules = () => { if (open && open.name === 'settings') open.update(); };
 setInterval(() => { if (!$('usage').hidden && !document.hidden) tell('limits'); }, 300000);
