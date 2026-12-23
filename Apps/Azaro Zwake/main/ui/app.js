@@ -356,6 +356,9 @@ $('r-box').addEventListener('submit', (e) => {
 });
 $('r-say').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('r-box').requestSubmit(); } });
 
+// the Zwake logo means home: the clean opening, what was said folds under Earlier chat
+document.querySelector('.brand').addEventListener('click', () => { if ($('new').childElementCount && !S.turn) $('fresh').click(); else $('old').hidden = true; earlier(); });
+
 /* the side panel */
 let open = null; // { name, arg, update }
 let picked = ymd(new Date());

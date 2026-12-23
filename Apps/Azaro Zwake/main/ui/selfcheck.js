@@ -45,7 +45,8 @@
     await wait('stopped room', () => [...document.querySelectorAll('#r-acts button')].some((b) => b.textContent === 'Continue from dropoff'));
     seen.room = $('#r-log').textContent.slice(0, 200);
     $('.brand').click();
-    seen.home = !$('#chat').hidden;
+    await wait('clean opening', () => !$('#chat').hidden && !$('#start').hidden && !$('#new > *'));
+    seen.home = !$('#start').hidden;
 
     $('[data-panel=settings]').click();
     [...document.querySelectorAll('.theme')].find((b) => b.textContent.startsWith('Azaro')).click();

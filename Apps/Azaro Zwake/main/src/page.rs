@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// One line about this version, on the start screen (CLAUDE.md rule 8)
-pub const NEWS: &str = "Each room has its own chat with big buttons, click Zwake to come back, and Settings can replay the intro.";
+pub const NEWS: &str = "Click Zwake to get the clean opening back. Each room has its own chat with big buttons.";
 
 /// Longer than any real message, short enough that a broken page can't fill the memory
 const MAX_COMMAND: usize = 4_000_000;
