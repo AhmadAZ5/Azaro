@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// One line about this version, on the start screen (CLAUDE.md rule 8)
-pub const NEWS: &str = "I pick the model for each job now, and your ZWAKE.md rules are in Settings.";
+pub const NEWS: &str = "Old talk folds away, New chat starts clean, and I only read the talk you are in.";
 
 /// Longer than any real message, short enough that a broken page can't fill the memory
 const MAX_COMMAND: usize = 4_000_000;
@@ -46,6 +46,7 @@ pub enum Cmd {
     Usage,
     EndApp(String),
     Limits,
+    NewChat,
     Rules,
     SaveRules(String),
     AutoModels(bool),
@@ -102,6 +103,7 @@ impl Cmd {
             "usage" => Cmd::Usage,
             "end_app" => Cmd::EndApp(text("name")?),
             "limits" => Cmd::Limits,
+            "new_chat" => Cmd::NewChat,
             "rules" => Cmd::Rules,
             "save_rules" => Cmd::SaveRules(text("text")?),
             "auto_models" => Cmd::AutoModels(v["on"].as_bool()?),
@@ -178,6 +180,7 @@ pub fn apply(s: &mut MainState, cmd: Cmd) {
         Cmd::Metrics => s.stats = stats::gather(s),
         Cmd::Usage => s.usage = s.sampler.sample(),
         Cmd::Limits => s.read_limits(),
+        Cmd::NewChat => s.new_chat(),
         Cmd::Rules => s.read_rules(),
         Cmd::SaveRules(text) => s.save_rules(&text),
         Cmd::AutoModels(on) => s.set_auto_models(on),
@@ -246,6 +249,7 @@ pub fn sections(s: &MainState) -> Vec<(&'static str, Value)> {
         ("limits", s.limits.clone()),
         ("rules", s.rules.clone()),
         ("chat", s.chat.iter().map(message).collect()),
+        ("talk", s.talk_from.into()),
         ("turn", turn(s)),
         ("asks", asks(s)),
         ("cards", cards(s, unix_now())),

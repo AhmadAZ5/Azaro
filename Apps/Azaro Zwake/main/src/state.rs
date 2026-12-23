@@ -193,6 +193,8 @@ Also: /check /timer /sync /drop /copy /settings /stop /clear /help";
 
 /// He asked for results, not questions. After this many in one job something is off and it goes to him
 const AUTO_ANSWERS: u32 = 3;
+/// this long without talking and the next message starts a new chat
+const TALK_QUIET_SECS: u64 = 30 * 60;
 const AUTO_ANSWER: &str = "Zwake answering for Eng.Awni: take the option you recommend (the safest one if you recommend none) and carry on. \
     Never delete, submit, send, push to main, spend money or use saved keys or passwords. List every choice you made this way in your final report.";
 
@@ -292,6 +294,10 @@ pub struct MainState {
     pub sampler: crate::usage::Sampler,
     /// what is left on each subscription, null until asked
     pub limits: serde_json::Value,
+    /// the first message of the talk on screen, older ones are folded away and the AI is not told them
+    pub talk_from: u64,
+    /// when he or Zwake last said something, a long silence starts a new talk
+    talked: std::time::SystemTime,
     /// the Settings panel's copy of ZWAKE.md, empty until opened
     pub rules: serde_json::Value,
     watch: crate::speak::Watch,
@@ -370,6 +376,8 @@ impl MainState {
             usage: serde_json::Value::Null,
             sampler: Default::default(),
             limits: serde_json::Value::Null,
+            talk_from: 0,
+            talked: std::time::SystemTime::now(),
             rules: serde_json::Value::Null,
             watch: Default::default(),
         };
@@ -392,6 +400,7 @@ impl MainState {
 
     fn load_chat(&mut self) {
         let path = self.main_dir.join("main-chat.json");
+        let saved = fs::metadata(&path).and_then(|m| m.modified()).ok();
         let Ok(raw) = fs::read_to_string(path) else { return };
         let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) else { return };
         let start = items.len().saturating_sub(120);
@@ -409,8 +418,25 @@ impl MainState {
                 MsgRole::Desk => ZWAKE,
                 MsgRole::System => item["sender"].as_str().filter(|s| *s != "Desk").unwrap_or(ZWAKE),
             };
+            if item["new"] == true {
+                self.talk_from = id;
+            }
             self.chat.push(ChatMsg { id, role, sender: sender.into(), text: text.into() });
         }
+        if let Some(saved) = saved {
+            self.talked = saved;
+            if self.quiet_for_long() {
+                self.new_chat();
+            }
+        }
+    }
+
+    fn quiet_for_long(&self) -> bool {
+        self.talked.elapsed().is_ok_and(|quiet| quiet.as_secs() > TALK_QUIET_SECS)
+    }
+
+    pub fn new_chat(&mut self) {
+        self.talk_from = self.next_msg_id;
     }
 
     fn message_id(&mut self) -> u64 {
@@ -420,6 +446,7 @@ impl MainState {
 
     fn save_chat(&self) {
         let start = self.chat.len().saturating_sub(120);
+        let opens = self.chat.iter().find(|m| m.id >= self.talk_from).map(|m| m.id).filter(|_| self.talk_from > 0);
         let data: Vec<Value> = self.chat[start..]
             .iter()
             .map(|m| {
@@ -428,7 +455,7 @@ impl MainState {
                     MsgRole::Desk => "desk",
                     MsgRole::System => "system",
                 };
-                json!({"role": role, "sender": m.sender, "text": m.text})
+                json!({"role": role, "sender": m.sender, "text": m.text, "new": Some(m.id) == opens})
             })
             .collect();
         let _ = fs::write(self.main_dir.join("main-chat.json"), serde_json::to_string_pretty(&data).unwrap_or_default());
@@ -438,6 +465,13 @@ impl MainState {
         let clean = text.trim();
         if clean.is_empty() {
             return;
+        }
+        // reminders do not count as talking, so they never keep an old talk open
+        if role != MsgRole::System {
+            if role == MsgRole::You && self.quiet_for_long() {
+                self.new_chat();
+            }
+            self.talked = std::time::SystemTime::now();
         }
         let id = self.message_id();
         self.chat.push(ChatMsg { id, role, sender: sender.into(), text: clean.into() });
@@ -942,6 +976,7 @@ impl MainState {
             .chat
             .iter()
             .rev()
+            .take_while(|m| m.id >= self.talk_from)
             .take(8)
             .collect::<Vec<_>>()
             .into_iter()
@@ -1609,6 +1644,25 @@ pub mod tests {
         s.pick_theme("Neon Pink");
         assert_eq!(reopened(&s).theme().name, "Paper");
         assert!(fs::read_to_string(s.data_dir.join("options.json")).unwrap().contains("Forest"), "the terminal keeps its own");
+    }
+
+    #[test]
+    fn a_new_talk_folds_the_old_one_and_is_remembered() {
+        let root = std::env::temp_dir().join(format!("zwake-talk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let open = || MainState::with_paths(root.join("data"), root.join("ws"), None, true, Arc::new(|| {}));
+        let mut s = open();
+        s.push_chat(MsgRole::You, "You", "old job");
+        s.new_chat();
+        s.push_chat(MsgRole::You, "You", "new job");
+        assert_eq!(s.chat.last().map(|m| m.id), Some(s.talk_from));
+        let again = open();
+        assert_eq!(again.chat.iter().find(|m| m.id == again.talk_from).map(|m| m.text.as_str()), Some("new job"));
+        let mut quiet = open();
+        quiet.talked -= std::time::Duration::from_secs(TALK_QUIET_SECS + 60);
+        quiet.push_chat(MsgRole::You, "You", "next day");
+        assert_eq!(quiet.chat.last().map(|m| m.id), Some(quiet.talk_from));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

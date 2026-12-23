@@ -336,3 +336,5 @@ button:disabled { cursor: inherit; }
 
 #panel textarea { width: 100%; resize: vertical; background: var(--surface); border: 1px solid var(--line); border-radius: 4px; padding: 8px; font: 13px/1.5 Consolas, monospace; }
 .check { display: flex; gap: 8px; align-items: center; } .check input { accent-color: var(--accent); }
+
+details.m summary { cursor: pointer; }

@@ -67,11 +67,14 @@ setInterval(moveTime, 1000);
 /* chat */
 const waiting = new Map(); // messages shown before Rust knows them
 let cid = 0;
-let first = null; // the newest message from before this window opened
 const atEnd = () => $('log').scrollHeight - $('log').scrollTop - $('log').clientHeight < 90;
 function toEnd() { $('log').scrollTop = $('log').scrollHeight; }
 
 function bubble(m) {
+  // a job's long report is one line until he opens it
+  if (m.role === 'note' && m.from !== 'Zwake' && (m.text.length > 140 || m.text.includes('\n'))) {
+    return el('details', { class: 'm note' }, el('summary', null, `${m.from}: ${m.text.split('\n')[0].slice(0, 100)}`), m.text);
+  }
   if (m.role === 'note') return el('p', { class: 'm note' }, m.from === 'Zwake' ? m.text : `${m.from}: ${m.text}`);
   if (m.role === 'you') return el('div', { class: `m you${m.text.length > 1200 ? ' long' : ''}`, tabindex: m.text.length > 1200 ? '0' : null }, m.text);
   const copy = el('button', { class: 'quiet copy', onclick: async () => { await navigator.clipboard.writeText(m.text); copy.textContent = 'Copied'; setTimeout(() => { copy.textContent = 'Copy'; }, 1500); } }, 'Copy');
@@ -79,18 +82,25 @@ function bubble(m) {
 }
 function showChat() {
   const stay = atEnd();
-  if (first === null) first = S.chat.length ? S.chat[S.chat.length - 1].id : 0;
   const keyed = S.chat.map((m) => ({ ...m, key: m.id }));
-  const fresh = keyed.filter((m) => m.id > first);
-  sync($('old'), keyed.filter((m) => m.id <= first), bubble);
+  const talk = S.talk || 0;
+  const fresh = keyed.filter((m) => m.id >= talk);
+  sync($('old'), keyed.filter((m) => m.id < talk), bubble);
   const early = [...waiting].map(([n, text]) => ({ key: `w${n}`, role: 'you', text }));
   const live = S.turn && S.turn.text ? [{ key: 'live', role: 'zwake', text: S.turn.text }] : [];
-  $('early').hidden = !$('old').childElementCount;
+  earlier();
   sync($('new'), [...fresh, ...live, ...early], bubble);
   $('start').hidden = $('new').childElementCount > 0 || !!S.turn;
   showWork();
   if (stay) toEnd();
   $('jump').hidden = atEnd();
+}
+function earlier() {
+  const n = $('old').childElementCount;
+  if (!n) $('old').hidden = true;
+  $('early').hidden = !n;
+  $('early').textContent = $('old').hidden ? `Earlier chat (${n})` : 'Hide earlier chat';
+  $('fresh').hidden = !$('new').childElementCount;
 }
 function showWork() {
   const busy = !!S.turn || waiting.size > 0;
@@ -106,7 +116,8 @@ function sizeStart() {
 }
 new ResizeObserver(() => { const stay = atEnd() || !$('start').hidden; sizeStart(); if (stay) toEnd(); }).observe($('log'));
 $('log').addEventListener('scroll', () => { $('jump').hidden = atEnd(); }, { passive: true });
-$('early').onclick = () => { $('log').scrollBy({ top: -$('log').clientHeight * 0.8, behavior: calm ? 'auto' : 'smooth' }); };
+$('early').onclick = () => { $('old').hidden = !$('old').hidden; earlier(); };
+$('fresh').onclick = () => { $('old').hidden = true; tell('new_chat'); };
 $('jump').onclick = () => { toEnd(); $('say').focus(); };
 
 const say = $('say');
@@ -835,6 +846,7 @@ function showLimits() {
   }));
 }
 show.limits = showLimits;
+show.talk = () => showChat();
 show.rules = () => { if (open && open.name === 'settings') open.update(); };
 setInterval(() => { if (!$('usage').hidden && !document.hidden) tell('limits'); }, 300000);
 $('u-more').onclick = () => {
