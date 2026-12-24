@@ -19,6 +19,8 @@ use crate::osc;
 use crate::status::Activity;
 
 pub enum UserEvent {
+    /// another launch wants a window
+    Open(crate::single::Request),
     Term(usize, Event),
     Osc(usize, osc::Osc),
 }

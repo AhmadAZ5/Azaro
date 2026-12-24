@@ -81,3 +81,22 @@ pub fn open_file(path: &std::path::Path) {
     #[cfg(not(windows))]
     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
 }
+
+/// The window's OS handle, to match it against what sits under the mouse.
+#[cfg(windows)]
+pub fn handle(w: &winit::window::Window) -> Option<isize> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match w.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
+    }
+}
+
+/// The top level window at a screen point, the one you'd click.
+#[cfg(windows)]
+pub fn window_at(x: i32, y: i32) -> Option<isize> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
+    let h = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+    (!h.is_null()).then_some(h as isize)
+}

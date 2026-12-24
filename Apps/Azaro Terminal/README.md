@@ -16,6 +16,10 @@ Build: `cargo build --release` (Rust 2024 edition). The exe lands in your cargo 
 
 Run: `azaro-terminal` opens PowerShell on Windows, `azaro-terminal <program> [args]` runs something else in the first pane
 
+## Windows
+
+Every window belongs to one running app. Opening Azaro Terminal again (or `Win+R`, `azt` when the App Paths key is set) adds a window in the folder you launched from. Drag a workspace from the sidebar onto another window to move it there, or outside to give it its own window, what runs in it keeps running
+
 ## Script mode
 
 `Azaro Terminal.exe --script <steps file> <out folder> <program> [args]` runs one program in a hidden window, follows the steps and closes. Your settings and clipboard are not touched. Each step is a line: `timeout <seconds>`, `wait <text>`, `type <text>`, `key enter|esc|tab|backspace|up|down|left|right|pageup|pagedown`, `click <column> <row>` or `click <text>`, `shot <name>`. A shot saves `<name>.png` and `<name>.txt`. At the end `result.txt` says `pass` or `fail: why`, and the exit code is 0 only on a pass. Azaro Zwake uses it for its final check
