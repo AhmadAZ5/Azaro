@@ -10,24 +10,26 @@ pub struct Settings {
     pub done_rings: bool,
     pub stats: bool,
     pub sidebar: bool,
+    pub rtl: bool,
     pub theme: Theme,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { sound: true, done_rings: true, stats: true, sidebar: true, theme: Theme::Azaro }
+        Settings { sound: true, done_rings: true, stats: true, sidebar: true, rtl: true, theme: Theme::Azaro }
     }
 }
 
 /// Every toggle the settings panel shows, in order: label, then the field it flips.
-pub const TOGGLES: [(&str, fn(&mut Settings) -> &mut bool); 4] = [
+pub const TOGGLES: [(&str, fn(&mut Settings) -> &mut bool); 5] = [
     ("Sound when an agent needs you", |s| &mut s.sound),
     ("Ring when an agent finishes", |s| &mut s.done_rings),
     ("PC stats", |s| &mut s.stats),
     ("Sidebar", |s| &mut s.sidebar),
+    ("Arabic right to left", |s| &mut s.rtl),
 ];
 
-const KEYS: [&str; 4] = ["sound", "done_rings", "stats", "sidebar"];
+const KEYS: [&str; 5] = ["sound", "done_rings", "stats", "sidebar", "rtl"];
 
 impl Settings {
     pub fn parse(text: &str) -> Settings {
@@ -80,7 +82,7 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let s = Settings { sound: false, done_rings: true, stats: false, sidebar: true, theme: Theme::Paper };
+        let s = Settings { sound: false, done_rings: true, stats: false, sidebar: true, rtl: false, theme: Theme::Paper };
         assert_eq!(Settings::parse(&s.to_text()), s);
         // unknown keys and junk are ignored, missing keys keep their defaults
         assert_eq!(Settings::parse("sound = off\ntheme = bogus\nfoo = on\nnonsense"), Settings { sound: false, ..Settings::default() });

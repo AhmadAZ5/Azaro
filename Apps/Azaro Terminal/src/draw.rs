@@ -1,10 +1,13 @@
 //! Everything that puts pixels in the window: panes, the sidebar and the notification panel.
 
+use alacritty_terminal::grid::{Dimensions, Grid};
+use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::TermMode;
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 
+use crate::bidi;
 use crate::colors::{Palette, Theme};
 use crate::font::Fonts;
 use crate::layout::Rect;
@@ -146,7 +149,17 @@ fn resolve(c: Color, colors: &Colors, pal: &Palette) -> u32 {
 }
 
 /// One terminal inside `r`, its text starting `pad` pixels in.
-pub fn pane(cv: &mut Canvas, fonts: &mut Fonts, p: &Pane, r: Rect, pad: i32, focused: bool, pal: &Palette) {
+/// One grid row as letters, the second column of a wide one marked.
+pub fn row_chars(grid: &Grid<Cell>, line: Line) -> Vec<char> {
+    (0..grid.columns())
+        .map(|c| {
+            let cell = &grid[line][Column(c)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) { bidi::SPACER } else { cell.c }
+        })
+        .collect()
+}
+
+pub fn pane(cv: &mut Canvas, fonts: &mut Fonts, p: &Pane, r: Rect, pad: i32, focused: bool, rtl: bool, pal: &Palette) {
     cv.rect(r, pal.bg);
     let (cw, ch) = (fonts.cell_w as i32, fonts.cell_h as i32);
     let t = p.term.lock();
@@ -156,13 +169,20 @@ pub fn pane(cv: &mut Canvas, fonts: &mut Fonts, p: &Pane, r: Rect, pad: i32, foc
     let cursor = content.cursor;
     let show_cursor = content.mode.contains(TermMode::SHOW_CURSOR) && cursor.shape != CursorShape::Hidden;
     let line = (ch / 14).max(1);
+    // the right to left layout of the row being drawn
+    let mut shaped: Option<(Line, Option<Vec<bidi::Cell>>)> = None;
     for cell in content.display_iter {
         let flags = cell.flags;
         if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
             continue;
         }
         let row = cell.point.line.0 + offset;
-        let (x, y) = (r.x + pad + cell.point.column.0 as i32 * cw, r.y + pad + row * ch);
+        if rtl && shaped.as_ref().is_none_or(|(line, _)| *line != cell.point.line) {
+            shaped = Some((cell.point.line, bidi::layout(&row_chars(t.grid(), cell.point.line))));
+        }
+        let moved = shaped.as_ref().and_then(|(_, cells)| cells.as_ref()).map(|cells| cells[cell.point.column.0]);
+        let (col, letter) = moved.map_or((cell.point.column.0, cell.c), |m| (m.col, m.c));
+        let (x, y) = (r.x + pad + col as i32 * cw, r.y + pad + row * ch);
         let wide = flags.contains(Flags::WIDE_CHAR);
         let w = if wide { 2 * cw } else { cw };
         let cell_r = Rect { x, y, w, h: ch };
@@ -183,8 +203,14 @@ pub fn pane(cv: &mut Canvas, fonts: &mut Fonts, p: &Pane, r: Rect, pad: i32, foc
         if bg != pal.bg {
             cv.rect(cell_r, bg);
         }
-        if cell.c != ' ' && !flags.contains(Flags::HIDDEN) {
-            cv.glyph(fonts, cell.c, flags.contains(Flags::BOLD), wide, x, y, fg, r);
+        if !flags.contains(Flags::HIDDEN) {
+            if letter != ' ' {
+                cv.glyph(fonts, letter, flags.contains(Flags::BOLD), wide || bidi::is_lam_alef(letter), x, y, fg, r);
+            }
+            // harakat and other marks that sit on the letter
+            for &mark in cell.zerowidth().into_iter().flatten() {
+                cv.glyph(fonts, mark, flags.contains(Flags::BOLD), wide, x, y, fg, r);
+            }
         }
         if flags.intersects(Flags::ALL_UNDERLINES) {
             cv.rect(Rect { y: y + ch - 2 * line, h: line, ..cell_r }, fg);

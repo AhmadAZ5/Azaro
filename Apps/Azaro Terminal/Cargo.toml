@@ -1,16 +1,18 @@
 [package]
 name = "azaro-terminal"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
 alacritty_terminal = "0.26"
+ar-reshaper = "1.5.0"
 # both already in the build through alacritty_terminal, so nothing new is downloaded
 base64 = "0.22"
 polling = "3"
 softbuffer = "0.4"
 tiny-skia = "0.12.0"
 ttf-parser = "0.25.1"
+unicode-bidi = "0.3.18"
 winit = "0.30"
 
 [target.'cfg(windows)'.dependencies]

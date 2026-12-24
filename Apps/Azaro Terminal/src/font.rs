@@ -115,7 +115,8 @@ fn draw(font: &FontFile, bold_axis: bool, c: char, size: f32, w: usize, h: usize
     let path = out.0.finish()?;
     // glyphs from proportional fallback fonts can be wider than the cell: squeeze them in and centre them
     let adv = face.glyph_hor_advance(id).unwrap_or(0) as f32 * scale;
-    let sx = if adv > w as f32 { w as f32 / adv } else { 1.0 };
+    // lam-alef is stretched to fill both its cells, or it leaves a gap in the middle of the word
+    let sx = if adv > w as f32 || (crate::bidi::is_lam_alef(c) && adv > 0.0) { w as f32 / adv } else { 1.0 };
     let dx = (w as f32 - adv * sx).max(0.0) / 2.0;
     let mut pm = Pixmap::new(w as u32, h as u32)?;
     let mut paint = Paint::default();

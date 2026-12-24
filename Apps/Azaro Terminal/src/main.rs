@@ -1,6 +1,7 @@
 // No console window behind the terminal in release builds
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bidi;
 mod colors;
 mod draw;
 mod font;
@@ -136,7 +137,7 @@ fn main() {
     // a path with spaces must arrive as one program, not as several words
     let first_shell = args.next().map(|p| tty::Shell::new(if p.contains(' ') { format!("\"{p}\"") } else { p }, args.collect()));
     // a script run neither reads nor writes your settings, and makes no sound
-    let settings = if script.is_some() { Settings { sound: false, done_rings: false, stats: false, sidebar: false, theme: Theme::Azaro } } else { Settings::load() };
+    let settings = if script.is_some() { Settings { sound: false, done_rings: false, stats: false, sidebar: false, rtl: true, theme: Theme::Azaro } } else { Settings::load() };
     let (palette, color_note) = if script.is_some() {
         (Palette::from_theme(settings.theme), None)
     } else {
@@ -542,8 +543,20 @@ impl App {
     fn point_in(&self, id: usize, pos: PhysicalPosition<f64>) -> Option<(Point, Side)> {
         let r = self.pane_rects().into_iter().find(|(i, _)| *i == id)?.1;
         let p = self.panes.get(&id)?;
-        let offset = p.term.lock().grid().display_offset() as i32;
-        Some(grid_point(r, self.head(), self.pad() as f64, self.fonts.cell_w, self.fonts.cell_h, p.size, offset, pos.x, pos.y))
+        let t = p.term.lock();
+        let offset = t.grid().display_offset() as i32;
+        let (mut pt, mut side) = grid_point(r, self.head(), self.pad() as f64, self.fonts.cell_w, self.fonts.cell_h, p.size, offset, pos.x, pos.y);
+        // the mouse is over a screen column, the grid wants the column the letter was typed at
+        if self.settings.rtl
+            && let Some(cells) = bidi::layout(&draw::row_chars(t.grid(), pt.line))
+            && let Some(col) = cells.iter().position(|c| c.col == pt.column.0)
+        {
+            pt.column = Column(col);
+            if cells[col].rtl {
+                side = if side == Side::Left { Side::Right } else { Side::Left };
+            }
+        }
+        Some((pt, side))
     }
 
     fn drag_scroll_lines(&self, id: usize) -> i32 {
@@ -876,7 +889,7 @@ impl App {
         let mut cv = Canvas { buf: &mut pixels, w: win.w.max(0) as usize, h: win.h.max(0) as usize };
         let title = p.real_title().unwrap_or(TITLE);
         draw::header(&mut cv, &mut self.fonts, r, pad, p.activity.status(Instant::now(), false), title, None, true, false, &self.palette);
-        draw::pane(&mut cv, &mut self.fonts, p, Rect { y: r.y + head, h: r.h - head, ..r }, pad, true, &self.palette);
+        draw::pane(&mut cv, &mut self.fonts, p, Rect { y: r.y + head, h: r.h - head, ..r }, pad, true, self.settings.rtl, &self.palette);
         script::save_png(&out.join(format!("{name}.png")), &pixels, win.w as u32, win.h as u32)?;
         std::fs::write(out.join(format!("{name}.txt")), self.screen().join("\n")).map_err(|e| e.to_string())
     }
@@ -1020,7 +1033,7 @@ impl App {
             let status = p.activity.status(now, p.unread);
             let side_btn = !side_shown && r.x == area.x && r.y == area.y;
             draw::header(&mut cv, &mut self.fonts, *r, pad, status, title, mem.as_deref(), is_focus, side_btn, &self.palette);
-            draw::pane(&mut cv, &mut self.fonts, p, Rect { y: r.y + head, h: r.h - head, ..*r }, pad, self.focused && is_focus, &self.palette);
+            draw::pane(&mut cv, &mut self.fonts, p, Rect { y: r.y + head, h: r.h - head, ..*r }, pad, self.focused && is_focus, self.settings.rtl, &self.palette);
             if let Some(c) = draw::ring_color(status, done_rings, &self.palette) {
                 cv.frame(*r, ring, c);
             }

@@ -75,7 +75,7 @@ A yellow ring means a pane needs you (it sent a notification or rang the bell). 
 
 ## Settings
 
-Sound, green rings, PC stats, the sidebar and the colour theme (`Azaro`, `Midnight`, `Paper`, `Amber`) can be set in Settings. Toggles and `theme = ...` are saved in `azaro-terminal-data/settings.txt` next to the exe, never in a profile folder on C. Colours themselves live in the editable `azaro-terminal-data/colors.txt` (`key = #RRGGBB` overrides for UI chrome, cursor, accent and all 16 ANSI colours); click `Edit colors.txt` to open it and `Reload colors` to apply changes live. If `colors.txt` has bad syntax or invalid hex codes, Azaro Terminal falls back cleanly to the selected theme defaults.
+Sound, green rings, PC stats, the sidebar, Arabic right to left and the colour theme (`Azaro`, `Midnight`, `Paper`, `Amber`) can be set in Settings. Toggles and `theme = ...` are saved in `azaro-terminal-data/settings.txt` next to the exe, never in a profile folder on C. Colours themselves live in the editable `azaro-terminal-data/colors.txt` (`key = #RRGGBB` overrides for UI chrome, cursor, accent and all 16 ANSI colours); click `Edit colors.txt` to open it and `Reload colors` to apply changes live. If `colors.txt` has bad syntax or invalid hex codes, Azaro Terminal falls back cleanly to the selected theme defaults.
 
 ## Notifications
 
