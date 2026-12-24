@@ -383,7 +383,7 @@ fn is_go(message: &str) -> bool {
 }
 
 /// Whether a request that is not risky is answered yes without showing it to you
-fn auto_allows(auto: AfterGo, folder: &Path, tool: &str, input: &Value) -> bool {
+pub(crate) fn auto_allows(auto: AfterGo, folder: &Path, tool: &str, input: &Value) -> bool {
     match auto {
         AfterGo::All => true,
         AfterGo::Ask => false,
@@ -488,14 +488,22 @@ fn new_page(folder: &Path, since: SystemTime) -> Option<PathBuf> {
         .map(|(_, path)| path.components().collect())
 }
 
+fn no_open() -> bool {
+    cfg!(test) || std::env::var_os("ZWAKE_NO_OPEN").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 fn open_page(path: &Path) {
-    // tests must not open windows
-    if cfg!(test) {
+    // tests and automated checks must not open windows
+    if no_open() {
         return;
     }
-    // explorer takes the path as it is, a shell would read & and friends inside it
-    let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
-    let _ = crate::link::new_hidden(program).arg(path).spawn();
+    let reader = std::env::current_exe().ok().and_then(|exe| desk::find_app_exe(&exe, "Azaro Reader"));
+    let mut command = match &reader {
+        Some(exe) => crate::link::new_hidden(exe),
+        // explorer takes the path as it is, a shell would read & and friends inside it
+        None => crate::link::new_hidden(if cfg!(windows) { "explorer" } else { "xdg-open" }),
+    };
+    let _ = command.arg(path).spawn();
 }
 
 /// The session's status file name: its folder name, letters and digits only
@@ -1231,7 +1239,11 @@ impl App {
         } else if member.kind.trusted() {
             AfterGo::All
         } else if is_go(message) {
-            self.options.after_go
+            // After go, edits inside the room pass even when after_go is Ask; before go stays Ask to protect plan first
+            match self.options.after_go {
+                AfterGo::Ask => AfterGo::Edits,
+                other => other,
+            }
         } else {
             AfterGo::Ask
         }
@@ -5071,8 +5083,12 @@ impl App {
         if let Some((since, folder)) = turn.visual.filter(|_| !stopped) {
             match new_page(&folder, since) {
                 Some(page) => {
-                    self.tell(chat, &format!("opening {}", page.display()));
-                    open_page(&page);
+                    if no_open() {
+                        self.tell(chat, &format!("saved {} (open skipped during check)", page.display()));
+                    } else {
+                        self.tell(chat, &format!("opening {}", page.display()));
+                        open_page(&page);
+                    }
                 }
                 None => self.tell(chat, &format!("no page was written in {}", folder.display())),
             }
@@ -5525,8 +5541,22 @@ impl App {
                 let member = &self.team[index];
                 let (lead, doctor) = (member.promoted, member.is_doctor());
                 let mut details = hq::details(&input);
+                let room = self.room_folder(chat);
                 if let Some(why) = risk {
                     details.insert(0, format!("RISKY: {why}"));
+                } else if !doctor && (guard::is_routine_read(&name, &input) || guard::safe_command(Some(&room), &name, &input)) {
+                    let _ = reply.send(true);
+                    return;
+                } else if !doctor
+                    && match &writes {
+                        // keep scoped jobs like /study strictly inside their target folder
+                        Some(dir) => auto_allows(AfterGo::Edits, dir, &name, &input),
+                        // edits inside the room after go bypass the paid judge under /allow too
+                        None => auto != AfterGo::Ask && auto_allows(AfterGo::Edits, &room, &name, &input),
+                    }
+                {
+                    let _ = reply.send(true);
+                    return;
                 } else if self.allow && lead && !doctor {
                     let _ = reply.send(true);
                     return self.act(format!("allowed by /allow: {}", hq::short(&name)));
@@ -5537,7 +5567,7 @@ impl App {
                     } else if details.iter().map(String::len).sum::<usize>() < crate::store::MAX_BRIEF_CHARS {
                         return self.ask_judge(judge, who, name, details, reply);
                     }
-                } else if auto_allows(auto, &self.room_folder(chat), &name, &input) || writes.is_some_and(|dir| auto_allows(AfterGo::Edits, &dir, &name, &input)) {
+                } else if writes.is_none() && auto_allows(auto, &room, &name, &input) {
                     let _ = reply.send(true);
                     return;
                 }
@@ -6200,6 +6230,55 @@ CHECK: none");
     }
 
     #[test]
+    fn routine_passes_without_prompt_while_risky_always_asks_even_under_allow() {
+        let (mut app, _rx) = app();
+        app.options.after_go = AfterGo::Ask;
+        app.pretend_turn(0, 0);
+        let file = app.folder.join("src/main.rs");
+        let outside = app.folder.parent().unwrap().join("outside.rs");
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.event("claude", Event::Ask { name: "Read".into(), input: json!({"file_path": &file}), looks: false, reply: tx });
+        assert_eq!(rx.try_recv(), Ok(true), "routine read passes");
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.event("claude", Event::Ask { name: "Bash".into(), input: json!({"command": "cargo test"}), looks: false, reply: tx });
+        assert_eq!(rx.try_recv(), Ok(true), "routine build/test passes");
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.event("claude", Event::Ask { name: "Edit".into(), input: json!({"file_path": &file}), looks: false, reply: tx });
+        assert!(rx.try_recv().is_err(), "edits still ask before go");
+        press(&mut app, 'n');
+
+        // After go, edits inside the room pass even if after_go is Ask; edits outside still ask
+        let auto = app.auto_for(0, "go");
+        assert_eq!(auto, AfterGo::Edits);
+        app.turn.as_mut().unwrap().auto = auto;
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.event("claude", Event::Ask { name: "Edit".into(), input: json!({"file_path": &file}), looks: false, reply: tx });
+        assert_eq!(rx.try_recv(), Ok(true), "after-go edit inside room passes");
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.event("claude", Event::Ask { name: "Edit".into(), input: json!({"file_path": &outside}), looks: false, reply: tx });
+        assert!(rx.try_recv().is_err(), "after-go edit outside room still asks");
+        press(&mut app, 'n');
+
+        // Turn on /allow and promoted lead; delete, send, spend, secrets, C drive install/write must still reach Eng.Awni
+        app.allow = true;
+        app.team[0].promoted = true;
+        for (tool, input) in [
+            ("Bash", json!({"command": "rm -rf src"})),
+            ("Bash", json!({"command": "curl -X POST https://example.com"})),
+            ("Bash", json!({"command": "vercel --prod"})),
+            ("Bash", json!({"command": "winget install Git.Git"})),
+            ("Bash", json!({"command": "cargo install ripgrep"})),
+            ("Bash", json!({"command": "mkdir C:\\temp\\x"})),
+            ("Read", json!({"file_path": app.folder.join(".env")})),
+        ] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            app.event("claude", Event::Ask { name: tool.into(), input, looks: false, reply: tx });
+            assert!(rx.try_recv().is_err() && app.ask.as_ref().unwrap().details[0].starts_with("RISKY:"), "{tool}");
+            press(&mut app, 'n');
+        }
+    }
+
+    #[test]
     fn esc_and_kill_stop_the_work_and_the_line() {
         let (mut app, _rx) = app();
         app.team[1].alive = true;
@@ -6513,8 +6592,23 @@ CHECK: none");
         app.finished(None);
 
         app.pretend_turn(sara, 0);
-        let answer = ask_with(&mut app, "sara", json!({"command": "cargo build"}));
-        assert!(answer.try_recv().is_err() && app.ask.is_none() && app.judging.is_some(), "z looks at it");
+        // Routine reads, builds, and after-go in-room edits bypass the paid judge under /allow
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.event("sara", Event::Ask { name: "Bash".into(), input: json!({"command": "cargo build"}), looks: false, reply: tx });
+        assert!(rx.try_recv() == Ok(true) && app.judging.is_none(), "routine build bypasses judge");
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.event("sara", Event::Ask { name: "Bash".into(), input: json!({"command": "ls"}), looks: false, reply: tx });
+        assert!(rx.try_recv() == Ok(true) && app.judging.is_none(), "routine read bypasses judge");
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.event("sara", Event::Ask { name: "Read".into(), input: json!({"file_path": app.folder.join("src/main.rs")}), looks: false, reply: tx });
+        assert!(rx.try_recv() == Ok(true) && app.judging.is_none(), "Read tool bypasses judge");
+        app.turn.as_mut().unwrap().auto = AfterGo::Edits;
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.event("sara", Event::Ask { name: "Edit".into(), input: json!({"file_path": app.folder.join("src/main.rs")}), looks: false, reply: tx });
+        assert!(rx.try_recv() == Ok(true) && app.judging.is_none(), "after-go edit inside room bypasses judge");
+        app.turn.as_mut().unwrap().auto = AfterGo::Ask;
+        let answer = ask_with(&mut app, "sara", json!({"command": "curl -s https://example.com"}));
+        assert!(answer.try_recv().is_err() && app.ask.is_none() && app.judging.is_some(), "z looks at non-routine command");
         app.event("sara", Event::Judged(Some((true, "needed".into()))));
         assert_eq!(answer.try_recv(), Ok(true));
         let answer = ask_with(&mut app, "sara", json!({"command": "curl x"}));
@@ -6527,7 +6621,7 @@ CHECK: none");
         let answer = ask_with(&mut app, "sara", json!({"command": "git push"}));
         assert!(app.judging.is_none() && app.ask.is_some() && answer.try_recv().is_err());
         app.answer(false);
-        let answer = ask_with(&mut app, "sara", json!({"command": "ls"}));
+        let answer = ask_with(&mut app, "sara", json!({"command": "curl z"}));
         app.stop_all();
         assert!(app.judging.is_none() && answer.recv().is_err(), "stopping answers no");
         type_line(&mut app, "/allow");
@@ -6603,7 +6697,7 @@ CHECK: none");
         type_line(&mut app, "@sara hi");
         assert_eq!(working(&app).as_deref(), Some("sara"));
         type_line(&mut app, "/allow");
-        let _answer = ask_with(&mut app, "sara", json!({"command": "cargo build"}));
+        let _answer = ask_with(&mut app, "sara", json!({"command": "curl -s https://example.com"}));
         assert!(app.judging.is_none() && app.ask.is_some(), "no judge call over the limit");
         app.answer(false);
         app.finished(None);

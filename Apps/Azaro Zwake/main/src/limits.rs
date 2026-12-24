@@ -71,7 +71,7 @@ pub fn needs_him(name: &str, input: &Value, looks: bool) -> bool {
     }
     const PLAIN: [&str; 11] = ["Read", "Glob", "Grep", "Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "PowerShell", "WebSearch", "WebFetch"];
     let target = ["file_path", "path", "pattern", "command"].iter().filter_map(|k| input[*k].as_str()).collect::<Vec<_>>().join(" ").to_lowercase();
-    let secret = ["credential", ".env", ".ssh", "secret"].iter().any(|s| target.contains(s));
+    let secret = azaro_zwake::guard::is_secret(&target);
     let reader = matches!(name, "Read" | "Glob" | "Grep");
     let on_c = !reader && input["file_path"].as_str().is_some_and(|p| p.to_lowercase().starts_with("c:"));
     let only_looks = reader || input["command"].as_str().is_some_and(azaro_zwake::guard::only_reads);
@@ -110,5 +110,11 @@ mod tests {
             assert!(needs_him(tool, &input, false), "{tool} {input}");
         }
         assert!(!needs_him("Read", &json!({"file_path": "D:/x.txt"}), false) && needs_him("Read", &json!({"file_path": "C:/u/.claude/.credentials.json"}), false));
+        for cmd in ["git commit -m fix", "mkdir D:\\x", "python x.py"] {
+            assert!(!needs_him("Bash", &json!({"command": cmd}), false), "{cmd}");
+        }
+        assert!(needs_him("Bash", &json!({"command": "cargo install ripgrep"}), false));
+        assert!(needs_him("Bash", &json!({"command": "mkdir C:\\temp\\x"}), false));
+        assert!(!needs_him("Read", &json!({"file_path": "D:/p/.env.example"}), false));
     }
 }

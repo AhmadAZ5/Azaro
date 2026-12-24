@@ -178,13 +178,19 @@ pub fn select_roles_with(team: &[Member], learn: &Learn, job_type: JobType) -> O
 
 /// Risky or settings-loosening actions always require Eng.Awni's approval, even under main-granted allow
 pub fn allow_decision(main_allow: bool, tool: &str, input: &Value) -> Result<(), String> {
-    if let Some(why) = guard::risky(tool, input) {
+    allow_decision_for(main_allow, None, false, tool, input)
+}
+
+/// Checks whether a tool call may run in a room; only the builder gets in-room edit auto-allow via `auto_allows`
+pub(crate) fn allow_decision_for(main_allow: bool, room: Option<&Path>, allow_edits: bool, tool: &str, input: &Value) -> Result<(), String> {
+    if let crate::doors::Gate::Ask(why) = crate::doors::gate(tool, input) {
         return Err(format!("RISKY: {why}"));
     }
-    if guard::loosens(input) {
-        return Err("RISKY: it changes what the AIs may do unasked".into());
-    }
-    if main_allow {
+    if main_allow
+        || guard::is_routine_read(tool, input)
+        || guard::safe_command(room, tool, input)
+        || (allow_edits && room.is_some_and(|dir| crate::app::auto_allows(crate::options::AfterGo::Edits, dir, tool, input)))
+    {
         return Ok(());
     }
     Err("approval required".into())
@@ -387,7 +393,7 @@ where
     let mut next = pipeline.resume();
     let mut last_reply = String::new();
 
-    let mut run_member_turn = |team: &mut Vec<Member>, who: &str, key: &str, prompt: String| -> Result<String, (String, bool)> {
+    let mut run_member_turn = |team: &mut Vec<Member>, who: &str, key: &str, allow_edits: bool, prompt: String| -> Result<String, (String, bool)> {
         let Some(index) = team::find(team, who).filter(|&i| able(&team[i])) else {
             return Err((format!("{who} cannot work in {}", cfg.room_name), false));
         };
@@ -486,7 +492,7 @@ where
                 Event::Usage(u) => usage = Some(u),
                 Event::Tool { label, .. } => cfg.send(RoomEvent::Doing(format!("{name}: {}", hq::short(&label)))),
                 Event::Ask { name: tool_name, input, looks: _, reply: ans_tx } => {
-                    match allow_decision(cfg.main_allow, &tool_name, &input) {
+                    match allow_decision_for(cfg.main_allow, Some(&cfg.room_path), allow_edits, &tool_name, &input) {
                         Ok(()) => {
                             let _ = ans_tx.send(true);
                         }
@@ -552,7 +558,7 @@ where
             cfg.goal
         );
         loop {
-            let list = match run_member_turn(&mut team, &head, "head_check:global", ask) {
+            let list = match run_member_turn(&mut team, &head, "head_check:global", false, ask) {
                 Ok(list) => list,
                 Err((why, stopped)) => return cfg.send(RoomEvent::Finished { confirmed: false, summary: why, stopped }),
             };
@@ -586,7 +592,8 @@ where
                     }
                     let _ = store.write_stage(&pipeline.contract(), &pipeline.plan, &pipeline.rubric, None);
                     let key = format!("{}:global", if pipeline.judging() { "check" } else { "build" });
-                    match run_member_turn(&mut team, &who, &key, pipeline.prompt()) {
+                    let allow_edits = pipeline.stage == Stage::Build;
+                    match run_member_turn(&mut team, &who, &key, allow_edits, pipeline.prompt()) {
                         Ok(reply) => {
                             last_reply = reply.clone();
                             next = pipeline.replied(&reply);
@@ -602,7 +609,7 @@ where
                     let _ = store.write_stage(&pipeline.contract(), &pipeline.plan, &pipeline.rubric, None);
                     for (part, who) in all.iter().enumerate() {
                         pipeline.set_building(part);
-                        match run_member_turn(&mut team, who, "build:global", pipeline.prompt()) {
+                        match run_member_turn(&mut team, who, "build:global", true, pipeline.prompt()) {
                             Ok(reply) => {
                                 last_reply = reply.clone();
                                 next = pipeline.replied(&reply);
@@ -656,7 +663,7 @@ where
              Start your reply with YES: or NO: followed by a short plain-English summary of what was finished (or what is still missing).",
             cfg.goal
         );
-        let (confirmed, summary) = match run_member_turn(&mut team, &head, "head_check:global", head_prompt) {
+        let (confirmed, summary) = match run_member_turn(&mut team, &head, "head_check:global", false, head_prompt) {
             Ok(head_reply) => {
                 let (confirmed, mut summary) = parse_head_verdict(&head_reply);
                 let left = strays(&cfg.room_path, &changed);
@@ -700,7 +707,7 @@ where
                 let job = final_check::Job { goal: &cfg.goal, summary: &summary, room: &cfg.room_path, folder: &folder, since: began, last_failure: &check_failure };
                 let checked = final_check::run(
                     &job,
-                    |prompt| run_member_turn(&mut team, &head, "head_check:global", prompt),
+                    |prompt| run_member_turn(&mut team, &head, "head_check:global", false, prompt),
                     |command| run_allowed(&cfg, &mut check_runner, command),
                     |run| driver(terminal, run, &cfg.stop),
                 );
@@ -792,12 +799,24 @@ mod tests {
     fn allow_decision_blocks_risky_and_loosens_even_with_main_allow() {
         assert!(allow_decision(true, "Edit", &json!({"file_path": "src/main.rs"})).is_ok());
         assert!(allow_decision(true, "Bash", &json!({"command": "cargo test"})).is_ok());
+        assert!(allow_decision(false, "Read", &json!({"file_path": "src/main.rs"})).is_ok());
+        assert!(allow_decision(false, "Bash", &json!({"command": "cargo test"})).is_ok());
         assert!(allow_decision(false, "Edit", &json!({"file_path": "src/main.rs"})).is_err());
+        let room = Path::new("D:\\AZ\\Azaro\\room");
+        assert!(allow_decision_for(false, Some(room), true, "Edit", &json!({"file_path": "D:\\AZ\\Azaro\\room\\src\\main.rs"})).is_ok(), "builder edits inside room");
+        assert!(allow_decision_for(false, Some(room), false, "Edit", &json!({"file_path": "D:\\AZ\\Azaro\\room\\src\\main.rs"})).is_err(), "reviewer/tester edits ask");
+        assert!(allow_decision_for(false, Some(room), true, "Edit", &json!({"file_path": "D:\\AZ\\Azaro\\other\\main.rs"})).is_err(), "builder edits outside room ask");
+        assert!(allow_decision_for(false, Some(room), true, "Edit", &json!({"file_path": "D:\\AZ\\Azaro\\room\\.claude\\settings.json"})).is_err(), "guarded settings always ask");
 
         for (tool, input) in [
             ("Bash", json!({"command": "rm -rf src"})),
             ("Bash", json!({"command": "git push origin main"})),
             ("Bash", json!({"command": "git reset --hard"})),
+            ("Bash", json!({"command": "curl -X POST https://example.com"})),
+            ("Bash", json!({"command": "vercel --prod"})),
+            ("Bash", json!({"command": "winget install Git.Git"})),
+            ("Write", json!({"file_path": "C:\\temp\\a.txt"})),
+            ("Read", json!({"file_path": ".env"})),
             ("Write", json!({"file_path": ".claude/settings.json"})),
             ("Write", json!({"file_path": ".zwake/rules.md"})),
             ("Write", json!({"file_path": "azaro-zwake-data/limiter.json"})),
