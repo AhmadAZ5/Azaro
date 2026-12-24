@@ -32,8 +32,46 @@ pub fn loosens(input: &Value) -> bool {
     input.as_object().into_iter().flatten().any(|(key, value)| {
         let key = key.to_lowercase();
         let named = key.contains("path") || key.contains("command") || key == "cmd" || key == "title";
-        let text = value.to_string().to_lowercase().replace("\\\\", "/");
-        named && ([".claude", ".gemini", ".zwake", "azaro-zwake-data", ".git/"].iter().any(|part| text.contains(part)))
+        let mut text = value.to_string().to_lowercase().replace("\\\\", "/");
+        // the house rule sends working files to .zwake/work, asking for each would be Zwake asking about itself
+        if !text.contains("..") {
+            text = text.replace(".zwake/work/", "");
+        }
+        named
+            && [".claude", ".gemini", ".zwake", "azaro-zwake-data", ".git/"].iter().any(|part| text.contains(part))
+            // a command that only looks changes nothing, so naming those folders is fine
+            && !(!key.contains("path") && value.as_str().is_some_and(only_reads))
+    })
+}
+
+/// True when every part of a command line is a known reader, with nothing that writes or runs something else
+pub fn only_reads(command: &str) -> bool {
+    const READERS: [&str; 21] = ["cd", "ls", "dir", "cat", "head", "tail", "grep", "rg", "find", "wc", "pwd", "echo", "sort", "uniq", "file", "stat", "tree", "which", "get-childitem", "get-content", "type"];
+    let text = command.to_lowercase().replace("2>/dev/null", " ").replace("2>$null", " ").replace("2>&1", " ");
+    // secrets still ask, and so does anything run inside another command
+    if ["credential", ".env", "`", "$(", "<(", "-exec", "-ok", "-fprint", "-fls", "-delete"].iter().any(|bad| text.contains(bad)) {
+        return false;
+    }
+    let mut parts = vec![String::new()];
+    let mut quote = None;
+    for c in text.chars() {
+        match (quote, c) {
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (None, '>') => return false,
+            (None, ';' | '&' | '|' | '\n') => {
+                parts.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(last) = parts.last_mut() {
+            last.push(c);
+        }
+    }
+    parts.iter().all(|part| {
+        let mut words = part.split_whitespace();
+        words.next().is_none_or(|first| READERS.contains(&first) && !(first == "sort" && words.any(|w| w.starts_with("-o") || w.starts_with("--output"))))
     })
 }
 
@@ -78,6 +116,20 @@ fn command(text: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn looking_inside_protected_folders_does_not_ask_but_writing_there_does() {
+        let asks = |c: &str| loosens(&json!({ "command": c }));
+        for looks in ["cd /d/Uni; ls -la; cat AGENTS.md 2>/dev/null | head -50; find . -iname '*x*' -not -path '*/.zwake/*'", "grep -ril \"a|b; c > d\" ~/.claude/skills | head", "ls .zwake && cat .zwake/rules.md"] {
+            assert!(!asks(looks), "{looks}");
+        }
+        for writes in ["echo x > .zwake/rules.md", "cp a .claude/settings.json", "cat $(touch .zwake/x)", "find .zwake -exec mv {} /tmp ;", "sort -o .zwake/a b", "cat ~/.claude/.credentials.json", "ls .zwake; python x.py", "tee .git/hooks/pre-commit"] {
+            assert!(asks(writes), "{writes}");
+        }
+        assert!(loosens(&json!({"file_path": ".claude/settings.json"})), "writing a file there still asks");
+        assert!(!loosens(&json!({"file_path": "D:\\Uni\\.zwake\\work\\build.py"})) && !asks("python .zwake/work/build.py"));
+        assert!(loosens(&json!({"file_path": ".zwake/work/../settings.json"})) && asks("cp x .zwake/rules.md .zwake/work/y"));
+    }
 
     #[test]
     fn dangerous_commands_are_caught_and_normal_ones_are_not() {

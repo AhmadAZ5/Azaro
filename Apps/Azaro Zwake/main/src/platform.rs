@@ -1,90 +1,68 @@
-// Clipboard, chime alert, and opening folders/apps on Windows and Linux.
-
+// The few things the window asks Windows for directly.
 use std::path::Path;
 use std::process::Stdio;
-
-#[cfg(windows)]
-const CF_UNICODETEXT: usize = 13;
-
-#[cfg(windows)]
-pub fn get_clipboard() -> Option<String> {
-    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-    unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return None;
-        }
-        let h = GetClipboardData(CF_UNICODETEXT as u32);
-        let text = if !h.is_null() {
-            let p = GlobalLock(h) as *const u16;
-            let len = if p.is_null() { 0 } else { GlobalSize(h) / 2 };
-            let slice = if len > 0 { std::slice::from_raw_parts(p, len) } else { &[] };
-            let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-            let s = String::from_utf16_lossy(&slice[..end]);
-            if !p.is_null() {
-                GlobalUnlock(h);
-            }
-            Some(s)
-        } else {
-            None
-        };
-        CloseClipboard();
-        text
-    }
-}
-
-#[cfg(windows)]
-pub fn set_clipboard(text: &str) {
-    use windows_sys::Win32::Foundation::GlobalFree;
-    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
-    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-    let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    let bytes = wide.len() * 2;
-    unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return;
-        }
-        EmptyClipboard();
-        let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        if !h.is_null() {
-            let p = GlobalLock(h) as *mut u16;
-            if !p.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
-                GlobalUnlock(h);
-                if SetClipboardData(CF_UNICODETEXT as u32, h).is_null() {
-                    GlobalFree(h);
-                }
-            } else {
-                GlobalFree(h);
-            }
-        }
-        CloseClipboard();
-    }
-}
-
-#[cfg(not(windows))]
-pub fn get_clipboard() -> Option<String> {
-    None
-}
-
-#[cfg(not(windows))]
-pub fn set_clipboard(_text: &str) {}
 
 pub fn chime() {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC};
-        let name: Vec<u16> = "Notification.Default".encode_utf16().chain(Some(0)).collect();
-        PlaySoundW(name.as_ptr(), std::ptr::null_mut(), SND_ALIAS | SND_ASYNC);
+        PlaySoundW(wide("Notification.Default").as_ptr(), std::ptr::null_mut(), SND_ALIAS | SND_ASYNC);
     }
 }
 
+/// A file or a shortcut, with whatever Windows opens it with
+pub fn open_path(path: &Path) {
+    let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
+    let _ = azaro_zwake::link::new_hidden(program).arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+}
+
 pub fn open_folder(path: &Path) {
-    if !path.exists() {
-        return;
+    if path.is_dir() {
+        let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
+        let _ = azaro_zwake::link::new_hidden(program).arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     }
+}
+
+#[cfg(windows)]
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+/// A release build has no console, so a window that can't open must say why
+pub fn say_error(text: &str) {
+    eprintln!("{text}");
     #[cfg(windows)]
-    let _ = azaro_zwake::link::new_hidden("explorer").arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-    #[cfg(not(windows))]
-    let _ = azaro_zwake::link::new_hidden("xdg-open").arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+        MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("Azaro Zwake").as_ptr(), MB_ICONERROR);
+    }
+}
+
+/// Lets the window that is already open come to the front, Windows only allows it when the new one agrees
+pub fn let_others_take_focus() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+        AllowSetForegroundWindow(ASFW_ANY);
+    }
+}
+
+/// The page shows the logo and the name, so the title bar keeps only its three buttons
+#[cfg(windows)]
+pub fn empty_title_bar(hwnd: isize) {
+    use windows_sys::Win32::UI::Controls::{SetWindowThemeAttribute, WTA_NONCLIENT, WTA_OPTIONS, WTNCA_NODRAWCAPTION, WTNCA_NODRAWICON};
+    let hide = WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON;
+    let options = WTA_OPTIONS { dwFlags: hide, dwMask: hide };
+    unsafe { SetWindowThemeAttribute(hwnd as _, WTA_NONCLIENT, (&raw const options).cast(), size_of::<WTA_OPTIONS>() as u32) };
+}
+
+/// Paints the title bar in the page's background so the window reads as one surface. Windows 10 ignores it
+#[cfg(windows)]
+pub fn paint_title_bar(hwnd: isize, rgb: u32, light: bool) {
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    let bgr = (rgb & 0xFF) << 16 | (rgb & 0xFF00) | rgb >> 16;
+    let dark = u32::from(!light);
+    for (what, value) in [(DWMWA_USE_IMMERSIVE_DARK_MODE, dark), (DWMWA_CAPTION_COLOR, bgr)] {
+        unsafe { DwmSetWindowAttribute(hwnd as _, what as u32, (&raw const value).cast(), 4) };
+    }
 }

@@ -46,6 +46,7 @@ const SECTIONS: [(&str, &[Entry]); 8] = [
             ("/undo", "[n]", "back to the newest save point, or the n-th"),
             ("/setup", "[mode] [public|private]", "a menu of modes that prepares this folder"),
             ("/worktree", "[new|list|use|merge|discard|off]", "give this chat its own safe git copy"),
+            ("/par", "teammate worktree task", "a teammate works in its own copy while the others carry on"),
             ("/diff", "[pr]", "review changes, approve, commit or prep a PR"),
         ],
     ),

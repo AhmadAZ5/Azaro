@@ -17,7 +17,7 @@ Pixel art, italic woven AZ with a red dissolve (italic 4 in `brand/logo-drafts/c
 | Azaro Code exe and window | `apps/code/azaro-code.ico`, Linux `apps/code/hicolor/<size>/apps/azaro-code.png` |
 | Azaro Files exe and window | `apps/files/azaro-files.ico`, Linux `apps/files/hicolor/<size>/apps/azaro-files.png` |
 | Azaro Voice exe, window and tray | `apps/voice/azaro-voice.ico`, Linux `apps/voice/hicolor/<size>/apps/azaro-voice.png` |
-| Azaro Zwake Main exe and window | `apps/zwake-main/azaro-zwake-main.ico`, Linux `apps/zwake-main/hicolor/<size>/apps/azaro-zwake-main.png` |
+| Azaro Zwake and Zwake Main exe and window | `Apps/Azaro Zwake/docs/icon/azaro-zwake.ico` (the `apps/zwake-main` glyph is not used) |
 | Linux app | `app/hicolor/<size>/apps/azaro.png`, copy into `~/.local/share/icons/hicolor` |
 | Windows folder | copy `folder/folder.ico` and `folder/desktop.ini` into the folder, then run `attrib +s "<folder>"` and `attrib +h +s "<folder>\desktop.ini"` |
 | Social | `social/` avatar 400, X banner, GitHub social preview, LinkedIn banner |

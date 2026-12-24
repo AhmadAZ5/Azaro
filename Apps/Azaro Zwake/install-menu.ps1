@@ -3,7 +3,7 @@
 # .\install-menu.ps1 -Remove    take it away again
 param([switch]$Remove)
 $ErrorActionPreference = 'Stop'
-$zwake = Join-Path $PSScriptRoot 'dist\Azaro Zwake.exe'
+$zwake = Join-Path $PSScriptRoot 'dist\Azaro Zwake Code.exe'
 $terminal = Join-Path (Split-Path $PSScriptRoot) 'Azaro Terminal\dist\Azaro Terminal.exe'
 $icon = Join-Path $PSScriptRoot 'docs\icon\azaro-zwake.ico'
 # "Directory" is right clicking a folder, "Background" is the empty space inside one

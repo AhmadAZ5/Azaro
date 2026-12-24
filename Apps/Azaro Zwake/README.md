@@ -4,16 +4,17 @@ A team of AI coding agents in one terminal, with one set of rules and a chat you
 
 ## Status
 
-v0.1: autopilot, talk between AIs, hiring, `/metrics`, editor keys and mouse. Claude and Gemini work, any number of teammates. Codex can be set up but does not run yet. [PRD](docs/Azaro%20Zwake%20Product%20Requirements%20Document.md)
+v0.4.0: Enter shows your message at once (the task filter runs in the background) and you can queue more while someone works. Parallel agents now get your full rules, settings edits always ask, and pings from Zwake Main count once per interval. New: `zwake foreman <folder> <goal>` runs one cheap agent per sub folder at the same time, read only, checks every SOURCE line by code, gives 3 tries then one Foreman try, and writes one report. v0.3.0: when the right hand hands tasks to two or more group members, each works at once in its own worktree (group-member), the right hand hears back once all are done, and /worktree merge decides what is kept. v0.2.1: /par runs a teammate in parallel in its own worktree, a plan missing sections is sent back up to 3 times, the Foreman writes its status file and obeys stop from Zwake Main. v0.2.0: neutral agent plug (`src/agent.rs`), parallel turns in separate worktrees, enforced doors (`src/doors.rs`, answer-list policy in `docs/answer-list-policy.md`), Foreman status registry (`src/registry.rs`, `src/foreman.rs`), full `ZWAKE.md` rules delivery (core every turn, raised cap), and Operations tab cards in Zwake Main. Claude and Gemini work, any number of teammates. Codex can be set up but does not run yet. [PRD](docs/Azaro%20Zwake%20Product%20Requirements%20Document.md)
 
-ZWAKE.md (in `azaro-zwake-data/shared`) holds your general rules and the pipeline, written once and never overwritten. It is added to every AI's briefing. If missing or empty, Zwake skips it. If huge, Zwake cuts it to a set size so it can't blow up the token budget.
+ZWAKE.md (in `azaro-zwake-data/shared`) holds your general rules and the pipeline, written once and never overwritten. Its short core is sent as system instructions on every turn, and the full file arrives whole in the briefing with no 6,000-character cut. If missing or empty, Zwake skips it.
 
 ## Use
 
 ```
 cd your-project
 zwake            opens HQ in the terminal you are in
-zwake main       opens Azaro Zwake Main (standalone operations room; --tui for terminal desk)
+zwake foreman "D:\Uni\Y3S1" "what is missing"   one report from parallel read only agents
+zwake main       opens the Azaro Zwake window (standalone operations room; --tui for terminal desk)
 ```
 
 Right click a folder and pick `Open in Zwake` (Windows 11: under `Show more options`). `.\install-menu.ps1` adds it, `.\install-menu.ps1 -Remove` takes it away
@@ -47,9 +48,15 @@ On by default. `/fullsecurity` turns it off and `go` works the way it did before
 3. A builder, Gemini or another cheaper one when there is one, plans, builds and writes the report. A Claude only reviews and scores, on low effort and Sonnet unless you named a model. Zwake runs the test command itself, so nobody can just say it passed. Every build starts with empty memories
 4. The reviewer puts your original ask next to the result (flagging missing items or unrequested extras) and scores the changed files against the rubric. A check with no output or zero tests, or any line without proof, counts as a fail. A failed test or score goes back to the builder naming the missed ask, after two failures the reviewer repairs, up to 3 repairs, then it asks you
 5. **Per-model learning and free OmniRoute swarm** (`learn.rs`, `omni.rs`, `pipeline.rs`): after `go` in global, Zwake checks whether OmniRoute and Gemini are ready (starting them if needed and reporting plain errors without keys), can route normal/cheap jobs to free OmniRoute models (`pick.rs`, `/pick free`), runs up to 3 free models capped on time and tokens, scores them by rubric, and falls back to `haiku`, `sonnet` or `opus` when none passes. After each build, `learn.rs` records pass/fail, repair count, and job type (`quick`, `build`, `team`, `complex`) in `.zwake/learn.json`. Once a model reaches at least 3 runs, Zwake ranks proven builders first and attaches up to 3 short fixed prompt tips.
-6. You get a short report about the product, including what was fixed when repairs ran. `/undo` takes the whole build back, `Esc` stops it
-7. With one AI on the team it reviews its own work in a separate memory, a second AI makes a better judge
-8. Risky commands still ask, and so does the test command when its writer would have had to ask. Reviewing and repairing cost more tokens than one plain turn
+6. **System instructions, faster send, caps, and right hand check-in**:
+   - Claude (`--append-system-prompt`) and Gemini (`_meta.antigravity.systemPrompt.append`) now receive Zwake's rules as real system instructions on every turn instead of pasted inside the chat message
+   - Pressing Enter shows your message right away and returns in under 100 ms: unsure model classification and rules, memory, and history reads run off the screen thread (and `go` save points run in the background too)
+   - Rules, vocab, project rules, skills list, and per-turn chat handover are capped cleanly on word or line boundaries (never cutting mid-word), large chat logs and prompt history read only the tail, and `CONNECTION.md` rotates at 1 MB
+   - Small polish requests (`polish`, `tweak`, `tidy`, `small`, `tiny`, `minor`, `spacing`, `padding`, `wording`) stay small (`haiku`), and the right hand's first reply on a work request must restate what it understood and ask for `go` before changing any files (with edits forced to ask until `go`, even on trusted Gemini teammates)
+   - **Auto team suggestion without a right hand**: even when no right hand is promoted (including a solo chat), the lead receives the built-in team-hire instruction on non-quick asks and any `TEAM` line it outputs turns into a `go` choice that creates the group with those models; quick one-line asks (`hi`, quick questions, typos, small polish) stay solo with no team suggestion. Group builds split across every teammate with check-ins in the chat, the chat box stays typeable while work runs (queued asks send in order), and `chat.md`/`CONNECTION.md` appends use sidecar file locks.
+7. You get a short report about the product, including what was fixed when repairs ran. `/undo` takes the whole build back, `Esc` stops it
+8. With one AI on the team it reviews its own work in a separate memory, a second AI makes a better judge
+9. Risky commands still ask, and so does the test command when its writer would have had to ask. Reviewing and repairing cost more tokens than one plain turn
 
 ### Final check
 
@@ -110,7 +117,7 @@ Rooms and `/terminal` commands always open in Azaro Terminal when installed, fal
 1. Give your right hand a job in its private chat. When it needs more people it names the smallest team, which models, and why
 2. Say `go` there. Zwake adds anyone new, makes the group tab `#name` and the right hand runs it: it hands tasks with `@name`, checks them and keeps them going
 3. It reports to you in its private chat and pings you. You can open the group and write in it any time, `@name` someone, or use `@all` anywhere in your message to wake everyone in the group
-4. A group pauses after 30 turns (`/settings`). Members work one at a time. The team and token numbers are the right hand's estimate, not a measurement
+4. A group pauses after 30 turns (`/settings`). Members handed tasks together work at once, each in its own worktree, or one at a time when the folder is not a git repo. The team and token numbers are the right hand's estimate, not a measurement
 
 ## Plan and compare
 

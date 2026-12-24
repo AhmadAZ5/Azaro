@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Azaro Zwake</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<canvas id="dots" aria-hidden="true"></canvas>
+<nav id="side" aria-label="Main">
+  <button class="brand" data-view="chat" title="Back to the main chat"><img src="mark.png" width="32" height="32" alt=""><span>Zwake</span></button>
+  <button class="nav" data-view="chat">Chat<i id="n-chat"></i></button>
+  <button class="nav" data-view="ops">Operations<i id="n-ops"></i></button>
+  <button class="nav" data-view="calendar">Calendar</button>
+  <button class="nav" data-view="metrics">Metrics</button>
+  <button class="nav" data-view="usage">Usage</button>
+  <div class="gap"></div>
+  <button class="nav" data-panel="today">Today<i id="n-today"></i></button>
+  <button class="nav" data-panel="tasks">Tasks<i id="n-tasks"></i></button>
+  <button class="nav" data-panel="study">Study</button>
+  <button class="nav" data-panel="projects">Projects</button>
+  <button class="nav" data-panel="files">DropPoint<i id="n-files"></i></button>
+  <div class="push"></div>
+  <button class="nav clock" id="side-timer" data-panel="study" hidden></button>
+  <button class="nav" data-panel="settings">Settings</button>
+</nav>
+
+<main>
+  <section id="chat" aria-label="Chat">
+    <div id="log" tabindex="-1">
+      <div id="col">
+        <button id="early" class="quiet" hidden></button>
+        <div id="old" hidden></div>
+        <div id="start">
+          <div class="hello">
+            <canvas id="hero" width="48" height="48" role="img" aria-label="Zwake"></canvas>
+            <h1 id="greet"></h1>
+            <p id="sum"></p>
+            <div id="ideas"></div>
+          </div>
+          <p id="news"></p>
+        </div>
+        <div id="new" role="log" aria-live="polite"></div>
+        <div id="work" hidden><span class="loader" aria-hidden="true"><b></b><b></b><b></b><b></b><b></b></span><span id="doing" role="status"></span></div>
+      </div>
+    </div>
+    <div id="dock">
+      <button id="jump" hidden>Go to the newest</button>
+      <div id="livejobs" aria-label="Jobs"></div>
+      <div id="update" hidden></div>
+      <div id="asks" aria-live="assertive"></div>
+      <div id="slash" role="listbox" aria-label="Commands" hidden></div>
+      <form id="box">
+        <div id="chips"></div>
+        <textarea id="say" rows="1" aria-label="Message Zwake" spellcheck="true"></textarea>
+        <div class="row">
+          <span id="hint">Enter sends, Shift+Enter makes a new line</span>
+          <button type="button" id="fresh" class="quiet" hidden>New chat</button>
+          <button type="button" id="stop" class="quiet" hidden>Stop</button>
+          <button type="submit" id="send" class="go">Send</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <section id="ops" aria-label="Operations" hidden>
+    <header><h1>Operations</h1><p id="ops-sum"></p></header>
+    <div id="rooms"></div>
+    <div id="cards"></div>
+    <div id="ops-empty">
+      <h2>Nothing is running</h2>
+      <p>Tell Zwake what you want done. When you say yes to its plan, the session shows up here and you can watch it, stop it or open it.</p>
+      <button class="go" data-view="chat">Go to chat</button>
+    </div>
+  </section>
+
+  <section id="room" aria-label="Room chat" hidden>
+    <header><button class="quiet" data-view="ops">&lsaquo; Operations</button><h1 id="r-name"></h1><p id="r-state"></p></header>
+    <div id="r-log" role="log" aria-live="polite"></div>
+    <div id="r-dock">
+      <div id="r-asks"></div>
+      <div id="r-acts"></div>
+      <form id="r-box">
+        <textarea id="r-say" rows="1" spellcheck="true"></textarea>
+        <button type="submit" class="go">Send</button>
+      </form>
+    </div>
+  </section>
+
+  <section id="metrics" aria-label="Metrics" hidden>
+    <header><h1>Metrics</h1><div id="m-period" role="group" aria-label="Period"></div><button class="go" id="m-export">Save as HTML</button></header>
+    <div id="m-body"></div>
+  </section>
+
+  <section id="usage" aria-label="Usage" hidden>
+    <header><h1>Usage</h1><button class="quiet" id="u-more" aria-expanded="false">Details</button></header>
+    <div id="u-limits"></div>
+    <div id="u-pies"></div>
+    <div id="u-apps" hidden></div>
+  </section>
+
+  <section id="calendar" aria-label="Calendar" hidden>
+    <div class="month">
+      <header><h1 id="cal-title"></h1><button class="quiet" id="cal-back" aria-label="Month before">&lsaquo;</button><button class="quiet" id="cal-today">Today</button><button class="quiet" id="cal-next" aria-label="Month after">&rsaquo;</button></header>
+      <div id="cal-grid"></div>
+    </div>
+    <div class="day">
+      <h2 id="cal-day"></h2>
+      <p id="cal-none" class="none">A free day. Add something below.</p>
+      <div id="cal-lists"></div>
+      <div id="cal-add"></div>
+    </div>
+  </section>
+</main>
+
+<aside id="panel" aria-labelledby="panel-title" hidden>
+  <header><h2 id="panel-title" tabindex="-1"></h2><button class="quiet" id="panel-close">Close</button></header>
+  <div id="panel-body"></div>
+</aside>
+
+<div id="toast" role="status" hidden><span></span><button class="quiet" hidden>Undo</button></div>
+<div id="drop" hidden><p>Let go to save it in DropPoint</p><small>A folder becomes a project</small></div>
+
+<dialog id="welcome" aria-labelledby="w-title">
+  <h2 id="w-title"></h2>
+  <p id="w-text"></p>
+  <p id="w-say"></p>
+  <footer><span id="w-step"></span><button class="quiet" id="w-skip">Skip</button><button class="go" id="w-next">Next</button></footer>
+</dialog>
+
+<div id="intro" hidden><div class="art"><canvas width="96" height="39" role="img" aria-label="Azaro"></canvas><img src="blade.svg" alt=""></div><p>Zwake</p></div>
+<script src="app.js"></script><script src="fx.js" defer></script>
+</body>
+</html>

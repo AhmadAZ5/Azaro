@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 
 pub enum RoomEvent {
     Stage(String),
+    /// one step inside a stage, so the job's card can show what is going on
+    Doing(String),
     AskApproval { who: String, name: String, details: Vec<String>, reply: Sender<bool> },
     AskProduct { who: String, question: String, reply: Sender<Option<String>> },
     Finished { confirmed: bool, summary: String, stopped: bool },
@@ -49,6 +51,15 @@ pub enum Event {
     CalSynced(Result<Vec<crate::desk::CalEvent>, String>),
     /// Free OmniRoute models fetched for fallback and routing
     FreeModels(Vec<String>),
+    /// Background task filter classification finished
+    Filtered {
+        id: u64,
+        chat: usize,
+        prompt: String,
+        targets: Vec<usize>,
+        main_mode: bool,
+        picked: crate::pick::Pick,
+    },
     /// Background readiness check for OmniRoute + Gemini finished after `go`
     GoReady {
         chat: usize,
@@ -78,11 +89,15 @@ pub enum Msg {
 
 pub struct Job {
     pub prompt: String,
+    /// Core rules sent on every turn so long conversations never drift from ZWAKE.md
+    pub system: Option<String>,
     pub model: Option<String>,
     pub session: Option<String>,
     /// how hard to think, None is the program's own
     pub effort: Option<&'static str>,
     pub mcp: bool,
+    /// only the reading tools exist for this turn, so there is nothing to talk it out of
+    pub read_only: bool,
     pub cwd: Option<std::path::PathBuf>,
     pub stop: Stopper,
 }

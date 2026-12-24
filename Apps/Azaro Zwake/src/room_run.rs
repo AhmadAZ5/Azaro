@@ -13,17 +13,22 @@ use crate::pipeline::{Next, Pipeline, REPAIRS, Stage};
 use crate::save;
 use crate::store::{self, Store};
 use crate::team::{self, Kind, Member, display};
-use crate::{claude, gemini};
+use crate::claude;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::thread;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
+
+/// How his coursework check list question begins, the window never answers that one for him
+pub const CHECK_LIST: &str = "Check list for";
+const CHECK_SCRIPT: &str = ".zwake/work/check.py";
+/// One agent turn, not counting the time it waits on his yes. A step past this is stuck
+const MAX_TURN: Duration = Duration::from_secs(90 * 60);
 
 pub struct RoomJobConfig {
     pub id: u64,
@@ -40,6 +45,8 @@ pub struct RoomJobConfig {
     pub checks: PathBuf,
     /// Azaro Terminal, which drives the app in the final check
     pub terminal: Option<PathBuf>,
+    /// the Claude model Zwake picked for this job, None keeps each member's own
+    pub claude_model: Option<String>,
 }
 
 impl RoomJobConfig {
@@ -56,7 +63,7 @@ impl RoomJobConfig {
     ) -> Self {
         let checks = data_dir.join("checks");
         let terminal = desk::find_app_exe(&std::env::current_exe().unwrap_or_default(), "Azaro Terminal");
-        Self { id, room_name, room_path, data_dir, goal, main_allow: true, stop, cancel, tx, checks, terminal }
+        Self { id, room_name, room_path, data_dir, goal, main_allow: true, stop, cancel, tx, checks, terminal, claude_model: None }
     }
 
     #[cfg(test)]
@@ -207,11 +214,7 @@ fn spawn_real_turn(kind: Kind, job: Job, link: Link) {
         if kind == Kind::Claude && job.model.as_deref().and_then(claude::gateway).is_some_and(|(by, _)| by == "omni") {
             let _ = crate::omni::switch(Some(true));
         }
-        let res = match kind {
-            Kind::Claude => claude::turn(job, &link),
-            Kind::Gemini => gemini::turn(job, &link),
-            Kind::Codex => Err(io::Error::other("codex not wired")),
-        };
+        let res = crate::agent::run(kind, job, &link);
         link.send(Event::Done(res.err().map(|e| e.to_string())));
     });
 }
@@ -239,18 +242,42 @@ fn ask_product(cfg: &RoomJobConfig, who: &str, question: &str) -> Option<String>
 
 fn room_briefing(member: &Member, team: &[Member], store: &Store) -> String {
     let me = display(&member.name);
-    let crown = if member.promoted { "You are Eng.Awni's right hand: you plan and you only ask him when it is really necessary.\n" } else { "" };
+    let crown = if member.promoted {
+        "You are Eng.Awni's right hand: restate what you understood first, keep small or polish requests small, and ask for go before changing any files.\n"
+    } else {
+        ""
+    };
     let roster: Vec<String> = team.iter().filter(|m| able(m)).map(|m| format!("{} ({}, {})", display(&m.name), m.role(), m.model_label())).collect();
-    format!(
+    let full = format!(
         "You are {me}, working in Azaro Zwake. This is the global chat, other AIs read it too.\n{crown}{AUTOPILOT}{MEMORY_HOWTO}The team: {}.\n\
          Eng.Awni uses slash commands (/plan, /save, /undo, /setup, /fullsecurity, /model name model, /pick free|haiku|sonnet|opus|team, /help); do not run them yourself. They are Zwake's own commands, never Claude Code commands, and Zwake is a multi AI chat, not a Claude Code wrapper.\n\
          Read AGENTS.md first if present. Never open or change another AI's folder inside .zwake.\n\
+         {HOUSE_RULE}\n\
          Run and show things with Azaro apps (Azaro Terminal and the others), never open a cmd or PowerShell window. \
          When an Azaro app lacks something you need, add one line to {}\\<app>\\docs\\Missing features.md.\n\n{}",
         roster.join(", "),
         desk::apps_folder(),
         store.briefing()
-    )
+    );
+    crate::chat::trim_at_boundary(&full, crate::store::system_cap(&store.data))
+}
+
+/// Eng.Awni's folders hold only what should be there
+const HOUSE_RULE: &str = "Keep his folders clean: deliverables (reports, notebooks) go in the project's FINAL folder when it has one. \
+    Every script, draft, figure source and working file you need goes in .zwake/work inside that project. Leave nothing else behind.";
+
+/// New or edited files of a project with a FINAL folder that are neither there nor in .zwake
+fn strays(room: &std::path::Path, changed: &[String]) -> Vec<String> {
+    changed
+        .iter()
+        .filter_map(|line| line.strip_suffix(" (added)"))
+        .filter(|file| {
+            let file = std::path::Path::new(file);
+            let inside = file.components().any(|c| c.as_os_str().eq_ignore_ascii_case("FINAL") || c.as_os_str() == ".zwake");
+            !inside && file.ancestors().skip(1).any(|folder| room.join(folder).join("FINAL").is_dir())
+        })
+        .map(String::from)
+        .collect()
 }
 
 fn changed_files(room_path: &std::path::Path, save_name: Option<&str>) -> Vec<String> {
@@ -341,7 +368,14 @@ where
         .and_then(|n| team::find(&team, n))
         .map(|i| learn::configured_model(&team[i]))
         .unwrap_or_default();
-    let mut pipeline = Pipeline::new("global".into(), cfg.goal.clone(), false, builders, reviewer, store.rubric());
+    // a folder with an AB in it is coursework: it is checked against a list he approved, not by opening an app
+    let coursework = cfg.room_path.join("AB").is_dir();
+    let goal = if coursework {
+        format!("{}\n\nThe job is done only when `python {CHECK_SCRIPT}` passes. He approved its check list, read that file and never edit it", cfg.goal)
+    } else {
+        cfg.goal.clone()
+    };
+    let mut pipeline = Pipeline::new("global".into(), goal, false, builders, reviewer, store.rubric());
     pipeline.apply_learn(&learn, builder_model);
     pipeline.save = save_name.clone();
     for m in &mut team {
@@ -350,7 +384,7 @@ where
     }
 
     let mut joined = HashSet::new();
-    let mut next = Next::Run(pipeline.who().to_string());
+    let mut next = pipeline.resume();
     let mut last_reply = String::new();
 
     let mut run_member_turn = |team: &mut Vec<Member>, who: &str, key: &str, prompt: String| -> Result<String, (String, bool)> {
@@ -380,7 +414,8 @@ where
         let paid = team[index].paid();
         let judging = key.starts_with("check:") && paid;
         let effort = judging.then_some("low");
-        let base_model = team[index].model.clone().or_else(|| judging.then(|| "sonnet".to_string()));
+        let picked = cfg.claude_model.clone().filter(|_| kind == Kind::Claude);
+        let base_model = picked.or_else(|| team[index].model.clone()).or_else(|| judging.then(|| "sonnet".to_string()));
         let model = if options.cheaper && paid { options::cheaper(base_model) } else { base_model };
         let mcp = match kind {
             Kind::Claude => paid && options.claude_mcp,
@@ -393,16 +428,14 @@ where
         if let Some(summary) = &talk.summary {
             full_prompt = format!("<zwake>\nYour earlier conversation here was shortened to this:\n{summary}\n</zwake>\n\n{full_prompt}");
         }
-        let notes = if talk.session.is_none() || talk.briefed == 0 { notes } else { String::new() };
-        if talk.session.is_none() || talk.briefed != version {
-            full_prompt = format!("<zwake>\n{briefing}{notes}</zwake>\n\n{full_prompt}");
-        } else if talk.roster != roster {
-            full_prompt = format!("<zwake>\nTeam updated: {roster_line}\n</zwake>\n\n{full_prompt}");
+        if (talk.session.is_none() || talk.briefed == 0) && !notes.is_empty() {
+            full_prompt = format!("<zwake>\n{notes}</zwake>\n\n{full_prompt}");
         }
         (talk.briefed, talk.roster) = (version, roster);
         let session = talk.session.clone();
+        let system = (!briefing.is_empty()).then_some(briefing);
 
-        let job = Job { prompt: full_prompt, model, session, effort, mcp, cwd: Some(cfg.room_path.clone()), stop: cfg.stop.clone() };
+        let job = Job { prompt: full_prompt, system, model, session, effort, mcp, read_only: false, cwd: Some(cfg.room_path.clone()), stop: cfg.stop.clone() };
         let (turn_tx, turn_rx) = channel();
         let link = Link { who: name.clone(), tx: turn_tx };
         let started = Instant::now();
@@ -412,11 +445,20 @@ where
         let mut usage = None;
         let mut err_note = None;
         let mut done_err = None;
-        while let Ok(Msg::From(_, ev)) = turn_rx.recv() {
-            if cfg.cancelled() {
+        let mut waited = Duration::ZERO;
+        let mut stuck = false;
+        loop {
+            let got = turn_rx.recv_timeout(Duration::from_secs(1));
+            stuck = stuck || started.elapsed().saturating_sub(waited) > MAX_TURN;
+            if cfg.cancelled() || stuck {
                 cfg.stop.stop();
                 break;
             }
+            let ev = match got {
+                Ok(Msg::From(_, ev)) => ev,
+                Err(RecvTimeoutError::Disconnected) => break,
+                _ => continue,
+            };
             match ev {
                 Event::Session { id, model } => {
                     let t = team[index].talks.entry(key.to_string()).or_default();
@@ -442,6 +484,7 @@ where
                     }
                 }
                 Event::Usage(u) => usage = Some(u),
+                Event::Tool { label, .. } => cfg.send(RoomEvent::Doing(format!("{name}: {}", hq::short(&label)))),
                 Event::Ask { name: tool_name, input, looks: _, reply: ans_tx } => {
                     match allow_decision(cfg.main_allow, &tool_name, &input) {
                         Ok(()) => {
@@ -452,7 +495,9 @@ where
                             if why.starts_with("RISKY:") {
                                 details.insert(0, why);
                             }
+                            let asked = Instant::now();
                             let allowed = ask_approval(&cfg, &format!("{}/{}", cfg.room_name, name), &tool_name, details);
+                            waited += asked.elapsed();
                             let _ = ans_tx.send(allowed);
                         }
                     }
@@ -465,12 +510,19 @@ where
                 _ => {}
             }
         }
+        let said: String = reply.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
+        if !said.is_empty() {
+            cfg.send(RoomEvent::Doing(format!("{name} said: {said}")));
+        }
         metrics::record(
             &store.zwake,
             json!({"t": "turn", "who": name, "provider": kind.name(), "model": team[index].used_model, "secs": started.elapsed().as_secs(), "ram_mb": cfg.stop.peak_mb(), "usage": usage}),
         );
         if cfg.cancelled() {
             return Err(("stopped".into(), true));
+        }
+        if stuck {
+            return Err((format!("One step by {name} ran over {} minutes, so I stopped the job", MAX_TURN.as_secs() / 60), false));
         }
         if let Some(err) = done_err.or(err_note) {
             return Err((err, false));
@@ -489,6 +541,32 @@ where
         Ok(reply)
     };
 
+    // the finish line is written and approved before anyone builds
+    let mut approved = None;
+    if coursework {
+        cfg.send(RoomEvent::Stage("CHECK LIST".into()));
+        let mut ask = format!(
+            "Before anyone builds. Eng.Awni's goal:\n{}\n\nRead the brief in the AB folder. Write {CHECK_SCRIPT}: plain Python with nothing to install, it prints PASS or FAIL for each requirement and exits 0 only when all pass \
+             (the deliverables in FINAL exist and open, every required section is there and filled, the figures and results are there). Then reply with that check list in plain words, at most 12 numbered lines, \
+             then one line starting MISSING: for each tool, service or file the work needs that is not available right now (try it, do not guess). Do not do the work itself.",
+            cfg.goal
+        );
+        loop {
+            let list = match run_member_turn(&mut team, &head, "head_check:global", ask) {
+                Ok(list) => list,
+                Err((why, stopped)) => return cfg.send(RoomEvent::Finished { confirmed: false, summary: why, stopped }),
+            };
+            let question = format!("{CHECK_LIST} {}\n\n{}\n\na) Go\nb) Stop\nOr type what to change", cfg.room_name, list.trim());
+            let answer = ask_product(&cfg, &format!("{}/{head}", cfg.room_name), &question).map(|a| a.trim().to_string());
+            match answer.as_deref().map(str::to_lowercase).as_deref() {
+                Some("a" | "go" | "yes") => break,
+                None | Some("b" | "stop" | "no") => return cfg.send(RoomEvent::Finished { confirmed: false, summary: "stopped at the check list".into(), stopped: true }),
+                Some(_) => ask = format!("He wants the check list changed: {}\nUpdate {CHECK_SCRIPT} and reply with the new list the same way.", answer.unwrap_or_default()),
+            }
+        }
+        approved = std::fs::read(cfg.room_path.join(CHECK_SCRIPT)).ok();
+    }
+
     let mut round = 0;
     let mut check_failure = String::new();
     loop {
@@ -496,7 +574,7 @@ where
             if cfg.cancelled() {
                 return cfg.send(RoomEvent::Finished { confirmed: false, summary: "stopped".into(), stopped: true });
             }
-            match next {
+            match std::mem::replace(&mut next, Next::Wait) {
                 Next::Run(who) => {
                     if pipeline.stage == Stage::Report {
                         break;
@@ -518,6 +596,28 @@ where
                         }
                     }
                 }
+                // a background room has one worker thread, so its parts run in order
+                Next::RunAll(all) => {
+                    cfg.send(RoomEvent::Stage(pipeline.label()));
+                    let _ = store.write_stage(&pipeline.contract(), &pipeline.plan, &pipeline.rubric, None);
+                    for (part, who) in all.iter().enumerate() {
+                        pipeline.set_building(part);
+                        match run_member_turn(&mut team, who, "build:global", pipeline.prompt()) {
+                            Ok(reply) => {
+                                last_reply = reply.clone();
+                                next = pipeline.replied(&reply);
+                            }
+                            Err((why, stopped)) => {
+                                return cfg.send(RoomEvent::Finished { confirmed: false, summary: why, stopped });
+                            }
+                        }
+                        // a question for him or the last part moves on, the rest wait
+                        if next != Next::Wait {
+                            break;
+                        }
+                    }
+                }
+                Next::Wait => break,
                 Next::Check(command) => {
                     cfg.send(RoomEvent::Stage(pipeline.label()));
                     metrics::record(&store.zwake, json!({"t": "step", "stage": pipeline.label()}));
@@ -557,7 +657,14 @@ where
             cfg.goal
         );
         let (confirmed, summary) = match run_member_turn(&mut team, &head, "head_check:global", head_prompt) {
-            Ok(head_reply) => parse_head_verdict(&head_reply),
+            Ok(head_reply) => {
+                let (confirmed, mut summary) = parse_head_verdict(&head_reply);
+                let left = strays(&cfg.room_path, &changed);
+                if !left.is_empty() {
+                    summary.push_str(&format!("\nAdded outside FINAL and .zwake: {}", left.join(", ")));
+                }
+                (confirmed, summary)
+            }
             Err((why, stopped)) => return cfg.send(RoomEvent::Finished { confirmed: false, summary: why, stopped }),
         };
         if !confirmed {
@@ -573,6 +680,21 @@ where
         // screenshots are not for git
         let _ = std::fs::create_dir_all(&cfg.checks).and_then(|_| std::fs::write(cfg.checks.join(".gitignore"), "*\n"));
         let verdict = match &cfg.terminal {
+            _ if coursework => {
+                if approved.is_none() {
+                    Verdict::NotChecked("no check script was written".into())
+                } else if std::fs::read(cfg.room_path.join(CHECK_SCRIPT)).ok() != approved {
+                    Verdict::NotChecked("the check script was changed after you approved it".into())
+                } else {
+                    let (passed, output) = run_allowed(&cfg, &mut check_runner, &format!("python {CHECK_SCRIPT}"));
+                    let tail: String = output.chars().skip(output.chars().count().saturating_sub(1500)).collect();
+                    match passed {
+                        Some(true) => Verdict::Pass(format!("your check list passes\n{tail}")),
+                        Some(false) => Verdict::Fail(tail),
+                        None => Verdict::NotChecked("the check script did not run".into()),
+                    }
+                }
+            }
             None => Verdict::NotChecked("Azaro Terminal.exe was not found".into()),
             Some(terminal) => {
                 let job = final_check::Job { goal: &cfg.goal, summary: &summary, room: &cfg.room_path, folder: &folder, since: began, last_failure: &check_failure };
@@ -596,7 +718,8 @@ where
             Verdict::NotChecked(why) => (false, true, format!("NOT CHECKED: {why}\nThe team says: {summary}")),
             Verdict::Fail(why) if pipeline.repairs < REPAIRS => {
                 check_failure = why;
-                next = pipeline.failed(&format!("The final check opened the real app and it failed:\n{check_failure}"));
+                let what = if coursework { "The check list he approved does not pass yet" } else { "The final check opened the real app and it failed" };
+                next = pipeline.failed(&format!("{what}:\n{check_failure}"));
                 continue;
             }
             Verdict::Fail(why) => (false, false, format!("Final check FAIL after {REPAIRS} repairs: {why}")),
@@ -613,6 +736,14 @@ mod tests {
     use crate::store::tests::scratch;
     use std::fs;
     use std::sync::mpsc::Receiver;
+
+    #[test]
+    fn files_left_outside_final_are_listed() {
+        let room = scratch();
+        fs::create_dir_all(room.join("Mining/FINAL")).unwrap();
+        let changed = ["Mining/AB/build.py (added)", "Mining/FINAL/report.docx (added)", "Mining/.zwake/work/x.py (added)", "Mining/AB/spec.md (edited)", "app/src/a.rs (added)"].map(String::from);
+        assert_eq!(strays(&room, &changed), ["Mining/AB/build.py"]);
+    }
 
     #[test]
     fn room_briefing_carries_zwake_md_and_still_points_to_agents_md() {
@@ -785,7 +916,7 @@ shot a
                     finished = Some((confirmed, summary, stopped));
                     break;
                 }
-                RoomEvent::Stage(_) => {}
+                RoomEvent::Stage(_) | RoomEvent::Doing(_) => {}
             }
         }
         handle.join().unwrap();
@@ -981,6 +1112,69 @@ shot a
     }
 
     #[test]
+    fn coursework_is_passed_by_the_check_list_he_approved() {
+        for tamper in [false, true] {
+            let root = scratch();
+            let (room, data) = (root.join("uni"), root.join("data"));
+            fs::create_dir_all(room.join("AB")).unwrap();
+            fs::create_dir_all(room.join(".zwake/work")).unwrap();
+            let (tx, rx) = channel();
+            let cfg = RoomJobConfig::from_main(1, "uni".into(), room.clone(), data, "do AB".into(), Stopper::default(), Arc::new(AtomicBool::new(false)), tx);
+            let script = room.join(CHECK_SCRIPT);
+            let handle = thread::spawn(move || {
+                execute(
+                    cfg,
+                    move |_k, job, link| {
+                        let reply = if job.prompt.contains("Before anyone builds") {
+                            fs::write(&script, "checks").unwrap();
+                            "1. report exists"
+                        } else if job.prompt.contains("does it do the job for Eng.Awni") {
+                            "YES: written"
+                        } else if job.prompt.contains("Review this plan") {
+                            "ok\nCHECK: none"
+                        } else if job.prompt.contains("Check the real files") {
+                            "ok\nVERDICT: PASS"
+                        } else {
+                            if tamper {
+                                fs::write(&script, "exit 0").unwrap();
+                            }
+                            "done"
+                        };
+                        link.send(Event::Say(reply.into()));
+                        link.send(Event::Done(None));
+                    },
+                    |_, command, _| {
+                        assert_eq!(command, "python .zwake/work/check.py");
+                        (Some(true), "PASS 1".into())
+                    },
+                    fake_drive,
+                )
+            });
+            let mut asked = false;
+            let mut end = None;
+            while let Ok(Msg::From(_, Event::Room { event, .. })) = rx.recv() {
+                match event {
+                    RoomEvent::AskApproval { reply, .. } => drop(reply.send(true)),
+                    RoomEvent::AskProduct { question, reply, .. } => {
+                        asked = question.starts_with(CHECK_LIST);
+                        let _ = reply.send(Some("a".into()));
+                    }
+                    RoomEvent::Finished { confirmed, summary, .. } => {
+                        end = Some((confirmed, summary));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            handle.join().unwrap();
+            let (confirmed, summary) = end.unwrap();
+            assert!(asked, "the list is shown before the work");
+            assert_eq!(confirmed, !tamper, "{summary}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn finished_room_run_saves_learning_and_next_run_reads_it_back() {
         let root = scratch();
         let (room, data) = (root.join("proj"), root.join("data"));
@@ -1082,7 +1276,7 @@ shot a
             &job,
             |prompt| {
                 let (tx, rx) = channel();
-                let turn = Job { prompt, model: Some("sonnet".into()), session: session.clone(), effort: Some("low"), mcp: false, cwd: Some(room.clone()), stop: stop.clone() };
+                let turn = Job { prompt, system: None, model: Some("sonnet".into()), session: session.clone(), effort: Some("low"), mcp: false, read_only: false, cwd: Some(room.clone()), stop: stop.clone() };
                 spawn_real_turn(Kind::Claude, turn, Link { who: "head".into(), tx });
                 let mut reply = String::new();
                 while let Ok(Msg::From(_, event)) = rx.recv() {

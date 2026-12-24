@@ -28,6 +28,10 @@ pub enum Stage {
 pub enum Next {
     /// this teammate takes the turn for the current stage
     Run(String),
+    /// every builder takes their part at the same time
+    RunAll(Vec<String>),
+    /// a builder finished, the others are still working
+    Wait,
     Check(String),
     /// a question for him, his next message carries on from here
     Pause,
@@ -74,6 +78,8 @@ pub struct Pipeline {
     pub swarm_note: Option<String>,
     pub failed_swarm_models: Vec<String>,
     building: usize,
+    /// builders still working on their parts
+    waiting: usize,
 }
 
 /// Formats the check outcome for `.zwake/stage/check.md`
@@ -189,6 +195,7 @@ impl Pipeline {
             swarm_note: None,
             failed_swarm_models: Vec::new(),
             building: 0,
+            waiting: 0,
         }
     }
 
@@ -342,6 +349,20 @@ impl Pipeline {
         }
     }
 
+    pub fn building_index(&self) -> usize {
+        self.building
+    }
+
+    /// Picks whose part the next prompt is for, when all build at once
+    pub fn set_building(&mut self, part: usize) {
+        self.building = part.min(self.builders.len().saturating_sub(1));
+    }
+
+    /// The first build of a team runs side by side, repairs and the free swarm stay one at a time
+    fn parallel(&self) -> bool {
+        self.stage == Stage::Build && !self.swarm_active && self.repairs == 0 && self.builders.len() > 1
+    }
+
     /// Judging turns have their own memory, never the builder's
     pub fn judging(&self) -> bool {
         matches!(self.stage, Stage::Review | Stage::Score)
@@ -388,7 +409,7 @@ impl Pipeline {
         let answers: String = self.job.lines().filter(|l| l.starts_with("Eng.Awni answered:")).collect::<Vec<_>>().join("\n");
         let answered = if answers.is_empty() { String::new() } else { format!("\n\n{answers}") };
         match self.stage {
-            Stage::Plan => format!("{head}\nWrite a short plan for this job. Read what you need, change nothing.\n\nThe job, as agreed in the chat:\n{}", self.job),
+            Stage::Plan => format!("{head}\nWrite a short plan for this job. Read what you need, change nothing. Give each of these headings on its own line, in this order: Goal, Steps, Files to Create, Files to Modify, Reusability Notes, Comments Plan.\n\nThe job, as agreed in the chat:\n{}", self.job),
             Stage::Review => format!(
                 "{head}\nReview this plan before anything is built. Read the project, change nothing. Say what is wrong or missing and how to fix it. \
                  Then write the rubric: the base lines below plus one rubric line for each thing Eng.Awni asked for (at most five extra unless he listed more). \
@@ -415,7 +436,16 @@ impl Pipeline {
                 )
             }
             Stage::Build => {
-                let part = if self.builders.len() > 1 { format!("Do your part, the others in this order do theirs: {}.", self.builders.join(", ")) } else { "Build it.".into() };
+                let part = if self.builders.len() > 1 {
+                    format!(
+                        "You are part {} of {}: {}. Check in with one short line saying what you are doing, do only your part, then say what you did.",
+                        self.building + 1,
+                        self.builders.len(),
+                        self.builders.join(", ")
+                    )
+                } else {
+                    "Build it.".into()
+                };
                 let context = if self.plan.is_empty() { format!("The job:\n{}", self.job) } else { format!("The plan:\n{}{answered}", self.plan) };
                 let notes = if self.active_tips.is_empty() {
                     String::new()
@@ -457,8 +487,17 @@ impl Pipeline {
         }
     }
 
+    /// Carries on with the current stage, after a hold or a question
+    pub fn resume(&mut self) -> Next {
+        self.run(self.stage)
+    }
+
     fn run(&mut self, stage: Stage) -> Next {
         self.stage = stage;
+        if self.parallel() {
+            self.waiting = self.builders.len();
+            return Next::RunAll(self.builders.clone());
+        }
         Next::Run(self.who().to_string())
     }
 
@@ -501,10 +540,10 @@ impl Pipeline {
                 self.fixed.clear();
                 self.run(Stage::Build)
             }
-            // a repair is one builder's job, the first build goes through all of them
-            Stage::Build if !self.swarm_active && self.repairs == 0 && self.building + 1 < self.builders.len() => {
-                self.building += 1;
-                self.run(Stage::Build)
+            // a repair is one builder's job, the first build waits for every part
+            Stage::Build if self.waiting > 1 => {
+                self.waiting -= 1;
+                Next::Wait
             }
             Stage::Build => match &self.check {
                 Some(command) => {
@@ -543,7 +582,7 @@ impl Pipeline {
     /// His answer to a question, the same stage runs again
     pub fn answered(&mut self, answer: &str) -> Next {
         self.job.push_str(&format!("\nEng.Awni answered: {answer}"));
-        Next::Run(self.who().to_string())
+        self.run(self.stage)
     }
 }
 
@@ -688,6 +727,17 @@ mod tests {
         assert_eq!(out.model, "omni:qwen");
         assert_eq!(out.repairs, 1);
         assert_eq!(out.repair_tip, Some(Tip::Example));
+    }
+
+    #[test]
+    fn a_team_builds_its_parts_at_the_same_time_and_moves_on_when_all_finish() {
+        let mut p = Pipeline::new("global".into(), "a clock".into(), true, vec!["sara".into(), "omar".into()], "z".into(), "builds".into());
+        assert_eq!(p.replied("rubric\nCHECK: cargo test"), Next::RunAll(vec!["sara".into(), "omar".into()]));
+        p.set_building(1);
+        assert!(p.prompt().contains("part 2 of 2"));
+        assert_eq!(p.replied("my part"), Next::Wait, "one finished, the other still works");
+        assert_eq!(p.replied("my part too"), Next::Check("cargo test".into()));
+        assert_eq!(p.checked(Some(false), "1 failed"), Next::Run("sara".into()), "a repair is one builder's job");
     }
 
     #[test]

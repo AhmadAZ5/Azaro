@@ -182,7 +182,7 @@ pub fn sunrise(area: Rect, buffer: &mut Buffer, rise: f32, time: f32) {
 }
 
 pub const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
-pub const NEWS: &str = "/metrics shows every run and autopilot step, /new starts a new run";
+pub const NEWS: &str = "coursework rooms agree a check list first and pass only by it.";
 
 /// Keyed on both the version and line so either a bump or a rewording shows once
 pub fn seen_key() -> String {
@@ -695,7 +695,17 @@ pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
     tabs(frame, tab_row, app);
     room(frame, middle, app);
     inbox(frame, bottom, app);
-    draw_input_and_overlays(frame, app, middle, input, hint, if app.working() { " Esc or /kill stops them   tab chat   wheel scrolls" } else { " tab chat   @name   go   / commands   ctrl+o what they did   /stop" });
+    let hint_text = if app.working() {
+        let queued = app.queued_count();
+        if queued > 0 {
+            format!(" {queued} queued, keeps typing   Esc or /kill stops them   tab chat")
+        } else {
+            " Esc or /kill stops them   tab chat   wheel scrolls".into()
+        }
+    } else {
+        " tab chat   @name   go   / commands   ctrl+o what they did   /stop".into()
+    };
+    draw_input_and_overlays(frame, app, middle, input, hint, &hint_text);
 }
 
 fn draw_input_and_overlays(frame: &mut Frame, app: &mut App, middle: Rect, input: Rect, hint: Rect, hint_text: &str) {

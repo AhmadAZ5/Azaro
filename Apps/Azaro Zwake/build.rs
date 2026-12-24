@@ -2,7 +2,7 @@
 use std::{env, path::PathBuf, process::Command};
 
 const ICO: &str = "docs/icon/azaro-zwake.ico";
-const NAME: &str = "Azaro Zwake"; // ship the exe as "Azaro Zwake.exe" (CLAUDE.md rule 7)
+const NAME: &str = "Azaro Zwake Code"; // the terminal Zwake, ship as "Azaro Zwake Code.exe" (CLAUDE.md rule 7)
 
 /// The name Windows shows for the app in Task Manager, the taskbar and Open with, instead of the file name
 fn version_info() -> String {

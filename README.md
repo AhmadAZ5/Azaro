@@ -10,9 +10,11 @@ Website: azaro.org (coming soon)
 
 | App | What it is | Status |
 |---|---|---|
+| [Azaro Zwake](Apps/Azaro%20Zwake) | A team of AI agents that plan, build and check your work | Early development |
+| [Azaro Polish](Apps/Azaro%20Polish) | Text polisher that shows which parts read like AI | Early development |
 | [Azaro Reader](Apps/Azaro%20Reader) | Very light PDF and HTML reader and editor | Early development |
 | [Azaro Code](Apps/Azaro%20Code) | Light code editor | Idea |
-| [Azaro Terminal](Apps/Azaro%20Terminal) | Light terminal emulator | Idea |
+| [Azaro Terminal](Apps/Azaro%20Terminal) | Light terminal emulator | Early development |
 | [Azaro Files](Apps/Azaro%20Files) | Light file explorer | Planning |
 | [Azaro Voice](Apps/Azaro%20Voice) | Offline voice typing | Early development |
 | [Azaro Repo](Apps/Azaro%20Repo) | Light Git repository manager | Idea |

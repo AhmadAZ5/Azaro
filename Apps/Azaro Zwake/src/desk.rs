@@ -969,7 +969,7 @@ pub fn briefing(desk: &Desk, workspace: &Path, today: &str) -> String {
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
     format!(
-        "You are Eng.Awni's chief of staff in Zwake Main (his room of operations).\n\
+        "You are Eng.Awni's chief of staff in Zwake (his room of operations).\n\
          Rules:\n\
          1- Answer Eng.Awni in plain English, a few short sentences (no markdown, no em dashes, no tildes).\n\
          2- Never edit project files, run code, or check technical details yourself so your context stays tiny. Organize drops into rooms, prepare day and week plans, help him study, update tasks/reminders/rooms, and delegate project work to a room's team using RUN.\n\
@@ -1028,16 +1028,16 @@ pub fn wake_prompt(room: &str, goal: &str, confirmed: bool, summary: &str) -> St
 }
 
 pub fn find_zwake_main_exe(current_exe: &Path) -> Option<PathBuf> {
-    find_app_exe(current_exe, "Azaro Zwake Main")
+    find_app_exe(current_exe, "Azaro Zwake")
 }
 
 pub fn launch_main_app() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate zwake exe: {e}"))?;
     let Some(main_exe) = find_zwake_main_exe(&exe) else {
-        return Err("Azaro Zwake Main.exe not found yet, build Apps/Azaro Zwake Main first".into());
+        return Err("Azaro Zwake.exe not found yet, build Apps/Azaro Zwake/main first".into());
     };
-    crate::link::new_hidden(&main_exe).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("could not launch Zwake Main: {e}"))?;
-    Ok("opened Azaro Zwake Main".into())
+    crate::link::new_hidden(&main_exe).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("could not open Zwake: {e}"))?;
+    Ok("opened Azaro Zwake".into())
 }
 
 pub fn desk_route(store: &crate::store::Store) -> Vec<(crate::team::Kind, Option<String>, &'static str)> {
@@ -1055,15 +1055,13 @@ pub fn desk_route(store: &crate::store::Store) -> Vec<(crate::team::Kind, Option
 /// The installed exe of an Azaro app, beside this one or in the Apps folder
 pub fn find_app_exe(current_exe: &Path, app: &str) -> Option<PathBuf> {
     let file = format!("{app}.exe");
+    // the terminal Zwake ships in the Zwake folder, not in one of its own
+    let app = if app == "Azaro Zwake Code" { "Azaro Zwake" } else { app };
     let mut candidates = Vec::new();
     if let Some(dir) = current_exe.parent() {
         candidates.push(dir.join(&file));
         candidates.push(dir.join("..").join(app).join("dist").join(&file));
         candidates.push(dir.join("..").join("..").join(app).join("dist").join(&file));
-    }
-    // Zwake Main lives inside Zwake, in its main folder
-    if app == "Azaro Zwake Main" {
-        candidates.push(Path::new(r"D:\AZ\Azaro\Apps\Azaro Zwake\main\dist").join(&file));
     }
     candidates.push(Path::new(r"D:\AZ\Azaro\Apps").join(app).join("dist").join(&file));
     candidates.into_iter().find(|p| p.is_file())
@@ -1210,6 +1208,17 @@ mod tests {
         fs::write(&fake_term, "").unwrap();
         let found = find_app_exe(&fake_zwake, "Azaro Terminal").unwrap();
         assert_eq!(found.canonicalize().unwrap(), fake_term.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn the_terminal_zwake_is_found_in_the_zwake_folder() {
+        let root = scratch();
+        let dir = root.join("Apps").join("Azaro Zwake").join("dist");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Azaro Zwake Code.exe"), "").unwrap();
+        let other = root.join("Apps").join("Azaro Terminal").join("dist").join("Azaro Terminal.exe");
+        let found = find_app_exe(&other, "Azaro Zwake Code").unwrap();
+        assert!(found.ends_with("Azaro Zwake Code.exe"));
     }
 
     #[test]
