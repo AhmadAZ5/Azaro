@@ -76,6 +76,12 @@ pub fn doc_fonts() -> (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option
     (reg, bold, ital, mono)
 }
 
+/// A font with the check marks, arrows and other signs the text fonts do not have.
+pub fn symbol_font() -> Option<Vec<u8>> {
+    let win = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    [win + "\\Fonts\\seguisym.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".into(), "/usr/share/fonts/dejavu/DejaVuSans.ttf".into()].iter().find_map(|p| std::fs::read(p).ok())
+}
+
 /// The one memory rule for PDF and HTML alike: the whole process stays under this.
 pub const MEM_LIMIT: u64 = 50 * 1024 * 1024;
 

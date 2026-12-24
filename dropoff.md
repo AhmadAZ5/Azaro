@@ -2,6 +2,49 @@
 
 Where work stopped each time I said stop. Newest on top, each entry only has what's new since the one below it. App notes live in my vault under Azaro
 
+## 22 Dec 2026, Zwake 0.4.1 and the new Zwake Main
+
+### Done
+1- merged the unmerged instant send work, Enter shows the message at once
+2- parallel agents get the full rules, settings edits always ask, the ping bug that stopped sessions after 50 s is fixed
+3- `zwake foreman <folder> <goal>` and `/check` in Zwake Main: one agent per sub folder at the same time, read only, sources checked by code, 3 tries then 1 Foreman try, one report
+4- new Zwake Main window (wry), chat in the middle and a card per session
+5- Zwake Main 0.4.2 speaks first: your day, due reminders, sessions that need you or finished, no model used. A real chat in the new window was tested and works
+6- Zwake Main 0.5.0 and Zwake 0.4.3: say what you work on, it proposes a check per folder, on yes a Foreman takes each at the same time. Tested live with two folders, both reports came back
+7- 203 Zwake tests and 28 window tests passed, both exes installed, old ones in `Apps/Azaro Zwake/dist/old/2026-12-22`
+8- Zwake Main 0.6.0: old Zwake logo back (yellow Z, waves flow on the start screen), colour per sidebar item and card state, motion everywhere. Screenshots checked
+9- one name now: search shows `Azaro Zwake` (window, 0.7.0) and `Azaro Zwake Code` (terminal, 0.4.4), "Main" is gone. `zwake` and Open in Zwake point at Zwake Code
+10- Zwake 0.8.0: moving dots behind the window that run from the mouse, pixel arrow and hand cursors with a trail
+11- Zwake 0.9.1: pixel Calendar page (Ctrl+3), / menu, /model to see and change each room's agents, moved salah in D:\Uni from the rate limited free model to sonnet
+12- Zwake 0.9.2 and Code 0.4.5: read only commands stop asking, Zwake answers up to 3 product questions per job with the team's recommended choice. APK for the phone is parked
+13- Zwake 0.9.3: 23 commands behind / (room teams, save and undo, limits, tasks, reminders, rooms). /pick left out, rooms don't use it
+14- Zwake 0.10.0: Metrics page (Ctrl+4 or /metrics) adds up every room, Save as HTML writes to the data folder
+15- Zwake 0.11.0: Usage page (Ctrl+5 or /usage), memory, CPU and disk pies, Details lists apps and can end one with a second click
+16- Zwake 0.12.0 and Code 0.4.6: Zwake does small jobs itself (limits 10 steps, 2 files, 1 min), open/find/close/space run with no AI, job cards in chat, no Allowed lines, teams keep deliverables in FINAL and working files in .zwake/work. Old Data Mining files left where they are. NOCA not integrated. Tune the limits after a week
+17- Zwake 0.13.0: subscription limits (Claude, Gemini, Codex) on the Usage page, intro shows the original logo then the Blades emblem. Real logo files unchanged, logo drafts are in brand/logo-drafts (not committed)
+18- Zwake 0.14.0 and Code 0.4.7: Zwake picks the model per job (haiku, sonnet, opus by the ask and what is left of the Claude week), off switch in Settings. ZWAKE.md editable in Settings, keeps a .bak, main chat reads it too
+19- Zwake 0.15.0: main chat folds older talk under Earlier chat, New chat button (starts by itself after 30 quiet minutes), the AI reads only the current talk, long job reports show as one line
+20- Zwake 0.15.1: each finished talk is saved as one line (main/talks.md in Zwake's data), the AI gets the last 5 as background
+21- Zwake 0.16.0: proof card on every finished job (PASS / FAIL / NOT CHECKED, what changed, cost, screenshots, Undo), /night queue with a morning brief (plan: Apps/Azaro Zwake/docs/Proof card and night shift plan.md). No live job run yet
+22- Voice 0.2.0: large-v3-q5_0 model downloaded and picked by default, beam search, auto is Arabic or English only, Jordanian prompt. Arabic not tried with your voice yet. Build it with CARGO_TARGET_DIR=D:\Dev\v, longer paths break
+23- Zwake 0.17.0 and Code 0.4.8: main chat asks only before risky things (delete, git push, force, secrets, writes on C, settings), rooms no longer ask for .zwake/work, job card opens live steps, cards line up with the chat
+24- Still open: the window rejects /model ollama: names, and the auto model pick overrides local and omni: room agents
+25- Zwake 0.17.1: closing already quits when idle, and now opening it again swaps to an installed update if no work is running. Queued night jobs keep it alive after closing
+26- Zwake 0.18.0 and Code 0.4.9: a room with an AB folder writes .zwake/work/check.py and shows the check list first, PASS only when it passes and was not edited. Coursework never gets haiku. A step over 90 min stops the job. Allow for this job button. New ask cards with real buttons, What now button
+27- Not tried with a live team yet. Gemini agents still run with skip permissions. Data Mining brief bans AI use, get TA approval before submitting
+28- Zwake 0.19.0: update card (Update now, or Stop, dropoff and update), stopped jobs come back behind Go, /doctor in the window. Restart tested on a copy, stop with a live team not tried
+29- Zwake 0.20.0: each room has its own chat with big buttons (Operations tiles), Zwake top left goes to the main chat, Replay intro in Settings. Self check passes. /room fails on names with spaces (old bug)
+
+### State
+a- work is on `zwake/foreman-forest` in `.zwake/worktrees/foreman-forest`, committed, NOT pushed. This checkout still has the older Zwake source with its uncommitted changes, don't build from it
+b- backups of every dirty worktree in `D:\Dev\zwake-backup\2026-12-22`
+c- not done: Zwake owning the agents' tools, Gemini doors (still skip permissions), the rest of the Jarvis part (watching downloads and folders), team-filter merge (9 conflicts), deleting the old autopilot
+d- full plan in `Apps/Azaro Zwake/docs/plans/2026-12-22-zwake-full-rebuild.md`
+
+### Next
+1- try Enter and the new window, say "today I work on" and your folders
+2- then say push or not, and pick the next phase
+
 ## 16 Dec 2026, Azaro Polish docx, pdf and LLM mode
 
 ### Done

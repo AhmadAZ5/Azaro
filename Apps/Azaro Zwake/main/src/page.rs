@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// One line about this version, on the start screen (CLAUDE.md rule 8)
-pub const NEWS: &str = "The / menu floats over the chat, and permission checks block PowerShell tricks, extra installers and C drive writes.";
+pub const NEWS: &str = "Fewer permission prompts: reading, builds, tests and room edits just run.";
 
 /// Longer than any real message, short enough that a broken page can't fill the memory
 const MAX_COMMAND: usize = 4_000_000;

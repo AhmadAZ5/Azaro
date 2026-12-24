@@ -73,3 +73,11 @@ pub fn alert_sound() {
 
 #[cfg(not(windows))]
 pub fn alert_sound() {}
+
+/// Opens an editable settings/colour file in the user's editor.
+pub fn open_file(path: &std::path::Path) {
+    #[cfg(windows)]
+    let _ = std::process::Command::new("notepad").arg(path).spawn();
+    #[cfg(not(windows))]
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}

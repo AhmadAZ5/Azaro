@@ -5,29 +5,13 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 
+use crate::colors::{Palette, Theme};
 use crate::font::Fonts;
 use crate::layout::Rect;
 use crate::pane::Pane;
 use crate::stats::Stats;
 use crate::status::Status;
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
-
-// Azaro palette, from brand/palette.md
-pub const BG: u32 = 0x000000;
-pub const CHROME: u32 = 0x0B0B0B;
-pub const SURFACE: u32 = 0x121212;
-pub const BORDER: u32 = 0x262626;
-pub const SELECTION: u32 = 0x2B2B2B;
-pub const FG: u32 = 0xEDEDED;
-pub const MUTED: u32 = 0x9A9A9A;
-pub const DIM: u32 = 0x565656;
-pub const YELLOW: u32 = 0xFFF601;
-const AQUA: u32 = 0x00F1E7;
-const GREEN: u32 = 0x3DFF7A;
-const ANSI: [u32; 16] = [
-    0x2E2E2E, 0xFF4D5E, 0x3DFF7A, 0xFFF601, 0x4D9DFF, 0xFF5CF0, 0x00F1E7, 0xD0D0D0,
-    0x767676, 0xFF7A86, 0x7DFFA6, 0xFFFA73, 0x85BCFF, 0xFF8FF5, 0x6BFFF7, 0xFFFFFF,
-];
 
 pub struct Canvas<'a> {
     pub buf: &'a mut [u32],
@@ -110,9 +94,9 @@ fn dim(c: u32) -> u32 {
     (c >> 1) & 0x7F7F7F
 }
 
-fn indexed(i: u8) -> u32 {
+fn indexed(i: u8, pal: &Palette) -> u32 {
     match i {
-        0..16 => ANSI[i as usize],
+        0..16 => pal.ansi[i as usize],
         16..232 => {
             let i = i as u32 - 16;
             let v = |x: u32| if x == 0 { 0 } else { 55 + 40 * x };
@@ -125,42 +109,45 @@ fn indexed(i: u8) -> u32 {
     }
 }
 
-fn named(n: NamedColor) -> u32 {
+fn named(n: NamedColor, pal: &Palette) -> u32 {
     let i = n as usize;
     match n {
-        _ if i < 16 => ANSI[i],
-        NamedColor::Background => BG,
-        NamedColor::Cursor => YELLOW,
-        NamedColor::DimForeground => dim(FG),
-        NamedColor::Foreground | NamedColor::BrightForeground => FG,
-        _ => dim(ANSI[i - NamedColor::DimBlack as usize]),
+        _ if i < 16 => pal.ansi[i],
+        NamedColor::Background => pal.bg,
+        NamedColor::Cursor => pal.cursor,
+        NamedColor::DimForeground => dim(pal.fg),
+        NamedColor::Foreground | NamedColor::BrightForeground => pal.fg,
+        _ => dim(pal.ansi[i - NamedColor::DimBlack as usize]),
     }
 }
 
 /// Colour by palette index (0..=258), the way OSC 4/10/11 queries number them.
-pub fn by_index(colors: &Colors, i: usize) -> u32 {
+pub fn by_index(colors: &Colors, i: usize, pal: &Palette) -> u32 {
     match colors[i] {
         Some(c) => pack(c),
-        None if i < 256 => indexed(i as u8),
-        None => named(match i {
-            256 => NamedColor::Foreground,
-            257 => NamedColor::Background,
-            _ => NamedColor::Cursor,
-        }),
+        None if i < 256 => indexed(i as u8, pal),
+        None => named(
+            match i {
+                256 => NamedColor::Foreground,
+                257 => NamedColor::Background,
+                _ => NamedColor::Cursor,
+            },
+            pal,
+        ),
     }
 }
 
-fn resolve(c: Color, colors: &Colors) -> u32 {
+fn resolve(c: Color, colors: &Colors, pal: &Palette) -> u32 {
     match c {
         Color::Spec(rgb) => pack(rgb),
-        Color::Indexed(i) => by_index(colors, i as usize),
-        Color::Named(n) => colors[n].map(pack).unwrap_or_else(|| named(n)),
+        Color::Indexed(i) => by_index(colors, i as usize, pal),
+        Color::Named(n) => colors[n].map(pack).unwrap_or_else(|| named(n, pal)),
     }
 }
 
 /// One terminal inside `r`, its text starting `pad` pixels in.
-pub fn pane(cv: &mut Canvas, fonts: &mut Fonts, p: &Pane, r: Rect, pad: i32, focused: bool) {
-    cv.rect(r, BG);
+pub fn pane(cv: &mut Canvas, fonts: &mut Fonts, p: &Pane, r: Rect, pad: i32, focused: bool, pal: &Palette) {
+    cv.rect(r, pal.bg);
     let (cw, ch) = (fonts.cell_w as i32, fonts.cell_h as i32);
     let t = p.term.lock();
     let content = t.renderable_content();
@@ -179,7 +166,7 @@ pub fn pane(cv: &mut Canvas, fonts: &mut Fonts, p: &Pane, r: Rect, pad: i32, foc
         let wide = flags.contains(Flags::WIDE_CHAR);
         let w = if wide { 2 * cw } else { cw };
         let cell_r = Rect { x, y, w, h: ch };
-        let (mut fg, mut bg) = (resolve(cell.fg, colors), resolve(cell.bg, colors));
+        let (mut fg, mut bg) = (resolve(cell.fg, colors, pal), resolve(cell.bg, colors, pal));
         if flags.contains(Flags::INVERSE) {
             std::mem::swap(&mut fg, &mut bg);
         }
@@ -187,13 +174,13 @@ pub fn pane(cv: &mut Canvas, fonts: &mut Fonts, p: &Pane, r: Rect, pad: i32, foc
             fg = dim(fg);
         }
         if content.selection.is_some_and(|s| s.contains(cell.point)) {
-            bg = SELECTION;
+            bg = pal.selection;
         }
         let at_cursor = show_cursor && cell.point == cursor.point;
         if at_cursor && focused && cursor.shape == CursorShape::Block {
-            (fg, bg) = (BG, YELLOW);
+            (fg, bg) = (pal.bg, pal.cursor);
         }
-        if bg != BG {
+        if bg != pal.bg {
             cv.rect(cell_r, bg);
         }
         if cell.c != ' ' && !flags.contains(Flags::HIDDEN) {
@@ -208,27 +195,27 @@ pub fn pane(cv: &mut Canvas, fonts: &mut Fonts, p: &Pane, r: Rect, pad: i32, foc
         if at_cursor {
             let bar = (cw / 6).max(2);
             match (cursor.shape, focused) {
-                (CursorShape::Beam, true) => cv.rect(Rect { w: bar, ..cell_r }, YELLOW),
-                (CursorShape::Underline, true) => cv.rect(Rect { y: y + ch - bar, h: bar, ..cell_r }, YELLOW),
+                (CursorShape::Beam, true) => cv.rect(Rect { w: bar, ..cell_r }, pal.cursor),
+                (CursorShape::Underline, true) => cv.rect(Rect { y: y + ch - bar, h: bar, ..cell_r }, pal.cursor),
                 (CursorShape::Block, true) => {}
-                _ => cv.frame(cell_r, 1, YELLOW),
+                _ => cv.frame(cell_r, 1, pal.cursor),
             }
         }
     }
 }
 
-/// Agent status colours from brand/palette.md.
-pub fn status_color(s: Status) -> u32 {
+/// Agent status colours from the active palette.
+pub fn status_color(s: Status, pal: &Palette) -> u32 {
     match s {
-        Status::Idle => DIM,
-        Status::Working => AQUA,
-        Status::Done => GREEN,
-        Status::NeedsYou => YELLOW,
+        Status::Idle => pal.dim,
+        Status::Working => pal.accent,
+        Status::Done => pal.green,
+        Status::NeedsYou => pal.cursor,
     }
 }
 
-fn status_dot(cv: &mut Canvas, x: i32, cy: i32, size: i32, s: Status) {
-    cv.rect(Rect { x, y: cy - size / 2, w: size, h: size }, status_color(s));
+fn status_dot(cv: &mut Canvas, x: i32, cy: i32, size: i32, s: Status, pal: &Palette) {
+    cv.rect(Rect { x, y: cy - size / 2, w: size, h: size }, status_color(s, pal));
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -265,10 +252,10 @@ pub fn icon(cv: &mut Canvas, r: Rect, which: Icon, c: u32) {
 
 /// The ring colour for a pane's status, if it gets one. Done gets a ring because Claude
 /// doesn't send a notification by default: its spinner stopping is the only sign it needs you.
-pub fn ring_color(s: Status, done_rings: bool) -> Option<u32> {
+pub fn ring_color(s: Status, done_rings: bool, pal: &Palette) -> Option<u32> {
     match s {
-        Status::NeedsYou => Some(YELLOW),
-        Status::Done if done_rings => Some(GREEN),
+        Status::NeedsYou => Some(pal.cursor),
+        Status::Done if done_rings => Some(pal.green),
         _ => None,
     }
 }
@@ -291,31 +278,31 @@ pub fn header_buttons(r: Rect, ch: i32, pad: i32) -> [(Rect, Icon); 3] {
 }
 
 /// One row on top of a pane: status, title, RAM of its programs, and buttons.
-pub fn header(cv: &mut Canvas, fonts: &mut Fonts, r: Rect, pad: i32, status: Status, title: &str, mem: Option<&str>, focused: bool, side_btn: bool) {
+pub fn header(cv: &mut Canvas, fonts: &mut Fonts, r: Rect, pad: i32, status: Status, title: &str, mem: Option<&str>, focused: bool, side_btn: bool, pal: &Palette) {
     let (cw, ch) = (fonts.cell_w as i32, fonts.cell_h as i32);
     let h = Rect { h: header_h(ch, pad), ..r };
-    cv.rect(h, if focused { SURFACE } else { CHROME });
-    cv.rect(Rect { y: h.y + h.h - 1, h: 1, ..h }, BORDER);
+    cv.rect(h, if focused { pal.surface } else { pal.chrome });
+    cv.rect(Rect { y: h.y + h.h - 1, h: 1, ..h }, pal.border);
     let cy = h.y + h.h / 2;
     let left = if side_btn {
-        icon(cv, header_side_button(r, ch, pad), Icon::Sidebar, MUTED);
+        icon(cv, header_side_button(r, ch, pad), Icon::Sidebar, pal.muted);
         h.x + pad / 2 + ch
     } else {
         h.x
     };
-    status_dot(cv, left + pad, cy, ch / 2, status);
+    status_dot(cv, left + pad, cy, ch / 2, status, pal);
     let buttons = header_buttons(r, ch, pad);
     let mut right = buttons[0].0.x - pad;
     let x = left + pad + ch / 2 + pad;
     // a narrow pane drops the RAM number before it would cover the title
     if let Some(m) = mem.filter(|m| right - (m.chars().count() as i32 + 6) * cw > x) {
         let w = m.chars().count() as i32 * cw;
-        cv.text(fonts, m, right - w, cy - ch / 2, DIM, false, w);
+        cv.text(fonts, m, right - w, cy - ch / 2, pal.dim, false, w);
         right -= w + pad;
     }
-    cv.text(fonts, title, x, cy - ch / 2, if focused { FG } else { MUTED }, false, right - x);
+    cv.text(fonts, title, x, cy - ch / 2, if focused { pal.fg } else { pal.muted }, false, right - x);
     for (b, which) in buttons {
-        icon(cv, b, which, MUTED);
+        icon(cv, b, which, pal.muted);
     }
 }
 
@@ -358,52 +345,52 @@ pub fn side_layout(n: usize, active: usize, side: Rect, ch: i32, pad: i32, stats
     SideLayout { hide, new, items, close, stats_btn, stats, notes, settings }
 }
 
-pub fn sidebar(cv: &mut Canvas, fonts: &mut Fonts, side: Rect, pad: i32, items: &[SideItem], renaming: Option<&str>, unread: usize, stats: Option<&Stats>, stats_open: bool) {
-    cv.rect(side, CHROME);
-    cv.rect(Rect { x: side.x + side.w - 1, w: 1, ..side }, BORDER);
+pub fn sidebar(cv: &mut Canvas, fonts: &mut Fonts, side: Rect, pad: i32, items: &[SideItem], renaming: Option<&str>, unread: usize, stats: Option<&Stats>, stats_open: bool, pal: &Palette) {
+    cv.rect(side, pal.chrome);
+    cv.rect(Rect { x: side.x + side.w - 1, w: 1, ..side }, pal.border);
     let ch = fonts.cell_h as i32;
     let active = items.iter().position(|i| i.active).unwrap_or(0);
     let l = side_layout(items.len(), active, side, ch, pad, stats_open);
-    cv.frame(l.hide, 1, BORDER);
-    icon(cv, Rect { x: l.hide.x + pad / 2, y: l.hide.y + pad / 2, w: ch, h: ch }, Icon::Sidebar, MUTED);
-    cv.frame(l.new, 1, BORDER);
-    cv.text(fonts, "+ New workspace", l.new.x + pad, l.new.y + pad / 2, MUTED, false, l.new.w - 2 * pad);
+    cv.frame(l.hide, 1, pal.border);
+    icon(cv, Rect { x: l.hide.x + pad / 2, y: l.hide.y + pad / 2, w: ch, h: ch }, Icon::Sidebar, pal.muted);
+    cv.frame(l.new, 1, pal.border);
+    cv.text(fonts, "+ New workspace", l.new.x + pad, l.new.y + pad / 2, pal.muted, false, l.new.w - 2 * pad);
     for (it, r) in items.iter().zip(&l.items) {
         let r = *r;
         if it.active {
-            cv.rect(r, SURFACE);
+            cv.rect(r, pal.surface);
         }
         if it.status == Status::NeedsYou {
-            cv.rect(Rect { w: (pad / 2).max(2), ..r }, YELLOW);
+            cv.rect(Rect { w: (pad / 2).max(2), ..r }, pal.cursor);
         }
         let (x, w) = (r.x + pad, r.w - 2 * pad);
         let name_x = x + ch / 2 + pad;
         let name_w = if it.active { w - ch - 2 * pad } else { w } - (name_x - x);
-        status_dot(cv, x, r.y + pad + ch / 2, ch / 2, it.status);
+        status_dot(cv, x, r.y + pad + ch / 2, ch / 2, it.status, pal);
         match (it.active, renaming) {
-            (true, Some(edit)) => cv.text(fonts, &format!("{edit}_"), name_x, r.y + pad, YELLOW, true, name_w),
-            _ => cv.text(fonts, &it.name, name_x, r.y + pad, if it.active { FG } else { MUTED }, it.active, name_w),
+            (true, Some(edit)) => cv.text(fonts, &format!("{edit}_"), name_x, r.y + pad, pal.cursor, true, name_w),
+            _ => cv.text(fonts, &it.name, name_x, r.y + pad, if it.active { pal.fg } else { pal.muted }, it.active, name_w),
         }
-        cv.text(fonts, &it.detail, x, r.y + pad + ch, DIM, false, w);
+        cv.text(fonts, &it.detail, x, r.y + pad + ch, pal.dim, false, w);
         if let Some(n) = &it.note {
-            cv.text(fonts, n, x, r.y + pad + 2 * ch, if it.status == Status::NeedsYou { YELLOW } else { DIM }, false, w);
+            cv.text(fonts, n, x, r.y + pad + 2 * ch, if it.status == Status::NeedsYou { pal.cursor } else { pal.dim }, false, w);
         }
     }
     if let Some(c) = l.close {
-        icon(cv, c, Icon::Close, MUTED);
+        icon(cv, c, Icon::Close, pal.muted);
     }
     if let Some(r) = l.stats {
-        cv.rect(r, CHROME);
-        stats_box(cv, fonts, r, pad, stats);
+        cv.rect(r, pal.chrome);
+        stats_box(cv, fonts, r, pad, stats, pal);
     }
-    cv.frame(l.stats_btn, 1, BORDER);
+    cv.frame(l.stats_btn, 1, pal.border);
     let label = if stats_open { "Hide stats" } else { "Show stats" };
-    cv.text(fonts, label, l.stats_btn.x + pad, l.stats_btn.y + pad / 2, MUTED, false, l.stats_btn.w - 2 * pad);
-    cv.frame(l.notes, 1, BORDER);
+    cv.text(fonts, label, l.stats_btn.x + pad, l.stats_btn.y + pad / 2, pal.muted, false, l.stats_btn.w - 2 * pad);
+    cv.frame(l.notes, 1, pal.border);
     let label = if unread > 0 { format!("Notifications ({unread})") } else { "Notifications".to_string() };
-    cv.text(fonts, &label, l.notes.x + pad, l.notes.y + pad / 2, if unread > 0 { YELLOW } else { MUTED }, unread > 0, l.notes.w - 2 * pad);
-    cv.frame(l.settings, 1, BORDER);
-    cv.text(fonts, "Settings", l.settings.x + pad, l.settings.y + pad / 2, MUTED, false, l.settings.w - 2 * pad);
+    cv.text(fonts, &label, l.notes.x + pad, l.notes.y + pad / 2, if unread > 0 { pal.cursor } else { pal.muted }, unread > 0, l.notes.w - 2 * pad);
+    cv.frame(l.settings, 1, pal.border);
+    cv.text(fonts, "Settings", l.settings.x + pad, l.settings.y + pad / 2, pal.muted, false, l.settings.w - 2 * pad);
 }
 
 pub struct NoteRow {
@@ -422,23 +409,21 @@ pub fn panel_rects(n: usize, area: Rect, cw: i32, ch: i32, pad: i32) -> (Rect, V
     (panel, rows)
 }
 
-pub fn panel(cv: &mut Canvas, fonts: &mut Fonts, area: Rect, pad: i32, notes: &[NoteRow]) {
+pub fn panel(cv: &mut Canvas, fonts: &mut Fonts, area: Rect, pad: i32, notes: &[NoteRow], pal: &Palette) {
     let (cw, ch) = (fonts.cell_w as i32, fonts.cell_h as i32);
     let (p, rows) = panel_rects(notes.len(), area, cw, ch, pad);
-    cv.rect(p, SURFACE);
-    cv.frame(p, 1, BORDER);
-    cv.text(fonts, "Notifications", p.x + pad, p.y + pad, FG, true, p.w - 2 * pad);
+    cv.rect(p, pal.surface);
+    cv.frame(p, 1, pal.border);
+    cv.text(fonts, "Notifications", p.x + pad, p.y + pad, pal.fg, true, p.w - 2 * pad);
     if notes.is_empty() {
-        cv.text(fonts, "Nothing yet", p.x + pad, p.y + 2 * pad + ch, DIM, false, p.w - 2 * pad);
+        cv.text(fonts, "Nothing yet", p.x + pad, p.y + 2 * pad + ch, pal.dim, false, p.w - 2 * pad);
     }
     for (n, r) in notes.iter().zip(rows) {
-        let c = if n.read { MUTED } else { YELLOW };
+        let c = if n.read { pal.muted } else { pal.cursor };
         cv.text(fonts, &n.text, r.x + pad, r.y, c, !n.read, r.w - 2 * pad);
-        cv.text(fonts, &n.place, r.x + pad, r.y + ch, DIM, false, r.w - 2 * pad);
+        cv.text(fonts, &n.place, r.x + pad, r.y + ch, pal.dim, false, r.w - 2 * pad);
     }
 }
-
-const RAM_FREE: u32 = 0x2E2E2E;
 
 /// Fills the ring between radii `r_in` and `r_out` (a pie slice when `r_in` is 0) from angle a0 to a1,
 /// in turns: 0 is the top and 1 a full circle, going clockwise.
@@ -499,9 +484,9 @@ fn centered(cv: &mut Canvas, fonts: &mut Fonts, s: &str, cx: i32, y: i32, c: u32
 }
 
 /// CPU, GPU and RAM rings, then a pie of where the RAM goes.
-fn stats_box(cv: &mut Canvas, fonts: &mut Fonts, r: Rect, pad: i32, s: Option<&Stats>) {
+fn stats_box(cv: &mut Canvas, fonts: &mut Fonts, r: Rect, pad: i32, s: Option<&Stats>, pal: &Palette) {
     let ch = fonts.cell_h as i32;
-    cv.frame(r, 1, BORDER);
+    cv.frame(r, 1, pal.border);
     let s = s.copied().unwrap_or_default();
     let ram = (s.ram_total > 0).then(|| s.ram_used as f32 / s.ram_total as f32 * 100.0);
     let d = ring_d(r.w, ch, pad);
@@ -509,20 +494,20 @@ fn stats_box(cv: &mut Canvas, fonts: &mut Fonts, r: Rect, pad: i32, s: Option<&S
     for (i, (label, v)) in [("CPU", s.cpu), ("GPU", s.gpu), ("RAM", ram)].into_iter().enumerate() {
         let cx = r.x + r.w * (2 * i as i32 + 1) / 6;
         let cy = r.y + pad + d / 2;
-        arc(cv, cx as f32, cy as f32, rad, rad - thick, 0.0, 1.0, BORDER);
+        arc(cv, cx as f32, cy as f32, rad, rad - thick, 0.0, 1.0, pal.border);
         if let Some(v) = v {
-            arc(cv, cx as f32, cy as f32, rad, rad - thick, 0.0, v / 100.0, if v >= 70.0 { YELLOW } else { AQUA });
+            arc(cv, cx as f32, cy as f32, rad, rad - thick, 0.0, v / 100.0, if v >= 70.0 { pal.cursor } else { pal.accent });
         }
         let text = v.map_or("-".to_string(), |v| format!("{v:.0}%"));
-        centered(cv, fonts, &text, cx, cy - ch / 2, FG, true);
-        centered(cv, fonts, label, cx, r.y + pad + d, MUTED, false);
+        centered(cv, fonts, &text, cx, cy - ch / 2, pal.fg, true);
+        centered(cv, fonts, label, cx, r.y + pad + d, pal.muted, false);
     }
     let top = r.y + pad + d + ch + pad;
     let pr = 2.0 * ch as f32;
     let (pcx, pcy) = ((r.x + pad) as f32 + pr, top as f32 + pr);
     let other = s.ram_used.saturating_sub(s.own_bytes + s.agents_bytes);
     let free = s.ram_total.saturating_sub(s.ram_used);
-    let slices = [("Azaro", s.own_bytes, YELLOW), ("agents", s.agents_bytes, AQUA), ("other", other, MUTED), ("free", free, RAM_FREE)];
+    let slices = [("Azaro", s.own_bytes, pal.cursor), ("agents", s.agents_bytes, pal.accent), ("other", other, pal.muted), ("free", free, pal.ram_free)];
     let total = s.ram_total.max(1) as f32;
     let mut a = 0.0;
     for (_, v, c) in slices {
@@ -534,43 +519,83 @@ fn stats_box(cv: &mut Canvas, fonts: &mut Fonts, r: Rect, pad: i32, s: Option<&S
     for (i, (name, v, c)) in slices.into_iter().enumerate() {
         let y = top + i as i32 * ch;
         cv.rect(Rect { x: lx, y: y + ch / 4, w: ch / 2, h: ch / 2 }, c);
-        cv.text(fonts, &format!("{name:<7}{}", crate::procmem::human(v)), lx + ch / 2 + pad, y, MUTED, false, r.x + r.w - pad - lx - ch / 2 - pad);
+        cv.text(fonts, &format!("{name:<7}{}", crate::procmem::human(v)), lx + ch / 2 + pad, y, pal.muted, false, r.x + r.w - pad - lx - ch / 2 - pad);
     }
     let cpu = s.own_cpu.map_or("-".to_string(), |c| format!("{c:.1}%"));
-    cv.text(fonts, &format!("Azaro CPU {cpu}"), r.x + pad, top + 4 * ch + pad, DIM, false, r.w - 2 * pad);
+    cv.text(fonts, &format!("Azaro CPU {cpu}"), r.x + pad, top + 4 * ch + pad, pal.dim, false, r.w - 2 * pad);
 }
 
-/// The settings panel's box and one row per toggle, shared by drawing and clicking.
-pub fn settings_rects(n: usize, area: Rect, cw: i32, ch: i32, pad: i32) -> (Rect, Vec<Rect>) {
-    let w = (44 * cw).min(area.w - 2 * pad);
+pub struct SettingsLayout {
+    pub panel: Rect,
+    pub rows: Vec<Rect>,
+    pub themes: [(Rect, Theme); 4],
+    pub edit_colors: Rect,
+    pub reload_colors: Rect,
+}
+
+/// The settings panel's box, toggle rows, theme pills, and colour-file buttons.
+pub fn settings_rects(n: usize, area: Rect, cw: i32, ch: i32, pad: i32) -> SettingsLayout {
+    let w = (46 * cw).min(area.w - 2 * pad);
     let row_h = ch + pad;
-    let panel = Rect { x: area.x + area.w - w - pad, y: area.y + pad, w, h: 2 * pad + ch + n as i32 * row_h + pad + 4 * ch + 2 * pad };
+    let toggles_h = 2 * pad + ch + n as i32 * row_h;
+    let theme_label_y = area.y + pad + toggles_h + pad;
+    let theme_y = theme_label_y + ch + pad / 2;
+    let pill_w = (w - 2 * pad - 3 * (pad / 2)) / 4;
+    let themes = [
+        (Rect { x: area.x + area.w - w - pad + pad, y: theme_y, w: pill_w, h: row_h }, Theme::ALL[0]),
+        (Rect { x: area.x + area.w - w - pad + pad + (pill_w + pad / 2), y: theme_y, w: pill_w, h: row_h }, Theme::ALL[1]),
+        (Rect { x: area.x + area.w - w - pad + pad + 2 * (pill_w + pad / 2), y: theme_y, w: pill_w, h: row_h }, Theme::ALL[2]),
+        (Rect { x: area.x + area.w - w - pad + pad + 3 * (pill_w + pad / 2), y: theme_y, w: pill_w, h: row_h }, Theme::ALL[3]),
+    ];
+    let swatch_top = theme_y + row_h + pad;
+    let btn_y = swatch_top + ch + pad / 2 + 2 * (ch + pad / 2) + pad / 2;
+    let btn_w = (w - 2 * pad - pad / 2) / 2;
+    let px = area.x + area.w - w - pad;
+    let edit_colors = Rect { x: px + pad, y: btn_y, w: btn_w, h: row_h };
+    let reload_colors = Rect { x: px + pad + btn_w + pad / 2, y: btn_y, w: btn_w, h: row_h };
+    let total_h = (btn_y - (area.y + pad)) + row_h + pad + ch + pad;
+    let panel = Rect { x: px, y: area.y + pad, w, h: total_h };
     let rows = (0..n as i32).map(|i| Rect { x: panel.x, y: panel.y + 2 * pad + ch + i * row_h, w, h: row_h }).collect();
-    (panel, rows)
+    SettingsLayout { panel, rows, themes, edit_colors, reload_colors }
 }
 
-/// Toggles with on/off switches, then the current colours (editing them comes later).
-pub fn settings_panel(cv: &mut Canvas, fonts: &mut Fonts, area: Rect, pad: i32, toggles: &[(&str, bool)]) {
+/// Toggles, theme selector, live colour swatches, and buttons for `colors.txt`.
+pub fn settings_panel(cv: &mut Canvas, fonts: &mut Fonts, area: Rect, pad: i32, toggles: &[(&str, bool)], active_theme: Theme, pal: &Palette, color_note: Option<&str>) {
     let (cw, ch) = (fonts.cell_w as i32, fonts.cell_h as i32);
-    let (p, rows) = settings_rects(toggles.len(), area, cw, ch, pad);
-    cv.rect(p, SURFACE);
-    cv.frame(p, 1, BORDER);
-    cv.text(fonts, "Settings", p.x + pad, p.y + pad, FG, true, p.w - 2 * pad);
-    for ((label, on), r) in toggles.iter().zip(&rows) {
+    let l = settings_rects(toggles.len(), area, cw, ch, pad);
+    let p = l.panel;
+    cv.rect(p, pal.surface);
+    cv.frame(p, 1, pal.border);
+    cv.text(fonts, "Settings", p.x + pad, p.y + pad, pal.fg, true, p.w - 2 * pad);
+    for ((label, on), r) in toggles.iter().zip(&l.rows) {
         let track = Rect { x: r.x + r.w - pad - 2 * ch, y: r.y + pad / 2 + ch / 6, w: 2 * ch, h: ch * 2 / 3 };
-        cv.text(fonts, label, r.x + pad, r.y + pad / 2, if *on { FG } else { MUTED }, false, track.x - r.x - 2 * pad);
-        cv.rect(track, if *on { AQUA } else { BORDER });
+        cv.text(fonts, label, r.x + pad, r.y + pad / 2, if *on { pal.fg } else { pal.muted }, false, track.x - r.x - 2 * pad);
+        cv.rect(track, if *on { pal.accent } else { pal.border });
         let knob = Rect { x: if *on { track.x + track.w - track.h } else { track.x }, w: track.h, ..track };
-        cv.rect(Rect { x: knob.x + 2, y: knob.y + 2, w: knob.w - 4, h: knob.h - 4 }, if *on { BG } else { MUTED });
+        cv.rect(Rect { x: knob.x + 2, y: knob.y + 2, w: knob.w - 4, h: knob.h - 4 }, if *on { pal.bg } else { pal.muted });
     }
-    let top = rows.last().map_or(p.y + 2 * pad + ch, |r| r.y + r.h) + pad;
-    cv.text(fonts, "Colours", p.x + pad, top, FG, true, p.w - 2 * pad);
+    let theme_label_y = l.themes[0].0.y - ch - pad / 2;
+    cv.text(fonts, "Theme", p.x + pad, theme_label_y, pal.fg, true, p.w - 2 * pad);
+    for (r, theme) in l.themes {
+        let on = theme == active_theme;
+        cv.rect(r, if on { pal.selection } else { pal.chrome });
+        cv.frame(r, 1, if on { pal.accent } else { pal.border });
+        centered(cv, fonts, theme.label(), r.x + r.w / 2, r.y + pad / 2, if on { pal.fg } else { pal.muted }, on);
+    }
+    let swatch_title_y = l.themes[0].0.y + l.themes[0].0.h + pad;
+    cv.text(fonts, "Colours", p.x + pad, swatch_title_y, pal.fg, true, p.w - 2 * pad);
     let sw = ch;
-    for (i, c) in [BG, CHROME, SURFACE, BORDER, FG, MUTED, YELLOW, AQUA, GREEN].iter().chain(ANSI.iter()).enumerate() {
+    for (i, c) in pal.swatches().into_iter().enumerate() {
         let (col, row) = (i as i32 % 13, i as i32 / 13);
-        let r = Rect { x: p.x + pad + col * (sw + pad / 2), y: top + ch + pad / 2 + row * (sw + pad / 2), w: sw, h: sw };
-        cv.rect(r, *c);
-        cv.frame(r, 1, BORDER);
+        let r = Rect { x: p.x + pad + col * (sw + pad / 2), y: swatch_title_y + ch + pad / 2 + row * (sw + pad / 2), w: sw, h: sw };
+        cv.rect(r, c);
+        cv.frame(r, 1, pal.border);
     }
-    cv.text(fonts, "Editing colours comes later", p.x + pad, top + 3 * ch + pad, DIM, false, p.w - 2 * pad);
+    for (btn, label) in [(l.edit_colors, "Edit colors.txt"), (l.reload_colors, "Reload colors")] {
+        cv.rect(btn, pal.chrome);
+        cv.frame(btn, 1, pal.border);
+        centered(cv, fonts, label, btn.x + btn.w / 2, btn.y + pad / 2, pal.fg, false);
+    }
+    let note = color_note.unwrap_or("azaro-terminal-data/colors.txt");
+    cv.text(fonts, note, p.x + pad, l.edit_colors.y + l.edit_colors.h + pad, if color_note.is_some() { pal.cursor } else { pal.dim }, false, p.w - 2 * pad);
 }

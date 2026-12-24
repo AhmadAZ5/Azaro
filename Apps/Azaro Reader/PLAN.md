@@ -9,16 +9,16 @@ A very light PDF and HTML reader and editor for Windows, written in Rust, engine
 - Main focus of v1: the View tab.
 
 ## 2. Build rules
-- Written by hand: PDF parser, xref and object streams, filters, content interpreter, fonts, renderer, annotation writer, HTML parser and layout, UI.
+- Written by hand: PDF parser, xref and object streams, filters, content interpreter, fonts, renderer, annotation writer, HTML parser and layout, own HTML script engine (parser, regex, interpreter, DOM), UI.
 - Small crates only for low level parts: flate2, ttf-parser, jpeg-decoder, winit + softbuffer for the window on both Windows and Linux (see section 14, overrides any earlier Win32 only lines), rustls for HTTPS.
-- No serde, no regex, no async runtime, no browser engine.
+- No serde, no regex, no async runtime, no V8 or QuickJS, no browser engine.
 - Lean build: opt-level s or z, fat LTO, panic abort, strip.
 
 ## 3. What it opens
 - PDF in v1: embedded TrueType and OpenType fonts, standard fonts (via Windows fonts), vector graphics, CMYK/RGB/Gray, JPEG and Flate images with masks, existing annotations and links, broken files (recovery scan), Arabic and Asian CID fonts for display.
 - Soon after: gradients, transparency, Type1 and CFF fonts, password protected PDFs, JBIG2, CCITT and JPEG2000 scans.
-- Not planned: JavaScript, 3D, video, XFA forms.
-- HTML (.html, .htm): own light renderer, no JavaScript. "Open in browser" button for pages it cannot show.
+- Not planned: PDF JavaScript, 3D, video, XFA forms.
+- HTML (.html, .htm): own light renderer plus an own-written JavaScript engine (see docs/Script Engine.md) for interactive local pages such as study guides, exercises, index navigation and SVG/canvas visuals. Files over 2 MB or using unsupported syntax fall back to the plain view. "Open in browser" button for anything else.
 
 ## 4. UI
 - Tab bar, toolbar, thumbnail sidebar (only the pages in the window), page view, status bar (page, loaded pages, live RAM).
@@ -65,7 +65,7 @@ A very light PDF and HTML reader and editor for Windows, written in Rust, engine
 - Viewer with tabs, zoom, search, session, same memory rules.
 - Editable three ways: source mode (all HTML, any size, syntax colors, search and replace, tag matching), visual mode (click and type on static pages, size, bold, color, add or delete paragraphs, links, lists, table rows), split mode (source plus live preview).
 - Only touched parts of the file change, backup file.html.bak on first save.
-- No JavaScript. Optional later: on demand WebView2 preview tab.
+- Interactive pages run inline `<script>` tags in a sandboxed, own-written JS engine on a page thread (8 MB heap cap, step/time/recursion/string limits, no file/network/process access) that drives the live DOM and re-lays out into the HTML renderer. Optional later: on demand WebView2 preview tab.
 
 ## 10. AI assistant (RAG)
 - Panel opens from the top right button. Nothing is loaded until first use.
@@ -84,7 +84,7 @@ A very light PDF and HTML reader and editor for Windows, written in Rust, engine
 1. Parser: lexer (done), xref tables and streams, object streams, Flate and predictors, page tree, recovery scan, lazy loading, compact objects.
 2. Renderer: paths, colors, clipping, form XObjects, images, text with embedded fonts, fallback fonts, then 2b: gradients, transparency, Type1 and CFF, encryption.
 3. Viewer: Win32 window, bands and tiles, scroll, zoom modes, thumbnails, search, tabs, session restore, memory governor, status bar RAM.
-3.5. HTML viewer and HTML source mode.
+3.5. HTML viewer, HTML script engine (for local interactive guides, exercises and visuals), and HTML source mode.
 4. View tab annotations and signature.
 5. Minimal Editor tab (PDF text lines and page tools), HTML visual and split mode.
 6. AI assistant.

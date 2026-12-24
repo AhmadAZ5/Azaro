@@ -2,7 +2,11 @@
 //! Only the active tab's document is loaded; other tabs keep path, zoom and position.
 //! Only the part of each visible page near the screen is rendered and kept.
 
+#[path = "viewer/scripted.rs"]
+mod scripted;
+
 use crate::annot::{self, Annot, Kind};
+use scripted::Scripted;
 use crate::document::Document;
 use crate::html::{self, HtmlDoc};
 use crate::note::Paper;
@@ -14,6 +18,7 @@ use crate::text::{self, Glyph, LinkTarget, PageLink};
 use crate::ui::{self, Rect, Ui};
 use crate::worker::{Job, Worker, is_html_path, render_safe};
 use crate::writer;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -57,9 +62,38 @@ struct Doc {
     tops: Vec<f64>,
     max_w: f64,
     max_h: f64,
+    mem_bytes: u64,
+    scripted: Option<Scripted>,
+}
+
+fn page_metrics(sizes: &[(f64, f64)]) -> (Vec<f64>, f64, f64) {
+    let mut tops = Vec::with_capacity(sizes.len() + 1);
+    let mut acc = 0.0;
+    for s in sizes {
+        tops.push(acc);
+        acc += s.1;
+    }
+    tops.push(acc);
+    let max_w = sizes.iter().map(|s| s.0).fold(1.0, f64::max);
+    let max_h = sizes.iter().map(|s| s.1).fold(1.0, f64::max);
+    (tops, max_w, max_h)
 }
 
 impl Doc {
+    fn new(data: DocData, sizes: Vec<(f64, f64)>, scripted: Option<Scripted>, mem_bytes: u64) -> Self {
+        let (tops, max_w, max_h) = page_metrics(&sizes);
+        Self { data, sizes, tops, max_w, max_h, mem_bytes, scripted }
+    }
+    fn set_html(&mut self, h: Arc<HtmlDoc>) {
+        let sizes = vec![(h.width, html::PAGE_H); h.page_count()];
+        let (tops, max_w, max_h) = page_metrics(&sizes);
+        self.data = DocData::Html(h);
+        self.sizes = sizes;
+        self.tops = tops;
+        self.max_w = max_w;
+        self.max_h = max_h;
+        self.mem_bytes = self.mem_bytes.max((self.sizes.len() as u64).saturating_mul(16 * 1024));
+    }
     fn is_pdf(&self) -> bool {
         matches!(self.data, DocData::Pdf(_))
     }
@@ -258,10 +292,10 @@ struct Edits {
     redo: Vec<Vec<Annot>>,
 }
 
-struct App {
+struct ReaderWin {
     window: Option<Rc<Window>>,
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
-    ui: Ui,
+    ui: Rc<Ui>,
     tabs: Vec<Tab>,
     active: usize,
     doc: Option<Doc>,
@@ -322,7 +356,8 @@ struct App {
     top_cache: Option<(u64, Pixmap)>,
     status_cache: Option<(u64, Pixmap)>,
     hi_timer: bool,
-    worker: Option<Worker>,
+    worker: Option<Rc<RefCell<Worker>>>,
+    next_load: Rc<Cell<u64>>,
     /// bumped on every file load (the worker reopens) and every edit (old results dropped)
     load: u64,
     generation: u64,
@@ -333,94 +368,168 @@ struct App {
     last_y: f64,
     last_frame: Instant,
     frame_time: Duration,
+    wake: Arc<std::sync::Mutex<Option<Box<dyn Fn() + Send>>>>,
+}
+
+#[derive(Clone, Copy)]
+struct TabDrag {
+    src_win: WindowId,
+    tab_index: usize,
+    start: PhysicalPosition<f64>,
+    moved: bool,
+}
+
+struct MovedTab {
+    tab: Tab,
+    edits: Edits,
+    doc: Option<Doc>,
+    error: Option<String>,
+    pending_pos: Option<f64>,
+    zoom: Zoom,
+    scroll_x: f64,
+    scroll_y: f64,
+    side_scroll: f64,
+    bands: Vec<Band>,
+    thumbs: Vec<(usize, Pixmap)>,
+    glyphs: Vec<(usize, Vec<Glyph>)>,
+    links: Vec<(usize, Vec<PageLink>)>,
+    search: Option<Search>,
+    load: u64,
+    generation: u64,
+}
+
+struct MultiApp {
+    wins: Vec<ReaderWin>,
+    ui: Rc<Ui>,
+    worker: Option<Rc<RefCell<Worker>>>,
+    next_load: Rc<Cell<u64>>,
+    wake: Arc<std::sync::Mutex<Option<Box<dyn Fn() + Send>>>>,
+    tab_drag: Option<TabDrag>,
+}
+
+impl ReaderWin {
+    fn new(
+        ui: Rc<Ui>,
+        worker: Option<Rc<RefCell<Worker>>>,
+        next_load: Rc<Cell<u64>>,
+        wake: Arc<std::sync::Mutex<Option<Box<dyn Fn() + Send>>>>,
+        tabs: Vec<Tab>,
+        active: usize,
+    ) -> Self {
+        Self {
+            window: None,
+            surface: None,
+            ui,
+            tabs,
+            active,
+            doc: None,
+            error: None,
+            pending_pos: None,
+            zoom: Zoom::FitWidth,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            mods: ModifiersState::empty(),
+            cursor: PhysicalPosition::new(0.0, 0.0),
+            drag: None,
+            hover: None,
+            bands: Vec::new(),
+            sidebar: false,
+            side_scroll: 0.0,
+            thumbs: Vec::new(),
+            shown_page: usize::MAX,
+            focus: None,
+            field: String::new(),
+            status: String::new(),
+            ram: String::new(),
+            last_input: Instant::now(),
+            idle_done: false,
+            nav_until: None,
+            nav_more: false,
+            tool: Tool::Select,
+            color: crate::annot::PALETTE[0],
+            color_menu: false,
+            overflow_menu: false,
+            ribbon_scale: 1.0,
+            ribbon_resize: None,
+            compact: false,
+            divider_hover: false,
+            divider_click: None,
+            ctx_menu: None,
+            edits: Edits::default(),
+            stash: HashMap::new(),
+            search: None,
+            glyphs: Vec::new(),
+            links: Vec::new(),
+            hover_link: None,
+            back_stack: Vec::new(),
+            pan_origin: None,
+            sel: None,
+            tdrag: None,
+            open_note: None,
+            typing: None,
+            text_move: None,
+            text_color: annot::BLACK,
+            text_size: 14.0,
+            pane: NotePane::default(),
+            close_warned: false,
+            last_click: None,
+            top_cache: None,
+            status_cache: None,
+            hi_timer: false,
+            worker,
+            next_load,
+            load: 0,
+            generation: 0,
+            glide: 0.0,
+            down: true,
+            last_y: 0.0,
+            last_frame: Instant::now(),
+            frame_time: Duration::from_millis(16),
+            wake,
+        }
+    }
 }
 
 pub fn run(path: Option<String>) {
     let (tabs, active) = session::load();
-    let mut app = App {
-        window: None,
-        surface: None,
-        ui: Ui::load(),
-        tabs,
-        active,
-        doc: None,
-        error: None,
-        pending_pos: None,
-        zoom: Zoom::FitWidth,
-        scroll_x: 0.0,
-        scroll_y: 0.0,
-        mods: ModifiersState::empty(),
-        cursor: PhysicalPosition::new(0.0, 0.0),
-        drag: None,
-        hover: None,
-        bands: Vec::new(),
-        sidebar: false,
-        side_scroll: 0.0,
-        thumbs: Vec::new(),
-        shown_page: usize::MAX,
-        focus: None,
-        field: String::new(),
-        status: String::new(),
-        ram: String::new(),
-        last_input: Instant::now(),
-        idle_done: false,
-        nav_until: None,
-        nav_more: false,
-        tool: Tool::Select,
-        color: crate::annot::PALETTE[0],
-        color_menu: false,
-        overflow_menu: false,
-        ribbon_scale: 1.0,
-        ribbon_resize: None,
-        compact: false,
-        divider_hover: false,
-        divider_click: None,
-        ctx_menu: None,
-        edits: Edits::default(),
-        stash: HashMap::new(),
-        search: None,
-        glyphs: Vec::new(),
-        links: Vec::new(),
-        hover_link: None,
-        back_stack: Vec::new(),
-        pan_origin: None,
-        sel: None,
-        tdrag: None,
-        open_note: None,
-        typing: None,
-        text_move: None,
-        text_color: annot::BLACK,
-        text_size: 14.0,
-        pane: NotePane::default(),
-        close_warned: false,
-        last_click: None,
-        top_cache: None,
-        status_cache: None,
-        hi_timer: false,
-        worker: None,
-        load: 0,
-        generation: 0,
-        glide: 0.0,
-        down: true,
-        last_y: 0.0,
-        last_frame: Instant::now(),
-        frame_time: Duration::from_millis(16),
-    };
+    let ui = Rc::new(Ui::load());
+    let next_load = Rc::new(Cell::new(0));
+    let wake: Arc<std::sync::Mutex<Option<Box<dyn Fn() + Send>>>> = Arc::new(std::sync::Mutex::new(None));
+    let mut win = ReaderWin::new(ui.clone(), None, next_load.clone(), wake.clone(), tabs, active);
     match path {
-        Some(p) => app.open(&p),
-        None if !app.tabs.is_empty() => app.load_active(),
+        Some(p) => win.open(&p),
+        None if !win.tabs.is_empty() => win.load_active(),
         None => {}
     }
+    let mut app = MultiApp {
+        wins: vec![win],
+        ui,
+        worker: None,
+        next_load,
+        wake,
+        tab_drag: None,
+    };
     match EventLoop::<AppEvent>::with_user_event().build() {
         Ok(el) => {
             let p1 = el.create_proxy();
-            app.worker = Some(Worker::start(move || {
+            let wk = Rc::new(RefCell::new(Worker::start(move || {
                 let _ = p1.send_event(AppEvent::Wake);
-            }));
+            })));
+            app.worker = Some(wk.clone());
+            app.wins[0].worker = Some(wk);
             let p2 = el.create_proxy();
             platform::start_instance_listener(move |msg| {
                 let _ = p2.send_event(AppEvent::Open(msg));
             });
+            let p3 = el.create_proxy();
+            if let Ok(mut w) = app.wake.lock() {
+                *w = Some(Box::new(move || {
+                    let _ = p3.send_event(AppEvent::Wake);
+                }));
+            }
+            if app.wins[0].doc.as_ref().is_some_and(|d| d.scripted.is_some()) {
+                let _ = el.create_proxy().send_event(AppEvent::Wake);
+            }
             let _ = el.run_app(&mut app);
         }
         Err(e) => eprintln!("cannot start the window: {e}"),
@@ -436,10 +545,12 @@ fn open_doc_within(path: &str, limit: u64) -> Result<Doc, String> {
     if !std::path::Path::new(path).exists() {
         return Err("file not found, it may have been moved or deleted".into());
     }
+    let before = platform::private_bytes().unwrap_or(0);
     let (data, sizes) = if is_html_path(path) {
         let h = catch_unwind(|| HtmlDoc::open(path, limit)).map_err(|_| "the HTML file could not be read".to_string())??;
         let n = h.page_count();
-        (DocData::Html(Arc::new(h)), vec![(html::PAGE_W, html::PAGE_H); n])
+        let w = h.width;
+        (DocData::Html(Arc::new(h)), vec![(w, html::PAGE_H); n])
     } else {
         // the engine is young: a panic on a strange file must not close the reader
         let doc = catch_unwind(|| Document::open(path)).map_err(|_| "the file could not be read".to_string())??;
@@ -467,16 +578,9 @@ fn open_doc_within(path: &str, limit: u64) -> Result<Doc, String> {
         platform::trim_memory();
         return Err(e);
     }
-    let mut tops = Vec::with_capacity(sizes.len() + 1);
-    let mut acc = 0.0;
-    for s in &sizes {
-        tops.push(acc);
-        acc += s.1;
-    }
-    tops.push(acc);
-    let max_w = sizes.iter().map(|s| s.0).fold(1.0, f64::max);
-    let max_h = sizes.iter().map(|s| s.1).fold(1.0, f64::max);
-    Ok(Doc { data, sizes, tops, max_w, max_h })
+    let after = platform::private_bytes().unwrap_or(before);
+    let est = (sizes.len() as u64).saturating_mul(8 * 1024);
+    Ok(Doc::new(data, sizes, None, after.saturating_sub(before).max(est)))
 }
 
 fn save_edits(src: &str, dst: &str, annots: &[Annot]) -> Result<(), String> {
@@ -487,7 +591,7 @@ fn save_edits(src: &str, dst: &str, annots: &[Annot]) -> Result<(), String> {
     .map_err(|_| "unexpected error while saving".to_string())?
 }
 
-impl App {
+impl ReaderWin {
     fn k(&self) -> f64 {
         self.window.as_ref().map(|w| w.scale_factor()).unwrap_or(1.0)
     }
@@ -715,10 +819,16 @@ impl App {
 
     /// Frees the old document fully, then loads the active tab's file.
     fn load_active(&mut self) {
+        self.load_active_with(open_doc);
+    }
+
+    fn load_active_with(&mut self, mut opener: impl FnMut(&str) -> Result<Doc, String>) {
         self.doc = None;
         self.bands.clear();
         self.thumbs.clear();
-        self.load += 1;
+        let next = self.next_load.get().wrapping_add(1).max(1);
+        self.next_load.set(next);
+        self.load = next;
         self.generation += 1;
         self.glide = 0.0;
         self.scroll_x = 0.0;
@@ -746,7 +856,32 @@ impl App {
         if let Some(t) = self.tabs.get(self.active).cloned() {
             self.edits = self.stash.remove(&t.path).unwrap_or_default();
             self.zoom = t.zoom;
-            match open_doc(&t.path) {
+            let opened = if let Some((sc, html_opt, notice)) = scripted::open(&t.path, &t, self.wake.clone()) {
+                if let Some(m) = notice {
+                    self.status = m;
+                }
+                if let Some(h) = html_opt {
+                    let n = h.page_count();
+                    let w = h.width;
+                    let data = DocData::Html(h);
+                    if let Err(e) = platform::check_memory(platform::private_bytes(), platform::MEM_LIMIT) {
+                        drop(data);
+                        drop(sc);
+                        platform::trim_memory();
+                        Err(e)
+                    } else {
+                        Ok(Doc::new(data, vec![(w, html::PAGE_H); n], Some(sc), (n as u64).saturating_mul(16 * 1024)))
+                    }
+                } else {
+                    opener(&t.path).map(|mut d| {
+                        d.scripted = Some(sc);
+                        d
+                    })
+                }
+            } else {
+                opener(&t.path)
+            };
+            match opened {
                 Ok(d) => {
                     if !d.is_pdf() && !matches!(self.tool, Tool::Select | Tool::Pan) {
                         self.tool = Tool::Select;
@@ -768,6 +903,191 @@ impl App {
         }
         session::save(&self.tabs, self.active);
         self.redraw();
+    }
+
+    fn accounted_bytes(&self) -> u64 {
+        let doc = self.doc.as_ref().map_or(0, |d| d.mem_bytes);
+        let bands: u64 = self.bands.iter().map(|b| b.pm.data().len() as u64).sum();
+        let thumbs: u64 = self.thumbs.iter().map(|(_, p)| p.data().len() as u64).sum();
+        doc.saturating_add(bands).saturating_add(thumbs)
+    }
+
+    fn tab_bar_metrics(&self) -> (f64, f64) {
+        let k = self.k();
+        let (w, _) = self.win_size();
+        let n = self.tabs.len().max(1) as f64;
+        let cmp_w = 26.0 * k;
+        let avail_tab_w = (w - cmp_w - 22.0 * k).max(16.0 * k);
+        let tab_w = (220.0 * k).min(avail_tab_w / n);
+        (8.0 * k, tab_w.max(1.0))
+    }
+
+    fn tab_slot_at(&self, x: f64) -> usize {
+        if self.tabs.is_empty() {
+            return 0;
+        }
+        let (left, tab_w) = self.tab_bar_metrics();
+        (((x - left) / tab_w).floor() as isize).clamp(0, self.tabs.len() as isize - 1) as usize
+    }
+
+    fn tab_drop_slot(&self, x: f64) -> usize {
+        let (left, tab_w) = self.tab_bar_metrics();
+        (((x - left) / tab_w + 0.5).floor() as isize).clamp(0, self.tabs.len() as isize) as usize
+    }
+
+    /// Reorders tabs inside this window without closing or reloading the active document.
+    fn reorder_tab(&mut self, from: usize, to: usize) -> bool {
+        if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
+            return false;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        if self.active == from {
+            self.active = to;
+        } else if from < self.active && self.active <= to {
+            self.active -= 1;
+        } else if to <= self.active && self.active < from {
+            self.active += 1;
+        }
+        self.top_cache = None;
+        session::save(&self.tabs, self.active);
+        self.redraw();
+        true
+    }
+
+    /// Removes tab `i`, transferring its live loaded state by ownership when active so it is never loaded twice.
+    fn detach_tab_with(&mut self, i: usize, opener: impl FnMut(&str) -> Result<Doc, String>) -> Option<MovedTab> {
+        if i >= self.tabs.len() {
+            return None;
+        }
+        if i == self.active {
+            self.remember_position();
+            self.commit_text();
+            self.pane.finish();
+            let doc = self.doc.take();
+            let edits = std::mem::take(&mut self.edits);
+            let error = self.error.take();
+            let bands = std::mem::take(&mut self.bands);
+            let thumbs = std::mem::take(&mut self.thumbs);
+            let glyphs = std::mem::take(&mut self.glyphs);
+            let links = std::mem::take(&mut self.links);
+            let search = self.search.take();
+            let pending_pos = self.pending_pos.take().or_else(|| self.tabs.get(i).map(|t| t.pos));
+            let tab = self.tabs.remove(i);
+            let moved = MovedTab {
+                tab,
+                edits,
+                doc,
+                error,
+                pending_pos,
+                zoom: self.zoom,
+                scroll_x: self.scroll_x,
+                scroll_y: self.scroll_y,
+                side_scroll: self.side_scroll,
+                bands,
+                thumbs,
+                glyphs,
+                links,
+                search,
+                load: self.load,
+                generation: self.generation,
+            };
+            if self.active >= self.tabs.len() {
+                self.active = self.tabs.len().saturating_sub(1);
+            }
+            if !self.tabs.is_empty() {
+                self.load_active_with(opener);
+            } else {
+                session::save(&self.tabs, self.active);
+                self.redraw();
+            }
+            Some(moved)
+        } else {
+            let tab = self.tabs.remove(i);
+            let edits = self.stash.remove(&tab.path).unwrap_or_default();
+            if self.active > i {
+                self.active -= 1;
+            }
+            session::save(&self.tabs, self.active);
+            self.redraw();
+            let pos = tab.pos;
+            let zoom = tab.zoom;
+            Some(MovedTab {
+                tab,
+                edits,
+                doc: None,
+                error: None,
+                pending_pos: Some(pos),
+                zoom,
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+                side_scroll: 0.0,
+                bands: Vec::new(),
+                thumbs: Vec::new(),
+                glyphs: Vec::new(),
+                links: Vec::new(),
+                search: None,
+                load: 0,
+                generation: 0,
+            })
+        }
+    }
+
+    /// Inserts a moved tab at `insert_at`, taking ownership of its loaded document without reopening it.
+    fn attach_moved_tab_within(&mut self, moved: MovedTab, insert_at: usize, mem_limit: u64, opener: impl FnMut(&str) -> Result<Doc, String>) {
+        self.remember_position();
+        self.stash_edits();
+        // Free this window's prior active doc before receiving ownership so memory stays within the cap.
+        self.doc = None;
+        self.bands.clear();
+        self.thumbs.clear();
+        let idx = insert_at.min(self.tabs.len());
+        self.tabs.insert(idx, moved.tab);
+        self.active = idx;
+        if let Some(doc) = moved.doc {
+            self.doc = Some(doc);
+            self.edits = moved.edits;
+            self.error = moved.error;
+            self.pending_pos = moved.pending_pos;
+            self.zoom = moved.zoom;
+            self.scroll_x = moved.scroll_x;
+            self.scroll_y = moved.scroll_y;
+            self.side_scroll = moved.side_scroll;
+            self.bands = moved.bands;
+            self.thumbs = moved.thumbs;
+            self.glyphs = moved.glyphs;
+            self.links = moved.links;
+            self.search = moved.search;
+            self.load = if moved.load == 0 {
+                let next = self.next_load.get().wrapping_add(1).max(1);
+                self.next_load.set(next);
+                next
+            } else {
+                moved.load
+            };
+            self.generation = moved.generation.max(1);
+            if let Err(e) = platform::check_memory(Some(self.accounted_bytes()), mem_limit) {
+                self.bands.clear();
+                self.thumbs.clear();
+                if platform::check_memory(Some(self.accounted_bytes()), mem_limit).is_err() {
+                    self.doc = None;
+                    platform::trim_memory();
+                    self.error = Some(e);
+                }
+            }
+            if let Some(d) = &self.doc {
+                if !d.is_pdf() && !matches!(self.tool, Tool::Select | Tool::Pan) {
+                    self.tool = Tool::Select;
+                }
+            }
+            session::save(&self.tabs, self.active);
+            self.redraw();
+        } else {
+            if !moved.edits.annots.is_empty() || !moved.edits.undo.is_empty() {
+                self.stash.insert(self.tabs[idx].path.clone(), moved.edits);
+            }
+            self.load_active_with(opener);
+        }
     }
 
     fn remember_position(&mut self) {
@@ -1053,6 +1373,9 @@ impl App {
                 self.status = format!("Jumped to page {}", p + 1);
             }
             LinkTarget::Anchor(id) => {
+                if self.page_goto(&id) {
+                    return self.redraw();
+                }
                 let dest = self.doc.as_ref().and_then(|d| match &d.data {
                     DocData::Html(h) => h.anchor(&id),
                     DocData::Pdf(_) => None,
@@ -1335,6 +1658,10 @@ impl App {
             }
         }
         self.open_note = None;
+        if matches!(self.tool, Tool::Select | Tool::Pan) && self.page_press(page, pt) {
+            self.sel = None;
+            return;
+        }
         match self.tool {
             Tool::Text => {
                 if self.doc.as_ref().is_some_and(|d| !d.is_pdf()) {
@@ -1434,7 +1761,10 @@ impl App {
                 sel_click = true;
             }
         }
-        if (sel_click || pan_click) && self.tdrag.is_none() {
+        if self.page_release(sel_click || pan_click) {
+            return self.redraw();
+        }
+        if (sel_click || pan_click) && self.tdrag.is_none() && self.doc.as_ref().is_none_or(|d| d.scripted.is_none()) {
             if let Some((page, pt)) = self.page_point(self.cursor.x, self.cursor.y) {
                 if let Some(target) = self.link_at(page, pt) {
                     return self.open_link_target(target);
@@ -2493,6 +2823,9 @@ impl App {
                 return;
             }
         }
+        if self.page_key(key, text) {
+            return self.redraw();
+        }
         match key {
             Key::Named(NamedKey::F3) => return self.search_step(if shift { -1 } else { 1 }),
             Key::Named(NamedKey::Escape) => {
@@ -2525,8 +2858,10 @@ impl App {
             Key::Named(NamedKey::ArrowUp) => self.glide_by(-LINE),
             Key::Named(NamedKey::ArrowRight) => self.scroll_by(LINE, 0.0),
             Key::Named(NamedKey::ArrowLeft) if self.mods.alt_key() => {
-                if let Some(pos) = self.back_stack.pop() {
-                    self.go_to_position(pos);
+                if !self.page_back() {
+                    if let Some(pos) = self.back_stack.pop() {
+                        self.go_to_position(pos);
+                    }
                 }
             }
             Key::Named(NamedKey::ArrowLeft) => self.scroll_by(-LINE, 0.0),
@@ -3074,7 +3409,6 @@ impl App {
     /// Keeps a band around each page near the screen, rendered ahead on the worker.
     /// Returns the pages on screen as (page, left, top, width, height) in view pixels.
     fn render_bands(&mut self) -> Vec<(usize, i32, i32, i32, i32)> {
-        self.take_done();
         let s = self.scale();
         let (vw, vh) = self.view_size();
         let (vw, vh) = (vw as i32, vh as i32);
@@ -3143,7 +3477,7 @@ impl App {
             let has_any = self.bands.iter().any(|b| b.page == i);
             if !has_any && on_screen(&(i, left, top, pw, ph)) {
                 self.render_band_now(i, s, x0, y0, w, h);
-            } else if self.worker.as_ref().is_some_and(|w| w.idle()) {
+            } else if self.worker.as_ref().is_some_and(|w| w.borrow().idle()) {
                 self.send_job(i, s, x0, y0, w, h, false);
             }
         }
@@ -3179,34 +3513,32 @@ impl App {
         };
         let job = Job { html, load: self.load, generation: self.generation, path: t.path.clone(), page, scale, x0, y0, w, h, annots, thumb };
         if let Some(wk) = self.worker.as_mut() {
-            wk.send(job);
+            wk.borrow_mut().send(job);
         }
     }
 
-    /// Puts finished worker pages in place; what the worker could not draw is drawn here instead.
-    fn take_done(&mut self) {
-        while let Some((job, pm)) = self.worker.as_mut().and_then(|w| w.take()) {
-            if job.generation != self.generation {
-                continue;
-            }
-            match (job.thumb, pm) {
-                (true, pm) => {
-                    let pm = pm.or_else(|| {
-                        let extra = self.extras(job.page);
-                        self.doc.as_ref()?.render_region(job.page, job.scale, 0, 0, job.w, job.h, &extra)
-                    });
-                    // a 1 px pixmap keeps a thumbnail that cannot be drawn from being asked for again
-                    if let Some(pm) = pm.or_else(|| Pixmap::new(1, 1)) {
-                        self.thumbs.retain(|t| t.0 != job.page);
-                        self.thumbs.push((job.page, pm));
-                    }
+    /// Puts one finished worker page in place when it still matches our generation.
+    fn apply_done(&mut self, job: Job, pm: Option<Pixmap>) {
+        if job.generation != self.generation {
+            return;
+        }
+        match (job.thumb, pm) {
+            (true, pm) => {
+                let pm = pm.or_else(|| {
+                    let extra = self.extras(job.page);
+                    self.doc.as_ref()?.render_region(job.page, job.scale, 0, 0, job.w, job.h, &extra)
+                });
+                // a 1 px pixmap keeps a thumbnail that cannot be drawn from being asked for again
+                if let Some(pm) = pm.or_else(|| Pixmap::new(1, 1)) {
+                    self.thumbs.retain(|t| t.0 != job.page);
+                    self.thumbs.push((job.page, pm));
                 }
-                (false, Some(pm)) => {
-                    self.bands.retain(|b| b.page != job.page);
-                    self.bands.push(Band { page: job.page, scale: job.scale, x0: job.x0, y0: job.y0, pm });
-                }
-                (false, None) => self.render_band_now(job.page, job.scale, job.x0, job.y0, job.w, job.h),
             }
+            (false, Some(pm)) => {
+                self.bands.retain(|b| b.page != job.page);
+                self.bands.push(Band { page: job.page, scale: job.scale, x0: job.x0, y0: job.y0, pm });
+            }
+            (false, None) => self.render_band_now(job.page, job.scale, job.x0, job.y0, job.w, job.h),
         }
     }
 
@@ -3444,7 +3776,7 @@ impl App {
         self.thumbs.retain(|t| shown.iter().any(|s| s.0 == t.0));
         // one at a time on the worker, after the page bands; each finished one wakes the next frame
         if let Some(&(i, _, th)) = shown.iter().find(|s| !self.thumbs.iter().any(|t| t.0 == s.0)) {
-            if self.worker.as_ref().is_some_and(|w| w.idle()) {
+            if self.worker.as_ref().is_some_and(|w| w.borrow().idle()) {
                 self.send_job(i, ts, 0, 0, tw.ceil() as u32, th.ceil().max(1.0) as u32, true);
             }
         }
@@ -3538,10 +3870,10 @@ impl App {
     }
 }
 
-impl ApplicationHandler<AppEvent> for App {
-    fn resumed(&mut self, el: &ActiveEventLoop) {
+impl ReaderWin {
+    fn open_os_window(&mut self, el: &ActiveEventLoop, pos: Option<PhysicalPosition<i32>>) -> bool {
         if self.window.is_some() {
-            return;
+            return true;
         }
         // 1100 x 850, shrunk to fit smaller or high DPI screens
         let (mw, mh) = el.primary_monitor().map(|m| {
@@ -3549,7 +3881,10 @@ impl ApplicationHandler<AppEvent> for App {
             (s.width, s.height)
         }).unwrap_or((1920.0, 1080.0));
         let size = LogicalSize::new(1100.0f64.min(mw * 0.9), 850.0f64.min(mh * 0.85));
-        let attrs = Window::default_attributes().with_title("Azaro Reader").with_inner_size(size);
+        let mut attrs = Window::default_attributes().with_title("Azaro Reader").with_inner_size(size);
+        if let Some(p) = pos {
+            attrs = attrs.with_position(p);
+        }
         #[cfg(windows)]
         let attrs = {
             use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
@@ -3568,8 +3903,7 @@ impl ApplicationHandler<AppEvent> for App {
             WindowAttributesExtWayland::with_name(attrs, "azaro-reader", "azaro-reader")
         };
         let Ok(w) = el.create_window(attrs) else {
-            el.exit();
-            return;
+            return false;
         };
         if let Some(mhz) = w.current_monitor().and_then(|m| m.refresh_rate_millihertz()) {
             self.frame_time = Duration::from_secs_f64(1000.0 / mhz.max(24_000) as f64);
@@ -3580,74 +3914,15 @@ impl ApplicationHandler<AppEvent> for App {
             Ok(s) => self.surface = Some(s),
             Err(e) => {
                 eprintln!("cannot draw to the window: {e}");
-                el.exit();
+                return false;
             }
         }
         self.window = Some(w);
         self.redraw();
+        true
     }
 
-    fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
-        if let StartCause::ResumeTimeReached { .. } = cause {
-            let auto_dy = self.auto_scroll_dy();
-            if auto_dy != 0.0 {
-                self.last_frame = Instant::now();
-                self.scroll_by(0.0, auto_dy);
-                self.update_drag_selection(self.cursor.x, self.cursor.y);
-                return self.redraw();
-            }
-            if self.glide != 0.0 {
-                return self.redraw();
-            }
-            self.tick();
-        }
-    }
-
-    /// The worker finished a page, or another instance asked us to open/focus.
-    fn user_event(&mut self, _el: &ActiveEventLoop, ev: AppEvent) {
-        match ev {
-            AppEvent::Wake => self.redraw(),
-            AppEvent::Open(msg) => {
-                let p = msg.trim();
-                if !p.is_empty() && p != "FOCUS" {
-                    self.open(p);
-                }
-                if let Some(w) = &self.window {
-                    w.set_minimized(false);
-                    w.focus_window();
-                }
-                self.redraw();
-            }
-        }
-    }
-
-    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        let gliding = self.glide != 0.0 || self.auto_scroll_dy() != 0.0;
-        self.set_hi_timer(gliding);
-        if gliding {
-            let target = self.last_frame + self.frame_time;
-            if Instant::now() >= target {
-                self.redraw();
-            } else {
-                el.set_control_flow(ControlFlow::WaitUntil(target));
-            }
-            return;
-        }
-        if self.scan() {
-            // keep scanning between frames until every page is searched
-            el.set_control_flow(ControlFlow::Poll);
-            return;
-        }
-        // one wake up a second for the RAM reading and the idle check (or sooner to hide nav pill)
-        let now = Instant::now();
-        let next = self
-            .nav_until
-            .filter(|_| !is_nav_act(self.hover))
-            .map_or(now + Duration::from_secs(1), |t| t.min(now + Duration::from_secs(1)));
-        el.set_control_flow(ControlFlow::WaitUntil(next));
-    }
-
-    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn handle_window_event(&mut self, event: WindowEvent) -> bool {
         if !matches!(event, WindowEvent::RedrawRequested) {
             self.last_input = Instant::now();
             self.idle_done = false;
@@ -3663,7 +3938,8 @@ impl ApplicationHandler<AppEvent> for App {
                         if let Some(t) = self.tabs.get(self.active) {
                             self.edits = self.stash.remove(&t.path).unwrap_or_default();
                         }
-                        return self.redraw();
+                        self.redraw();
+                        return false;
                     }
                     self.stash.remove(&p);
                 }
@@ -3671,11 +3947,11 @@ impl ApplicationHandler<AppEvent> for App {
                 if let Err(e) = self.pane.flush() {
                     if !std::mem::replace(&mut self.close_warned, true) {
                         self.status = format!("{e}. Close again to quit without it");
-                        return self.redraw();
+                        self.redraw();
+                        return false;
                     }
                 }
-                session::save(&self.tabs, self.active);
-                el.exit();
+                return true;
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 if self.overflow_menu && self.overflow_menu_layout().is_none() {
@@ -3692,16 +3968,21 @@ impl ApplicationHandler<AppEvent> for App {
                     self.ribbon_scale = (s0 + (position.y - y0) / (44.0 * self.k())).clamp(0.75, 1.45);
                     self.clamp_scroll();
                     self.redraw();
-                    return;
+                    return false;
                 }
                 if self.pane.dragging() {
                     let (px, py, pw, ph) = self.pane_rect();
                     let k = self.k() as f32;
                     self.pane.drag(&self.ui, position.x as f32 - px, position.y as f32 - py, pw, ph, k);
-                    return self.redraw();
+                    self.redraw();
+                    return false;
                 }
                 if self.text_move.is_some() {
-                    return self.redraw();
+                    self.redraw();
+                    return false;
+                }
+                if self.page_slide(false) {
+                    return false;
                 }
                 // nothing under the note pane reacts to the mouse
                 if self.drag.is_none() && self.tdrag.is_none() && self.sel.as_ref().is_none_or(|s| !s.dragging) && self.in_pane() && self.hit().is_none() {
@@ -3711,17 +3992,17 @@ impl ApplicationHandler<AppEvent> for App {
                         }
                         self.redraw();
                     }
-                    return;
+                    return false;
                 }
                 if let Some(d) = self.drag {
                     self.scroll_by(d.x - position.x, d.y - position.y);
                     self.drag = Some(position);
-                    return;
+                    return false;
                 }
                 if self.sel.as_ref().is_some_and(|s| s.dragging) || self.tdrag.is_some() {
                     self.update_drag_selection(position.x, position.y);
                     self.redraw();
-                    return;
+                    return false;
                 }
                 let (ox, oy) = self.view_origin();
                 let (vw, vh) = self.view_size();
@@ -3735,19 +4016,25 @@ impl ApplicationHandler<AppEvent> for App {
                 }
                 let on_div = self.tool_h() > 0.0 && (position.y - self.top_h()).abs() <= 5.0 * self.k() && !self.color_menu && !self.overflow_menu && self.ctx_menu.is_none();
                 let h = if on_div { None } else { self.hit() };
-                let link_msg = if !on_div && !self.color_menu && !self.overflow_menu && self.ctx_menu.is_none() && matches!(self.tool, Tool::Select | Tool::Pan) && h.is_none() {
+                let over_page = !on_div && !self.color_menu && !self.overflow_menu && self.ctx_menu.is_none() && matches!(self.tool, Tool::Select | Tool::Pan) && h.is_none();
+                let hand = over_page && self.page_hover();
+                let link_msg = if over_page {
                     self.page_point(position.x, position.y).and_then(|(p, pt)| self.link_at(p, pt)).map(|t| Self::link_label(&t))
                 } else {
                     None
                 };
                 let nav_hover_changed = is_nav_act(h) != is_nav_act(self.hover);
-                if on_div != self.divider_hover || link_msg != self.hover_link || nav_hover_changed {
+                let hand_changed = self.doc.as_ref().and_then(|d| d.scripted.as_ref()).is_some_and(|s| s.hand != hand);
+                if on_div != self.divider_hover || link_msg != self.hover_link || nav_hover_changed || hand_changed {
                     self.divider_hover = on_div;
                     self.hover_link = link_msg;
+                    if let Some(s) = self.doc.as_mut().and_then(|d| d.scripted.as_mut()) {
+                        s.hand = hand;
+                    }
                     if let Some(w) = &self.window {
                         let icon = if self.divider_hover {
                             CursorIcon::NsResize
-                        } else if self.hover_link.is_some() || is_nav_act(h) {
+                        } else if self.hover_link.is_some() || is_nav_act(h) || hand {
                             CursorIcon::Pointer
                         } else {
                             CursorIcon::Default
@@ -3772,7 +4059,7 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
                 if self.in_pane() {
-                    return;
+                    return false;
                 }
                 self.commit_text();
                 self.overflow_menu = false;
@@ -3789,11 +4076,12 @@ impl ApplicationHandler<AppEvent> for App {
                             w.set_cursor(CursorIcon::Default);
                         }
                         self.redraw();
-                        return;
+                        return false;
                     }
                     let r = self.pane.release();
                     self.report(r);
-                    return self.tool_up();
+                    self.tool_up();
+                    return false;
                 }
                 if self.tool_h() > 0.0 && (self.cursor.y - self.top_h()).abs() <= 5.0 * self.k() && !self.color_menu && !self.overflow_menu && self.ctx_menu.is_none() {
                     let now = Instant::now();
@@ -3805,10 +4093,12 @@ impl ApplicationHandler<AppEvent> for App {
                         self.divider_click = Some(now);
                         self.ribbon_resize = Some((self.cursor.y, self.ribbon_scale));
                     }
-                    return self.redraw();
+                    self.redraw();
+                    return false;
                 }
                 if let Some(a) = self.hit() {
-                    return self.act(a);
+                    self.act(a);
+                    return false;
                 }
                 self.color_menu = false;
                 self.nav_more = false;
@@ -3817,13 +4107,16 @@ impl ApplicationHandler<AppEvent> for App {
                     let closed_overflow = self.overflow_menu;
                     self.overflow_menu = false;
                     if closed_overflow {
-                        return self.redraw();
+                        self.redraw();
+                        return false;
                     }
                 } else {
-                    return self.redraw();
+                    self.redraw();
+                    return false;
                 }
                 if self.ctx_menu.take().is_some() {
-                    return self.redraw();
+                    self.redraw();
+                    return false;
                 }
                 let (ox, oy) = self.view_origin();
                 let (x, y) = (self.cursor.x, self.cursor.y);
@@ -3840,7 +4133,8 @@ impl ApplicationHandler<AppEvent> for App {
                     let r = self.pane.press(&self.ui, x as f32 - px, y as f32 - py, pw, ph, k);
                     self.report(r);
                     self.clamp_scroll();
-                    return self.redraw();
+                    self.redraw();
+                    return false;
                 }
                 self.pane.finish();
                 self.pane.focused = false;
@@ -3887,10 +4181,256 @@ impl ApplicationHandler<AppEvent> for App {
             }
             _ => {}
         }
+        false
     }
 }
 
-impl Drop for App {
+impl MultiApp {
+    fn index_of(&self, id: WindowId) -> Option<usize> {
+        self.wins.iter().position(|w| w.window.as_ref().is_some_and(|win| win.id() == id))
+    }
+
+    fn drain_worker(&mut self) {
+        let Some(wk) = self.worker.as_ref() else { return };
+        let mut items = Vec::new();
+        while let Some(item) = wk.borrow_mut().take() {
+            items.push(item);
+        }
+        for (job, pm) in items {
+            if let Some(w) = self.wins.iter_mut().find(|w| w.load == job.load) {
+                w.apply_done(job, pm);
+                w.redraw();
+            }
+        }
+    }
+
+    fn screen_pos(w: &ReaderWin, pt: PhysicalPosition<f64>) -> Option<PhysicalPosition<f64>> {
+        let win = w.window.as_ref()?;
+        let pos = win.inner_position().or_else(|_| win.outer_position()).ok()?;
+        Some(PhysicalPosition::new(pos.x as f64 + pt.x, pos.y as f64 + pt.y))
+    }
+
+    fn win_at_screen(&self, skip: usize, screen: PhysicalPosition<f64>) -> Option<(usize, PhysicalPosition<f64>)> {
+        for (i, w) in self.wins.iter().enumerate() {
+            if i == skip {
+                continue;
+            }
+            let Some(win) = w.window.as_ref() else { continue };
+            let Ok(pos) = win.inner_position().or_else(|_| win.outer_position()) else { continue };
+            let sz = win.inner_size();
+            let lx = screen.x - pos.x as f64;
+            let ly = screen.y - pos.y as f64;
+            if lx >= 0.0 && ly >= 0.0 && lx <= sz.width as f64 && ly <= sz.height as f64 {
+                return Some((i, PhysicalPosition::new(lx, ly)));
+            }
+        }
+        None
+    }
+
+    fn finish_tab_drag(&mut self, el: &ActiveEventLoop, src_idx: usize, td: TabDrag) {
+        if let Some(w) = self.wins.get(src_idx).and_then(|w| w.window.as_ref()) {
+            w.set_cursor(CursorIcon::Default);
+        }
+        if !td.moved {
+            return;
+        }
+        let cursor = self.wins.get(src_idx).map(|w| w.cursor).unwrap_or(td.start);
+        let screen = self.wins.get(src_idx).and_then(|w| Self::screen_pos(w, cursor));
+        if let Some(sp) = screen {
+            if let Some((dst_idx, local)) = self.win_at_screen(src_idx, sp) {
+                let insert_at = if local.y <= self.wins[dst_idx].tab_h() {
+                    self.wins[dst_idx].tab_drop_slot(local.x)
+                } else {
+                    self.wins[dst_idx].tabs.len()
+                };
+                if let Some(moved) = self.wins[src_idx].detach_tab_with(td.tab_index, open_doc) {
+                    self.wins[dst_idx].attach_moved_tab_within(moved, insert_at, platform::MEM_LIMIT, open_doc);
+                    if let Some(w) = &self.wins[dst_idx].window {
+                        w.set_minimized(false);
+                        w.focus_window();
+                    }
+                    if self.wins[src_idx].tabs.is_empty() && self.wins.len() > 1 {
+                        self.wins.remove(src_idx);
+                    }
+                }
+                return;
+            }
+        }
+        // Tear out into a separate window when dropped outside the source window with other tabs remaining.
+        let outside = self.wins.get(src_idx).is_some_and(|w| {
+            let (sw, sh) = w.win_size();
+            let m = 16.0 * w.k();
+            cursor.x < -m || cursor.y < -m || cursor.x > sw + m || cursor.y > sh + m
+        });
+        if outside && self.wins[src_idx].tabs.len() > 1 {
+            if let Some(moved) = self.wins[src_idx].detach_tab_with(td.tab_index, open_doc) {
+                let mut nw = ReaderWin::new(self.ui.clone(), self.worker.clone(), self.next_load.clone(), self.wake.clone(), Vec::new(), 0);
+                nw.attach_moved_tab_within(moved, 0, platform::MEM_LIMIT, open_doc);
+                let win_pos = screen.map(|sp| PhysicalPosition::new((sp.x - 90.0).round() as i32, (sp.y - 16.0).round() as i32));
+                if nw.open_os_window(el, win_pos) {
+                    if let Some(w) = &nw.window {
+                        w.focus_window();
+                    }
+                    self.wins.push(nw);
+                } else if let Some(moved_back) = nw.detach_tab_with(0, open_doc) {
+                    let at = self.wins[src_idx].tabs.len();
+                    self.wins[src_idx].attach_moved_tab_within(moved_back, at, platform::MEM_LIMIT, open_doc);
+                }
+            }
+        }
+    }
+}
+
+impl ApplicationHandler<AppEvent> for MultiApp {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if let Some(w) = self.wins.first_mut() {
+            if !w.open_os_window(el, None) {
+                el.exit();
+            }
+        }
+    }
+
+    fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
+        if let StartCause::ResumeTimeReached { .. } = cause {
+            for w in &mut self.wins {
+                let auto_dy = w.auto_scroll_dy();
+                if auto_dy != 0.0 {
+                    w.last_frame = Instant::now();
+                    w.scroll_by(0.0, auto_dy);
+                    w.update_drag_selection(w.cursor.x, w.cursor.y);
+                    w.redraw();
+                    continue;
+                }
+                if w.glide != 0.0 {
+                    w.redraw();
+                    continue;
+                }
+                w.tick();
+            }
+        }
+    }
+
+    /// The worker finished a page, or another instance asked us to open/focus.
+    fn user_event(&mut self, _el: &ActiveEventLoop, ev: AppEvent) {
+        match ev {
+            AppEvent::Wake => {
+                self.drain_worker();
+                for w in &mut self.wins {
+                    w.take_news();
+                    w.redraw();
+                }
+            }
+            AppEvent::Open(msg) => {
+                let p = msg.trim();
+                if let Some(win) = self.wins.first_mut() {
+                    if !p.is_empty() && p != "FOCUS" {
+                        win.open(p);
+                    }
+                    if let Some(w) = &win.window {
+                        w.set_minimized(false);
+                        w.focus_window();
+                    }
+                    win.redraw();
+                }
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let mut any_gliding = false;
+        for w in &mut self.wins {
+            let gliding = w.glide != 0.0 || w.auto_scroll_dy() != 0.0;
+            w.set_hi_timer(gliding);
+            if gliding {
+                any_gliding = true;
+                let target = w.last_frame + w.frame_time;
+                if Instant::now() >= target {
+                    w.redraw();
+                } else {
+                    el.set_control_flow(ControlFlow::WaitUntil(target));
+                }
+            }
+        }
+        if any_gliding {
+            return;
+        }
+        if self.wins.iter_mut().any(ReaderWin::scan) {
+            el.set_control_flow(ControlFlow::Poll);
+            return;
+        }
+        let now = Instant::now();
+        let next = self
+            .wins
+            .iter()
+            .filter_map(|w| w.nav_until.filter(|_| !is_nav_act(w.hover)))
+            .fold(now + Duration::from_secs(1), |acc, t| acc.min(t));
+        el.set_control_flow(ControlFlow::WaitUntil(next));
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(idx) = self.index_of(id) else { return };
+        if matches!(event, WindowEvent::RedrawRequested) {
+            self.drain_worker();
+        }
+        if let WindowEvent::CursorMoved { position, .. } = &event {
+            self.wins[idx].cursor = *position;
+            if let Some(td) = self.tab_drag.as_mut().filter(|td| td.src_win == id) {
+                let k = self.wins[idx].k();
+                if !td.moved && ((position.x - td.start.x).abs() > 6.0 * k || (position.y - td.start.y).abs() > 6.0 * k) {
+                    td.moved = true;
+                }
+                if td.moved {
+                    let (sw, _) = self.wins[idx].win_size();
+                    if position.y >= -16.0 * k && position.y <= self.wins[idx].tab_h() + 18.0 * k && position.x >= 0.0 && position.x <= sw {
+                        let slot = self.wins[idx].tab_slot_at(position.x);
+                        if slot != td.tab_index && self.wins[idx].reorder_tab(td.tab_index, slot) {
+                            td.tab_index = slot;
+                        }
+                    }
+                    if let Some(w) = &self.wins[idx].window {
+                        w.set_cursor(CursorIcon::Grabbing);
+                    }
+                    return;
+                }
+            }
+        }
+        if let WindowEvent::MouseInput { state, button: MouseButton::Left, .. } = &event {
+            match state {
+                ElementState::Pressed => {
+                    if let Some(Act::Tab(i)) = self.wins[idx].hit() {
+                        let start = self.wins[idx].cursor;
+                        self.wins[idx].act(Act::Tab(i));
+                        if i < self.wins[idx].tabs.len() {
+                            self.tab_drag = Some(TabDrag { src_win: id, tab_index: i, start, moved: false });
+                        }
+                        return;
+                    }
+                }
+                ElementState::Released => {
+                    if let Some(td) = self.tab_drag.take() {
+                        self.finish_tab_drag(el, idx, td);
+                        if td.moved {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        if self.wins[idx].handle_window_event(event) {
+            if self.wins.len() <= 1 {
+                session::save(&self.wins[idx].tabs, self.wins[idx].active);
+                el.exit();
+            } else {
+                self.wins.remove(idx);
+                if let Some(primary) = self.wins.first() {
+                    session::save(&primary.tabs, primary.active);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ReaderWin {
     fn drop(&mut self) {
         self.set_hi_timer(false);
     }
@@ -4045,5 +4585,87 @@ mod mem_tests {
         assert!(platform::check_memory(None, platform::MEM_LIMIT).is_ok());
         let e = platform::check_memory(Some(platform::MEM_LIMIT + 1), platform::MEM_LIMIT).unwrap_err();
         assert!(e.contains("50 MB") && e.contains("not opened"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod tab_drag_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn fake_doc(mem_bytes: u64) -> Doc {
+        let h = Arc::new(HtmlDoc::from_str("<!doctype html><p>hi</p>"));
+        Doc::new(DocData::Html(h), vec![(600.0, 800.0)], None, mem_bytes)
+    }
+
+    fn test_win(paths: &[&str], active: usize, doc_mem: u64) -> ReaderWin {
+        let ui = Rc::new(Ui::load());
+        let next_load = Rc::new(Cell::new(1));
+        let wake = Arc::new(std::sync::Mutex::new(None));
+        let tabs: Vec<Tab> = paths.iter().map(|p| Tab::new(p)).collect();
+        let mut w = ReaderWin::new(ui, None, next_load, wake, tabs, active);
+        if !paths.is_empty() {
+            w.doc = Some(fake_doc(doc_mem));
+        }
+        w
+    }
+
+    #[test]
+    fn reorder_tab_moves_tabs_without_reloading_doc() {
+        let mut w = test_win(&["a.pdf", "b.pdf", "c.pdf"], 0, 12_000_000);
+        let load_before = w.load;
+        assert!(w.reorder_tab(0, 2));
+        assert_eq!(w.tabs.iter().map(|t| t.path.as_str()).collect::<Vec<_>>(), vec!["b.pdf", "c.pdf", "a.pdf"]);
+        assert_eq!(w.active, 2);
+        assert_eq!(w.load, load_before);
+        assert!(w.doc.is_some());
+    }
+
+    #[test]
+    fn move_tab_between_windows_transfers_ownership_without_loading_twice() {
+        let mut src = test_win(&["stay.html", "move.html"], 1, 18 * 1024 * 1024);
+        let band_pm = Pixmap::new(100, 100).unwrap();
+        let band_bytes = band_pm.data().len() as u64;
+        src.bands.push(Band { page: 0, scale: 1.0, x0: 0, y0: 0, pm: band_pm });
+        src.scroll_y = 42.0;
+        src.zoom = Zoom::Fixed(1.25);
+        let mut dst = test_win(&["other.html"], 0, 5 * 1024 * 1024);
+
+        let moved_loads = Cell::new(0usize);
+        let stay_loads = Cell::new(0usize);
+        let mut opener = |path: &str| {
+            if path == "move.html" {
+                moved_loads.set(moved_loads.get() + 1);
+            } else if path == "stay.html" {
+                stay_loads.set(stay_loads.get() + 1);
+            }
+            Ok(fake_doc(2 * 1024 * 1024))
+        };
+
+        let moved = src.detach_tab_with(1, &mut opener).expect("tab detached");
+        dst.attach_moved_tab_within(moved, 1, platform::MEM_LIMIT, &mut opener);
+
+        // The moved tab kept its Doc and rendered band by ownership and was never reopened even briefly.
+        assert_eq!(moved_loads.get(), 0);
+        assert_eq!(stay_loads.get(), 1);
+        assert_eq!(src.tabs.iter().map(|t| t.path.as_str()).collect::<Vec<_>>(), vec!["stay.html"]);
+        assert_eq!(dst.tabs.iter().map(|t| t.path.as_str()).collect::<Vec<_>>(), vec!["other.html", "move.html"]);
+        assert_eq!(dst.active, 1);
+        assert_eq!(dst.scroll_y, 42.0);
+        assert_eq!(dst.zoom, Zoom::Fixed(1.25));
+        assert_eq!(src.accounted_bytes(), 2 * 1024 * 1024);
+        assert_eq!(dst.accounted_bytes(), 18 * 1024 * 1024 + band_bytes);
+    }
+
+    #[test]
+    fn moved_tab_enforces_50mb_limit_on_destination_window() {
+        let mut src = test_win(&["stay.html", "big.html"], 1, 60 * 1024 * 1024);
+        let mut dst = test_win(&["small.html"], 0, 1024);
+        let mut opener = |_path: &str| Ok(fake_doc(1024));
+        let moved = src.detach_tab_with(1, &mut opener).unwrap();
+        dst.attach_moved_tab_within(moved, 0, platform::MEM_LIMIT, &mut opener);
+        assert!(dst.doc.is_none());
+        assert_eq!(dst.accounted_bytes(), 0);
+        assert!(dst.error.as_deref().unwrap_or("").contains("50 MB"));
     }
 }
