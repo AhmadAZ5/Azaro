@@ -282,6 +282,11 @@ fn main() {
                             let _ = webview.evaluate_script(include_str!("../ui/selfcheck.js"));
                         }
                     }
+                    Some(Cmd::CheckUpdate) => {
+                        // no server to ask: an update is a newer exe put where this one was started from
+                        state.update_ready = state.update_ready || built(&exe).is_some_and(|now| Some(now) != started_as);
+                        let _ = webview.evaluate_script(&format!("zwake.checked({})", state.update_ready));
+                    }
                     Some(Cmd::Update) if updating.is_none() => {
                         if !state.busy() {
                             updating = Some(Instant::now());
@@ -332,6 +337,9 @@ fn main() {
                 return;
             }
             state.status_line = "The new version would not start".into();
+        }
+        if state.gates.len() > seen_gates {
+            platform::chime();
         }
         if state.gates.len() > seen_gates && hidden && quitting.is_none() {
             hidden = false;

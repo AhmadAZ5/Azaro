@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// One line about this version, on the start screen (CLAUDE.md rule 8)
-pub const NEWS: &str = "Fewer permission prompts: reading, builds, tests and room edits just run.";
+pub const NEWS: &str = "Side pages are pop ups now, Zwake has its own ping, and Settings can check for updates.";
 
 /// Longer than any real message, short enough that a broken page can't fill the memory
 const MAX_COMMAND: usize = 4_000_000;
@@ -48,6 +48,8 @@ pub enum Cmd {
     AllowJob(u64),
     Answer { id: u64, text: String },
     Update,
+    CheckUpdate,
+    Ping,
     CardShots(String),
     OpenDropPoint,
     Metrics,
@@ -86,6 +88,8 @@ impl Cmd {
             "allow_job" => Cmd::AllowJob(number("id")?),
             "answer" => Cmd::Answer { id: number("id")?, text: text("text")? },
             "update" => Cmd::Update,
+            "check_update" => Cmd::CheckUpdate,
+            "ping" => Cmd::Ping,
             "detach" => Cmd::Detach(text("name")?),
             "toggle" => Cmd::Toggle { list: list()?, i: index("i")?, text: text("text")? },
             "delete" => Cmd::Delete { list: list()?, i: index("i")?, text: text("text")? },
@@ -133,7 +137,8 @@ impl Cmd {
 /// Does what the page asked. Ready, Quit and Check belong to the window and do nothing here
 pub fn apply(s: &mut MainState, cmd: Cmd) {
     match cmd {
-        Cmd::Ready | Cmd::Quit | Cmd::Update | Cmd::Check(_) => {}
+        Cmd::Ready | Cmd::Quit | Cmd::Update | Cmd::CheckUpdate | Cmd::Check(_) => {}
+        Cmd::Ping => platform::chime(),
         Cmd::Send { text, .. } => {
             let mut text = text;
             if !s.attached.is_empty() {

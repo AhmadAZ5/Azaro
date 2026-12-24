@@ -5,8 +5,10 @@ use std::process::Stdio;
 pub fn chime() {
     #[cfg(windows)]
     unsafe {
-        use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC};
-        PlaySoundW(wide("Notification.Default").as_ptr(), std::ptr::null_mut(), SND_ALIAS | SND_ASYNC);
+        use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+        // built into the exe, so the sound outlives the call that starts it
+        static PING: &[u8] = include_bytes!("../ui/ping.wav");
+        PlaySoundW(PING.as_ptr().cast(), std::ptr::null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
     }
 }
 

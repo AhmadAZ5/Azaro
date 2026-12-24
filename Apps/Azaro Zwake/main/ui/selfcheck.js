@@ -52,6 +52,7 @@
     [...document.querySelectorAll('.theme')].find((b) => b.textContent.startsWith('Azaro')).click();
     await wait('theme', () => document.documentElement.style.getPropertyValue('--accent') === '#00F1E7');
 
+    seen.popped = !$('#scrim').hidden && $('main').inert;
     press('#panel', 'Replay intro');
     await wait('intro again', () => !$('#intro').hidden);
     $('#intro').click();

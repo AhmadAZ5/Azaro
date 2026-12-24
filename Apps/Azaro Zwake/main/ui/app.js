@@ -396,7 +396,7 @@ function adder(list, hint, fields, more) {
     text.focus();
   } }, text, ...inputs, el('button', { class: 'go' }, 'Add'));
 }
-const askZwake = (label, text) => el('button', { class: 'wide', onclick: () => { view('chat'); if (innerWidth <= 1080) panel(null); submit(text); } }, label);
+const askZwake = (label, text) => el('button', { class: 'wide', onclick: () => { view('chat'); submit(text); } }, label);
 
 const PANELS = {
   today: ['Today', (body) => {
@@ -473,18 +473,20 @@ const PANELS = {
     const again = el('button', { class: 'wide', onclick: () => tell('sync_calendar') });
     const link = el('form', { class: 'adder', onsubmit: (e) => { e.preventDefault(); tell('add_calendar', { url: e.target.url.value }); e.target.reset(); } },
       el('input', { name: 'url', placeholder: 'Paste a private .ics link', 'aria-label': 'Private calendar link', autocomplete: 'off' }), el('button', { class: 'go' }, 'Add'));
-    const keys = [['Enter', 'Send'], ['Shift+Enter', 'New line'], ['Esc', 'Close the panel, or stop the answer'], ['Ctrl+1', 'Chat'], ['Ctrl+2', 'Operations'], ['F1 to F4', 'Today, Tasks, Study, Projects'], ['Ctrl + and -', 'Bigger and smaller']];
+    const keys = [['Enter', 'Send'], ['Shift+Enter', 'New line'], ['Esc', 'Close the pop up, or stop the answer'], ['Ctrl+1', 'Chat'], ['Ctrl+2', 'Operations'], ['F1 to F4', 'Today, Tasks, Study, Projects'], ['Ctrl + and -', 'Bigger and smaller']];
     const auto = el('input', { type: 'checkbox', onchange: (e) => tell('auto_models', { on: e.target.checked }) });
     const rules = el('textarea', { rows: '14', spellcheck: 'false', 'aria-label': 'ZWAKE.md', oninput: () => { rules.dirty = true; } });
     const where = el('p', { class: 'say' });
     const save = el('button', { class: 'go', onclick: () => { tell('save_rules', { text: rules.value }); rules.dirty = false; toast('Rules saved'); } }, 'Save rules');
+    const found = el('p', { class: 'say', id: 'checked', role: 'status' });
     tell('rules');
     body.append(...section('Models', el('label', { class: 'check' }, auto, ' Zwake picks the model for each job')),
       ...section('Your rules for every Zwake (ZWAKE.md)', where, rules, save),
       ...section('Intro', el('button', { class: 'wide', onclick: () => { panel(null); $('intro').classList.remove('out', 'named', 'blade'); intro(); } }, 'Replay intro')),
       ...section('Colours', themes), ...section('Calendar', cals, link, again), ...section('Keys', el('dl', { class: 'facts' }, ...keys.flatMap(([k, what]) => [el('dt', null, k), el('dd', null, what)]))),
       ...section('Closing', el('p', { class: 'say' }, 'Closing the window lets running work finish. Open Zwake again to see it.'), el('button', { class: 'wide bad', onclick: () => tell('quit') }, 'Stop all work and quit')),
-      ...section(`Version ${S.about.version}`, el('p', { class: 'say' }, S.about.news)));
+      ...section('Ping', el('button', { class: 'wide', onclick: () => tell('ping') }, 'Play the ping')),
+      ...section(`Version ${S.about.version}`, el('p', { class: 'say' }, S.about.news), el('button', { class: 'wide', onclick: () => tell('check_update') }, 'Check for updates'), found));
     return () => {
       sync(themes, S.theme.choices.map((t) => ({ ...t, key: t.name, on: t.name === S.theme.name })), (t) => {
         const swatch = [t.bg, t.fg, t.accent].map((c) => { const b = el('b'); b.style.background = c; return b; });
@@ -547,11 +549,17 @@ function drawMonth(box) {
     el('div', { class: 'grid' }, ...['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map((d) => el('span', null, d)), ...cells));
   if (held) box.querySelector(`[data-f="${held}"]`)?.focus();
 }
+/** The page behind the pop up can't be clicked or tabbed into */
+function behind(on) {
+  $('scrim').hidden = !on;
+  for (const n of document.querySelectorAll('nav, main')) n.inert = on;
+}
 function panel(name, arg) {
   const back = open && open.from;
   if (!name || (open && open.name === name && open.arg === arg)) {
     open = null;
     $('panel').hidden = true;
+    behind(false);
     (back && back.isConnected && back.offsetParent ? back : say).focus();
   } else {
     const [title, build] = PANELS[name];
@@ -561,6 +569,7 @@ function panel(name, arg) {
     body.scrollTop = 0;
     $('panel-title').textContent = title;
     $('panel').hidden = false;
+    behind(true);
     open = { name, arg, from: open ? open.from : document.activeElement };
     open.update = build(body, arg);
     open.update();
@@ -569,6 +578,7 @@ function panel(name, arg) {
   marks();
 }
 $('panel-close').onclick = () => panel(null);
+$('scrim').onclick = () => panel(null);
 
 /* moving around */
 let shown = 'chat';
@@ -584,7 +594,7 @@ function view(name) {
   if (name === 'metrics') { tell('metrics'); showMetrics(); }
   $('usage').hidden = name !== 'usage';
   if (name === 'usage') { tell('usage'); tell('limits'); showUsage(); showLimits(); }
-  if (open && open.name === 'card' && name === 'chat') panel(null);
+  if (open) panel(null);
   if (name === 'chat') { sizeBox(); say.focus(); }
   marks();
 }
@@ -996,6 +1006,12 @@ window.zwake = {
   },
   took(n, parts) { for (const id of [...waiting.keys()]) if (id <= n) waiting.delete(id); this.receive(parts); showChat(); },
   notice: (text) => toast(text),
+  checked(ready) {
+    if (!ready) { const n = $('checked'); if (n) n.textContent = `You are on the latest, ${S.about.version}`; return; }
+    later = false;
+    view('chat');
+    showUpdate();
+  },
   dragging: (on) => { $('drop').hidden = !on; },
 };
 marks();
