@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// One line about this version, on the start screen (CLAUDE.md rule 8)
-pub const NEWS: &str = "Looking at git history and status, also in worktrees, no longer asks.";
+pub const NEWS: &str = "One click on Resume my work finds where you stopped.";
 
 /// Longer than any real message, short enough that a broken page can't fill the memory
 const MAX_COMMAND: usize = 4_000_000;
@@ -51,6 +51,13 @@ pub enum Cmd {
     CheckUpdate,
     Ping,
     CardShots(String),
+    /// typed on the PC for the phone
+    PhoneSay(String),
+    /// typed on the phone for the PC
+    PcSay(String),
+    PhoneLink(bool),
+    PhoneAim(bool),
+    PhoneOpen,
     OpenDropPoint,
     Metrics,
     ExportMetrics(String),
@@ -116,6 +123,11 @@ impl Cmd {
             "card_folder" => Cmd::CardFolder(text("id")?),
             "card_undo" => Cmd::CardUndo(text("id")?),
             "card_shots" => Cmd::CardShots(text("id")?),
+            "phone_say" => Cmd::PhoneSay(text("text")?),
+            "pc_say" => Cmd::PcSay(text("text")?),
+            "phone_link" => Cmd::PhoneLink(flag("on")?),
+            "phone_aim" => Cmd::PhoneAim(flag("on")?),
+            "phone_open" => Cmd::PhoneOpen,
             "open_droppoint" => Cmd::OpenDropPoint,
             "metrics" => Cmd::Metrics,
             "usage" => Cmd::Usage,
@@ -139,6 +151,11 @@ pub fn apply(s: &mut MainState, cmd: Cmd) {
     match cmd {
         Cmd::Ready | Cmd::Quit | Cmd::Update | Cmd::CheckUpdate | Cmd::Check(_) => {}
         Cmd::Ping => platform::chime(),
+        Cmd::PhoneSay(text) => s.phone.say(true, &text),
+        Cmd::PcSay(text) => s.phone.say(false, &text),
+        Cmd::PhoneLink(on) => s.phone.want = Some(on),
+        Cmd::PhoneAim(on) => s.phone.aim = on,
+        Cmd::PhoneOpen => platform::open_folder(std::path::Path::new(crate::link_phone::INBOX)),
         Cmd::Send { text, .. } => {
             let mut text = text;
             if !s.attached.is_empty() {
@@ -288,6 +305,7 @@ pub fn sections(s: &MainState) -> Vec<(&'static str, Value)> {
         ("update", serde_json::json!(s.update_ready.then(|| s.room_jobs.iter().map(|j| j.room_name.clone()).collect::<Vec<_>>()))),
         ("cards", cards(s, unix_now())),
         ("desk", desk(s)),
+        ("phone", s.phone.page()),
         ("timer", json!({"total": s.timer.total_secs, "left": s.timer.remaining, "running": s.timer.running})),
         ("files", json!({"all": s.files, "attached": s.attached})),
     ]

@@ -745,6 +745,16 @@ impl App {
         self.worktrees.get(&self.room_name(self.chat)).map(|w| w.name.as_str())
     }
 
+    /// Turns the phone bridge on as it was left. `forced` is --remote
+    pub fn remote_at_start(&mut self, forced: bool) {
+        let left = std::fs::read_to_string(self.store.data.join("remote.txt")).unwrap_or_default();
+        let sub = if forced { "lan" } else { left.trim() };
+        // one window serves the phone: a second one would take another port the phone never asks
+        if matches!(sub, "lan" | "on") && std::net::TcpStream::connect(("127.0.0.1", 7730)).is_err() {
+            self.remote_command(&[sub]);
+        }
+    }
+
     pub fn remote_port(&self) -> Option<u16> {
         self.web_bridge.as_ref().map(|b| b.port)
     }
@@ -827,6 +837,7 @@ impl App {
             ask,
             diff: self.last_diff.clone(),
             worktrees,
+            raw: None,
         });
     }
 
@@ -3173,10 +3184,16 @@ impl App {
                     return self.note(if lan { "remote bridge ready (lan)" } else { "remote bridge ready (local)" });
                 }
                 match web::Bridge::start(lan, self.tx.clone(), web::RemoteSnapshot::default()) {
-                    Ok(bridge) => {
+                    Ok(mut bridge) => {
+                        bridge.keep_token(self.store.data.join("remote-token.txt"));
+                        let inbox = if cfg!(windows) { PathBuf::from(r"D:\AZ\Zwake Inbox") } else { self.store.data.join("inbox") };
+                        bridge.folders(inbox, self.store.zwake.join("inbox"), self.store.data.with_file_name("Azaro Zwake.apk"));
                         let urls = bridge.urls();
                         self.web_bridge = Some(bridge);
                         self.sync_remote();
+                        // remembered, so the next Zwake you open is reachable without typing it again
+                        let saved = std::fs::write(self.store.data.join("remote.txt"), &sub);
+                        self.written(saved);
                         let banner = if lan {
                             "phone and browser bridge live over plain HTTP (use only on a trusted network or Tailscale, keep this link private):"
                         } else {
@@ -3188,6 +3205,7 @@ impl App {
                 }
             }
             "off" => {
+                let _ = std::fs::remove_file(self.store.data.join("remote.txt"));
                 if let Some(mut b) = self.web_bridge.take() {
                     b.stop();
                     self.note("remote bridge stopped");
@@ -3212,6 +3230,17 @@ impl App {
             }
             _ => self.note("use /remote on|lan|off|rotate|status"),
         }
+    }
+
+    /// /send <file>: offer a file to the paired phone
+    fn send_file(&mut self, wanted: &str) {
+        let path = self.folder.join(wanted.trim_matches('"'));
+        let Some(bridge) = &self.web_bridge else { return self.note("start the phone bridge first: /remote lan") };
+        if wanted.is_empty() || !path.is_file() {
+            return self.note("use /send <file>, that file was not found");
+        }
+        bridge.offer(path);
+        self.note("on the phone page now, tap it there to download");
     }
 
     fn skill(&mut self, word: &str, args: &[&str]) {
@@ -3283,6 +3312,7 @@ impl App {
             "/par" => self.par_command(&args),
             "/diff" => self.diff_command(&args),
             "/remote" => self.remote_command(&args),
+            "/send" => self.send_file(&rest),
             "/skilladd" | "/skilldel" => self.skill(word, &args),
             "/ungroup" => match self.groups.iter().position(|g| g.name.eq_ignore_ascii_case(&rest)) {
                 Some(g) if self.turn.is_none() => {
@@ -5402,8 +5432,14 @@ impl App {
         }
         if let Event::Remote(action) = event {
             match action {
+                web::RemoteAction::Cmd { reply, .. } => {
+                    let _ = reply.send(Err("that is for the Zwake tab".into()));
+                }
                 web::RemoteAction::Send { room, text, reply } => {
-                    if self.working() {
+                    // or the phone link could pull any file off the PC
+                    if text.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case("/send")) {
+                        let _ = reply.send(Err("/send works on the PC only".into()));
+                    } else if self.working() {
                         let _ = reply.send(Err("Zwake is busy while an AI is working".into()));
                     } else if room >= self.rooms.len() {
                         let _ = reply.send(Err("unknown room".into()));

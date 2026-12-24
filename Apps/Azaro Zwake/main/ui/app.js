@@ -119,6 +119,13 @@ $('log').addEventListener('scroll', () => { $('jump').hidden = atEnd(); }, { pas
 $('early').onclick = () => { $('old').hidden = !$('old').hidden; earlier(); };
 $('fresh').onclick = () => { $('old').hidden = true; tell('new_chat'); };
 $('jump').onclick = () => { toEnd(); $('say').focus(); };
+const RESUME = `Help me resume my work.
+1. Find where I stopped: read the newest entry of dropoff.md in my projects, plus today's plan, open tasks and due reminders. If a project is a git repo, check its branch and uncommitted changes.
+2. Pick the project I most likely want to continue (the most recent entry, unless something is due sooner).
+3. Tell me in short points: what was done, what is unfinished, and anything waiting for my go. Only say what you actually read, and say what you couldn't read.
+4. Offer three next steps, a, b and c, recommended first, each one line with the files it touches.
+Change nothing until I pick one.`;
+$('resume').onclick = () => { submit(RESUME); say.focus(); };
 
 const say = $('say');
 function sizeBox() { say.style.height = '0'; say.style.height = `${say.scrollHeight}px`; $('send').disabled = !say.value.trim() && !S.files.attached.length; }
@@ -467,6 +474,35 @@ const PANELS = {
     body.append(el('p', { class: 'say' }, 'Drop files anywhere on this window. Zwake keeps a copy here and can put it in the right project.'), all, el('button', { class: 'wide', onclick: () => tell('open_droppoint') }, 'Open the folder'));
     return () => fill(all, S.files.all.map((text) => ({ text, key: text })), (x) => el('div', { class: 'item' }, el('div', null, x.text)), 'Nothing here yet.');
   }],
+  phone: ['Phone', (body) => {
+    const state = el('p', { class: 'say', role: 'status' });
+    const flip = el('button', { class: 'go', onclick: () => tell('phone_link', { on: !(S.phone || {}).on }) });
+    const link = el('input', { readonly: 'readonly', 'aria-label': 'Pairing link' });
+    const copy = el('button', { class: 'quiet', onclick: () => navigator.clipboard.writeText(link.value).then(() => toast('Copied, keep it private')) }, 'Copy');
+    const pair = el('div', { class: 'adder' }, link, copy);
+    const talk = el('div');
+    const write = el('form', { class: 'adder', onsubmit: (e) => { e.preventDefault(); tell('phone_say', { text: e.target.text.value }); e.target.reset(); } },
+      el('input', { name: 'text', placeholder: 'Message your phone', 'aria-label': 'Message your phone', autocomplete: 'off' }), el('button', { class: 'go' }, 'Send'));
+    const got = el('div');
+    const sent = el('div');
+    body.append(state, el('div', { class: 'btns' }, flip), pair,
+      ...section('Messages', talk, write),
+      ...section('From your phone', got, el('button', { class: 'wide', onclick: () => tell('phone_open') }, 'Open the folder')),
+      ...section('To your phone', el('p', { class: 'say' }, 'Drop a file on this window while this page is open.'), sent));
+    const file = (x) => el('div', { class: 'item' }, el('div', null, x.text));
+    const names = (list) => (list || []).map((text) => ({ text, key: text }));
+    return () => {
+      const p = S.phone || {};
+      const last = p.seen ? `Last seen ${new Date(p.seen * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}.` : 'Not seen yet.';
+      state.textContent = !p.on ? 'The phone link is off.' : p.connected ? 'Phone connected.' : `Waiting for the phone. ${last}`;
+      flip.textContent = p.on ? 'Turn off' : 'Turn on';
+      pair.hidden = !p.link;
+      if (link.value !== p.link) link.value = p.link || '';
+      fill(talk, (p.msgs || []).map((m, i) => ({ ...m, key: `${i} ${m.pc} ${m.text}` })), (m) => el('div', { class: 'item' }, el('div', null, m.text, el('small', null, m.pc ? 'You' : 'Phone'))), 'Nothing yet.');
+      fill(got, names(p.got), file, 'Nothing yet.');
+      fill(sent, names(p.sent), file, 'Nothing yet.');
+    };
+  }],
   settings: ['Settings', (body) => {
     const themes = el('div');
     const cals = el('p', { class: 'say' });
@@ -575,6 +611,11 @@ function panel(name, arg) {
     open.update();
     if (open) $('panel-title').focus();
   }
+  const aimed = !!open && open.name === 'phone';
+  tell('phone_aim', { on: aimed });
+  $('drop').firstElementChild.textContent = aimed ? 'Let go to send it to your phone' : 'Let go to save it in DropPoint';
+  $('drop').lastElementChild.hidden = aimed;
+  if (aimed) { heard = fromPhone(); $('n-phone').textContent = ''; }
   marks();
 }
 $('panel-close').onclick = () => panel(null);
@@ -978,6 +1019,16 @@ function showLimits() {
 }
 show.limits = showLimits;
 show.update = showUpdate;
+const fromPhone = () => ((S.phone || {}).msgs || []).filter((m) => !m.pc).map((m) => m.text).join('\n');
+let heard = '';
+show.phone = () => {
+  const now_ = fromPhone();
+  if (now_ === heard) return;
+  heard = now_;
+  if (open && open.name === 'phone') return;
+  $('n-phone').textContent = '1';
+  toast(`Phone: ${now_.split('\n').pop().slice(0, 80)}`);
+};
 show.talk = () => showChat();
 show.rules = () => { if (open && open.name === 'settings') open.update(); };
 setInterval(() => { if (!$('usage').hidden && !document.hidden) tell('limits'); }, 300000);

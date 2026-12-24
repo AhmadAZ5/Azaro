@@ -6,6 +6,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -16,6 +17,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const MAX_BODY: usize = 64 * 1024;
 const MAX_HEADER: usize = 16 * 1024;
 const MAX_CLIENTS: usize = 16;
+const MAX_UPLOAD: u64 = 500 * 1024 * 1024;
+/// Whatever is dropped in this folder of the inbox shows on the phone
+const TO_PHONE: &str = "To phone";
 const READ_LIMIT: Duration = Duration::from_secs(5);
 // The exe's own icon, so the phone home screen matches the PC
 const ICON_PNG: &[u8] = include_bytes!("../docs/icon/azaro-zwake-256.png");
@@ -28,6 +32,8 @@ pub enum RemoteAction {
     RefreshDiff { room: usize, reply: Sender<Result<String, String>> },
     MergeWorktree { name: String, expected_fingerprint: String, reply: Sender<Result<String, String>> },
     DiscardWorktree { name: String, reply: Sender<Result<String, String>> },
+    /// a command from the Zwake tab, the window app decides what it allows
+    Cmd { raw: String, reply: Sender<Result<String, String>> },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -73,10 +79,15 @@ pub struct RemoteSnapshot {
     pub ask: Option<RemoteAsk>,
     pub diff: Option<DiffReport>,
     pub worktrees: Vec<String>,
+    /// the window app's own state, served as it is in place of the rest
+    pub raw: Option<Value>,
 }
 
 impl RemoteSnapshot {
     pub fn to_json(&self) -> Value {
+        if let Some(raw) = &self.raw {
+            return raw.clone();
+        }
         let rooms: Vec<Value> = self
             .rooms
             .iter()
@@ -129,7 +140,34 @@ impl RemoteSnapshot {
     }
 }
 
+/// Where files from the phone land, and which ones the PC offers it
+#[derive(Default)]
+pub struct Places {
+    pub inbox: PathBuf,
+    pub agent: PathBuf,
+    /// the phone app, its version number is in the .version file beside it
+    apk: PathBuf,
+    out: Vec<PathBuf>,
+    /// served in place of the Code page when set
+    page: String,
+    tailnet_only: bool,
+    /// when the phone last asked for news
+    seen: u64,
+}
+
+/// This PC, or a Tailscale address (100.64.0.0/10)
+fn tailnet(peer: std::net::IpAddr) -> bool {
+    peer.is_loopback() || matches!(peer, std::net::IpAddr::V4(ip) if ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]))
+}
+
+/// A page of the phone app: the shared head, style and script around its own body
+pub fn page(body: &str) -> String {
+    [PAGE_HEAD, body].concat()
+}
+
 pub struct Bridge {
+    places: Arc<Mutex<Places>>,
+    token_file: Option<PathBuf>,
     pub port: u16,
     pub lan: bool,
     token: Arc<Mutex<String>>,
@@ -170,7 +208,8 @@ fn detect_lan_ip() -> Option<String> {
 }
 
 fn detect_tailscale_ip() -> Option<String> {
-    let out = crate::link::new_hidden("tailscale").args(["ip", "-4"]).stdin(Stdio::null()).output().ok()?;
+    // the full path too: a program started before Tailscale was installed does not have it on PATH
+    let out = ["tailscale", r"C:\Program Files\Tailscale\tailscale.exe"].iter().find_map(|exe| crate::link::new_hidden(exe).args(["ip", "-4"]).stdin(Stdio::null()).output().ok())?;
     if !out.status.success() {
         return None;
     }
@@ -183,9 +222,13 @@ fn detect_tailscale_ip() -> Option<String> {
 
 impl Bridge {
     pub fn start(lan: bool, tx: Sender<Msg>, initial: RemoteSnapshot) -> Result<Self, String> {
+        Self::start_on(7730, lan, tx, initial)
+    }
+
+    pub fn start_on(first: u16, lan: bool, tx: Sender<Msg>, initial: RemoteSnapshot) -> Result<Self, String> {
         let host = if lan { "0.0.0.0" } else { "127.0.0.1" };
-        // Prefer stable ports 7730..7740 so phone bookmarks stay valid when available, else OS ephemeral port
-        let listener = (7730..=7740)
+        // Prefer stable ports so phone bookmarks stay valid when available, else OS ephemeral port
+        let listener = (first..=first + 10)
             .find_map(|p| TcpListener::bind((host, p)).ok())
             .or_else(|| TcpListener::bind((host, 0)).ok())
             .ok_or_else(|| "could not open local web port".to_string())?;
@@ -195,7 +238,9 @@ impl Bridge {
         let token = Arc::new(Mutex::new(generate_token()));
         let snapshot = Arc::new(Mutex::new(initial));
         let stop = Arc::new(AtomicBool::new(false));
+        let places = Arc::new(Mutex::new(Places::default()));
 
+        let t_places = Arc::clone(&places);
         let t_tok = Arc::clone(&token);
         let t_snap = Arc::clone(&snapshot);
         let t_stop = Arc::clone(&stop);
@@ -204,19 +249,23 @@ impl Bridge {
             let slots = Arc::new(());
             while !t_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((mut stream, _)) => {
+                    Ok((mut stream, peer)) => {
+                        if t_places.lock().is_ok_and(|p| p.tailnet_only) && !tailnet(peer.ip()) {
+                            continue;
+                        }
                         // Each live client holds one clone of `slots`, extra connections are dropped
                         if Arc::strong_count(&slots) > MAX_CLIENTS {
                             continue;
                         }
                         let slot = Arc::clone(&slots);
                         let (tok, snap, stop, tx) = (Arc::clone(&t_tok), Arc::clone(&t_snap), Arc::clone(&t_stop), tx.clone());
+                        let places = Arc::clone(&t_places);
                         // Browsers open spare silent connections, which must not stall the others
                         thread::spawn(move || {
                             let _slot = slot;
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-                            handle_client(&mut stream, &tok, &snap, &tx, &stop);
+                            handle_client(&mut stream, &tok, &snap, &tx, &stop, &places);
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -228,6 +277,8 @@ impl Bridge {
         });
 
         Ok(Self {
+            places,
+            token_file: None,
             port,
             lan,
             token,
@@ -243,8 +294,58 @@ impl Bridge {
         }
     }
 
+    /// The token is saved so a paired phone stays paired after Zwake restarts, /remote rotate drops it
+    pub fn keep_token(&mut self, file: PathBuf) {
+        match std::fs::read_to_string(&file) {
+            Ok(saved) if saved.trim().len() == 32 => {
+                if let Ok(mut guard) = self.token.lock() {
+                    *guard = saved.trim().to_string();
+                }
+            }
+            _ => {
+                let _ = std::fs::write(&file, self.token());
+            }
+        }
+        self.token_file = Some(file);
+    }
+
+    pub fn folders(&self, inbox: PathBuf, agent: PathBuf, apk: PathBuf) {
+        if let Ok(mut places) = self.places.lock() {
+            let _ = std::fs::create_dir_all(inbox.join(TO_PHONE));
+            places.inbox = inbox;
+            places.agent = agent;
+            places.apk = apk;
+        }
+    }
+
+    /// Checked here and not left to the firewall, which may hold older rules that let anyone in
+    pub fn tailnet_only(&self) {
+        if let Ok(mut places) = self.places.lock() {
+            places.tailnet_only = true;
+        }
+    }
+
+    pub fn seen(&self) -> u64 {
+        self.places.lock().map_or(0, |p| p.seen)
+    }
+
+    pub fn serve(&self, html: String) {
+        if let Ok(mut places) = self.places.lock() {
+            places.page = html;
+        }
+    }
+
+    pub fn offer(&self, file: PathBuf) {
+        if let Ok(mut places) = self.places.lock() {
+            places.out.push(file);
+        }
+    }
+
     pub fn rotate(&self) -> String {
         let fresh = generate_token();
+        if let Some(file) = &self.token_file {
+            let _ = std::fs::write(file, &fresh);
+        }
         if let Ok(mut guard) = self.token.lock() {
             *guard = fresh.clone();
         }
@@ -289,6 +390,7 @@ struct HttpRequest {
     query: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    length: usize,
 }
 
 enum Reject {
@@ -344,18 +446,19 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, Reject> {
             headers.push((k_low, val));
         }
     }
-    if content_len > MAX_BODY {
+    let upload = method == "POST" && path == "/api/upload";
+    if content_len as u64 > if upload { MAX_UPLOAD } else { MAX_BODY as u64 } {
         return Err(Reject::Bad);
     }
 
     let mut body = buf[header_end + 4..].to_vec();
-    while body.len() < content_len {
+    while !upload && body.len() < content_len {
         let n = read_some(stream, &mut tmp, deadline)?;
         body.extend_from_slice(&tmp[..n]);
     }
     body.truncate(content_len);
 
-    Ok(HttpRequest { method, path, query, headers, body })
+    Ok(HttpRequest { method, path, query, headers, body, length: content_len })
 }
 
 fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, extra_headers: &[String], body: &[u8]) {
@@ -372,8 +475,132 @@ fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, extr
     let _ = stream.write_all(body);
 }
 
-fn query_token(query: &str) -> Option<&str> {
-    query.split('&').find_map(|pair| pair.split_once('=').filter(|(k, _)| *k == "token").map(|(_, v)| v))
+fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query.split('&').find_map(|pair| pair.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v))
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'%').then(|| text.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
+        out.push(hex.unwrap_or(bytes[i]));
+        i += if hex.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The name comes from the network: it must stay one plain file inside the inbox
+fn clean_name(raw: &str) -> String {
+    let name: String = raw.chars().map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).take(120).collect();
+    let name = name.trim_matches(|c| c == '.' || c == ' ');
+    let stem = name.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.ends_with(|c: char| c.is_ascii_digit()));
+    match name {
+        "" => "file".into(),
+        _ if device => format!("_{name}"),
+        _ => name.into(),
+    }
+}
+
+/// Opens a new file, never over one that is there
+fn create_new(folder: &Path, name: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
+    std::fs::create_dir_all(folder)?;
+    let (stem, ext) = name.rsplit_once('.').map_or((name, String::new()), |(s, e)| (s, format!(".{e}")));
+    for n in 1..1000 {
+        let path = folder.join(if n == 1 { name.to_string() } else { format!("{stem} ({n}){ext}") });
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("too many files with that name"))
+}
+
+fn receive(stream: &mut TcpStream, req: &HttpRequest, file: &mut std::fs::File) -> std::io::Result<()> {
+    let start = &req.body[..req.body.len().min(req.length)];
+    file.write_all(start)?;
+    // a slow mobile upload is fine, only a silent one is dropped
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let want = (req.length - start.len()) as u64;
+    if std::io::copy(&mut stream.take(want), file)? != want {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
+}
+
+fn upload(stream: &mut TcpStream, req: &HttpRequest, places: &Mutex<Places>) {
+    let agent = query_value(&req.query, "to") == Some("agent");
+    let folder = places.lock().map(|p| if agent { p.agent.clone() } else { p.inbox.clone() }).unwrap_or_default();
+    if folder.as_os_str().is_empty() {
+        return json_err(stream, "503 Service Unavailable", "no inbox set");
+    }
+    let name = clean_name(&percent_decode(query_value(&req.query, "name").unwrap_or("")));
+    let saved = create_new(&folder, &name).and_then(|(path, mut file)| {
+        receive(stream, req, &mut file).inspect_err(|_| {
+            let _ = std::fs::remove_file(&path);
+        })?;
+        Ok(path)
+    });
+    match saved {
+        Ok(path) => {
+            let body = json!({"ok": true, "path": path.display().to_string()}).to_string();
+            write_response(stream, "200 OK", "application/json", &[], body.as_bytes());
+        }
+        Err(e) => json_err(stream, "500 Internal Server Error", &format!("could not save: {e}")),
+    }
+}
+
+/// The only files the phone can fetch: what /send offered and what sits in the To phone folder, newest first
+fn shared(places: &Mutex<Places>) -> Vec<PathBuf> {
+    let (mut files, folder) = match places.lock() {
+        Ok(p) => (p.out.iter().rev().cloned().collect::<Vec<_>>(), p.inbox.join(TO_PHONE)),
+        Err(_) => return Vec::new(),
+    };
+    let mut dropped: Vec<_> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        // a link in the folder is not followed
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()) && e.file_name() != "desktop.ini")
+        .map(|e| (e.metadata().and_then(|m| m.modified()).ok(), e.path()))
+        .collect();
+    dropped.sort_by(|a, b| b.0.cmp(&a.0));
+    files.extend(dropped.into_iter().map(|(_, path)| path));
+    files.truncate(60);
+    files
+}
+
+fn shown_name(file: &Path) -> String {
+    file.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+fn download(stream: &mut TcpStream, query: &str, places: &Mutex<Places>) {
+    let wanted = percent_decode(query_value(query, "name").unwrap_or(""));
+    send_file(stream, shared(places).into_iter().find(|f| shown_name(f) == wanted));
+}
+
+fn send_file(stream: &mut TcpStream, path: Option<PathBuf>) {
+    let opened = path.as_ref().and_then(|p| std::fs::File::open(p).ok());
+    let (Some(path), Some(mut file)) = (path, opened) else {
+        return write_response(stream, "404 Not Found", "text/plain; charset=utf-8", &[], b"not found");
+    };
+    let Ok(length) = file.metadata().map(|m| m.len()) else { return };
+    let name = clean_name(&path.file_name().unwrap_or_default().to_string_lossy());
+    let plain: String = name.chars().map(|c| if c.is_ascii() { c } else { '_' }).collect();
+    let encoded: String = name.bytes().map(|b| if b.is_ascii_alphanumeric() || b == b'.' { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    // Android only reads the name when nothing follows it, so the second form is kept for names that need it
+    let extra = if plain == name { String::new() } else { format!("; filename*=UTF-8''{encoded}") };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {length}\r\nContent-Disposition: attachment; filename=\"{plain}\"{extra}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    );
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    if stream.write_all(head.as_bytes()).is_ok() {
+        let _ = std::io::copy(&mut file, stream);
+    }
 }
 
 fn cookie_token(headers: &[(String, String)]) -> Option<&str> {
@@ -415,7 +642,7 @@ fn dispatch_action(
     }
 }
 
-fn handle_client(stream: &mut TcpStream, token: &Arc<Mutex<String>>, snapshot: &Arc<Mutex<RemoteSnapshot>>, tx: &Sender<Msg>, stop: &AtomicBool) {
+fn handle_client(stream: &mut TcpStream, token: &Arc<Mutex<String>>, snapshot: &Arc<Mutex<RemoteSnapshot>>, tx: &Sender<Msg>, stop: &AtomicBool, places: &Mutex<Places>) {
     let req = match read_request(stream) {
         Ok(req) => req,
         Err(Reject::Gone) => return,
@@ -433,7 +660,7 @@ fn handle_client(stream: &mut TcpStream, token: &Arc<Mutex<String>>, snapshot: &
     }
 
     let expected = token.lock().map(|g| g.clone()).unwrap_or_default();
-    let supplied_query = query_token(&req.query);
+    let supplied_query = query_value(&req.query, "token");
     let supplied = supplied_query
         .or_else(|| bearer_token(&req.headers))
         .or_else(|| cookie_token(&req.headers));
@@ -453,11 +680,37 @@ fn handle_client(stream: &mut TcpStream, token: &Arc<Mutex<String>>, snapshot: &
     }
 
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/") => write_response(stream, "200 OK", "text/html; charset=utf-8", &[], PAGE_HTML.as_bytes()),
+        ("GET", "/") => {
+            let own = places.lock().map(|p| p.page.clone()).unwrap_or_default();
+            let html = if own.is_empty() { PAGE_HTML } else { &own };
+            write_response(stream, "200 OK", "text/html; charset=utf-8", &[], html.as_bytes());
+        }
+        ("POST", "/api/cmd") => {
+            if !snapshot.lock().is_ok_and(|s| s.raw.is_some()) {
+                return json_err(stream, "404 Not Found", "not this app");
+            }
+            let raw = String::from_utf8_lossy(&req.body).into_owned();
+            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+            dispatch_action(stream, tx, RemoteAction::Cmd { raw, reply: reply_tx }, reply_rx);
+        }
         ("GET", "/api/state") => {
-            let body = snapshot.lock().map(|s| s.to_json().to_string()).unwrap_or_else(|_| "{}".into());
+            if let Ok(mut p) = places.lock() {
+                p.seen = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            }
+            let mut state = snapshot.lock().map(|s| s.to_json()).unwrap_or_else(|_| json!({}));
+            state["files"] = json!(shared(places).iter().map(|f| shown_name(f)).collect::<Vec<_>>());
+            let body = state.to_string();
             write_response(stream, "200 OK", "application/json; charset=utf-8", &[], body.as_bytes());
         }
+        ("GET", "/api/app") => {
+            let apk = places.lock().map(|p| p.apk.clone()).unwrap_or_default();
+            let version = std::fs::read_to_string(apk.with_extension("version")).ok().and_then(|v| v.trim().parse::<u64>().ok());
+            let body = json!({"version": version.unwrap_or(0)}).to_string();
+            write_response(stream, "200 OK", "application/json", &[], body.as_bytes());
+        }
+        ("GET", "/app.apk") => send_file(stream, places.lock().ok().map(|p| p.apk.clone())),
+        ("POST", "/api/upload") => upload(stream, &req, places),
+        ("GET", "/api/file") => download(stream, &req.query, places),
         ("POST", "/api/send") => {
             let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
                 return json_err(stream, "400 Bad Request", "invalid request body");
@@ -579,217 +832,13 @@ const UNAUTH_HTML: &str = concat!(
     r##"<style>body{background:#0c0c0e;color:#ebebeb;font-family:ui-monospace,Consolas,monospace;display:flex;align-items:center;justify-content:center;min-height:100dvh;margin:0}form{box-sizing:border-box;background:#15151a;border:1px solid #2b2b34;border-radius:10px;padding:20px;max-width:340px;width:92%;font-size:14px;line-height:1.5}img{width:56px;height:56px;image-rendering:pixelated}h2{margin:8px 0;color:#fff601;font-size:18px}input,button{width:100%;box-sizing:border-box;min-height:44px;border-radius:6px;font:inherit;font-size:16px}input{padding:10px;border:1px solid #2b2b34;background:#0c0c0e;color:#fff;margin:12px 0}button{border:0;background:#fff601;color:#000;font-weight:700}</style></head><body><form method="GET" action="/" onsubmit="pair(event)"><img src="/icon.png" alt="Azaro Zwake logo"><h2>AZARO ZWAKE</h2><div>This phone is not paired. Open the new link from Zwake, or paste it here.</div><input name="token" id="link" placeholder="Paste the link" autocomplete="off" required><button type="submit">Connect</button></form><script>function pair(e){e.preventDefault();const v=document.getElementById('link').value.trim();const m=v.match(/token=([0-9a-f]+)/i);location.href='/?token='+encodeURIComponent(m?m[1]:v)}</script></body></html>"##
 );
 
-const PAGE_HTML: &str = concat!(
-    "<!doctype html>\n<html>\n<head>\n",
-    app_head!(),
-    r##"<style>
-  :root{--bg:#0c0c0e;--panel:#15151a;--bar:#101014;--border:#2b2b34;--yellow:#fff601;--aqua:#00f1e7;--green:#3dff7a;--red:#ff4d5e;--text:#ebebeb;--muted:#888}
-  *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--text);font-family:ui-monospace,SFMono-Regular,Consolas,monospace;display:flex;flex-direction:column;height:100dvh;overflow:hidden;overflow-wrap:anywhere}
-  button{min-height:44px;min-width:44px;border-radius:6px;padding:8px 14px;font:inherit;font-size:14px;cursor:pointer}
-  button:disabled{opacity:.45;cursor:not-allowed}
-  header{padding:8px 12px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:8px;background:var(--bar)}
-  header img{width:32px;height:32px;image-rendering:pixelated}
-  .brand{background:var(--yellow);color:#000;font-weight:700;padding:2px 8px;border-radius:4px;font-size:12px;white-space:nowrap}
-  .proj{flex:1;min-width:0;color:var(--aqua);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .tabs{display:flex;flex-shrink:0;gap:6px;overflow-x:auto;padding:8px 12px;border-bottom:1px solid var(--border)}
-  .tab{flex-shrink:0;border:1px solid var(--border);background:var(--panel);color:var(--text);white-space:nowrap}
-  .tab.active{border-color:var(--yellow);color:var(--yellow)}
-  .tab.needs{border-color:var(--red);color:var(--red)}
-  .team{display:flex;flex-shrink:0;gap:6px;overflow-x:auto;padding:6px 12px;border-bottom:1px solid var(--border);font-size:11px;color:var(--muted);white-space:nowrap}
-  .chip{padding:2px 7px;border-radius:99px;border:1px solid var(--border)}
-  .chip.work{border-color:var(--aqua);color:var(--aqua)}
-  .ask{margin:8px 12px 0;padding:10px;border:1px solid var(--red);border-radius:8px;background:#211216}
-  .ask h4{margin:0 0 6px;color:var(--red);font-size:13px}
-  .ask pre{margin:0 0 8px;white-space:pre-wrap;font-size:12px;max-height:22dvh;overflow:auto;color:#ddd}
-  .btns{display:flex;flex-wrap:wrap;gap:8px}
-  button.ok,button.no{border:0;color:#000;font-weight:700;flex:1}
-  button.ok{background:var(--green)}
-  button.no{background:var(--red)}
-  button.sec{background:var(--panel);color:var(--aqua);border:1px solid var(--border)}
-  main{flex:1;min-height:0;overflow:auto;padding:10px 12px;display:flex;flex-direction:column;gap:8px}
-  .msg{padding:8px 10px;border-radius:8px;background:var(--panel);border:1px solid var(--border);font-size:13px;line-height:1.4;white-space:pre-wrap}
-  .msg.ai{border-left:3px solid var(--aqua)}
-  .msg .who{font-weight:700;color:var(--yellow);font-size:11px;margin-bottom:3px}
-  .diff-line.add{color:var(--green)}.diff-line.del{color:var(--red)}.diff-line.hdr{color:var(--aqua)}
-  .notice{margin:8px 12px 0;padding:8px 10px;border-radius:6px;font-size:12px;border:1px solid var(--aqua);background:#101c1c;color:var(--aqua);display:none}
-  .notice.err{border-color:var(--red);background:#211216;color:var(--red)}
-  .confirm{margin-top:8px;padding:8px;border:1px solid var(--yellow);border-radius:6px;background:#19180d;font-size:12px}
-  form.bar{display:flex;gap:8px;padding:10px 12px;border-top:1px solid var(--border);background:var(--bar)}
-  input.msgbox{flex:1;min-width:0;min-height:44px;padding:10px;border-radius:6px;border:1px solid var(--border);background:var(--panel);color:var(--text);font-family:inherit;font-size:16px}
-  button.send{background:var(--yellow);color:#000;border:0;font-weight:700}
-</style>
-</head>
-<body>
-<header>
-  <img src="/icon.png" alt="">
-  <span class="brand">AZARO ZWAKE</span>
-  <span class="proj" id="proj">connecting...</span>
-  <button class="sec" onclick="toggleView()" id="viewbtn">Diff</button>
-</header>
-<div class="team" id="team"></div>
-<div class="tabs" id="tabs"></div>
-<div class="notice" id="notice"></div>
-<div id="askbox"></div>
-<main id="feed"></main>
-<form class="bar" onsubmit="sendMsg(event)">
-  <input class="msgbox" id="inp" placeholder="Message Zwake or type go..." autocomplete="off">
-  <button class="send" id="sendbtn" type="submit">Send</button>
-</form>
-<script>
-let state = null, room = 0, view = 'chat', pendingConfirm = null, shown = '';
-// Redraw only what changed, so a refresh never moves what is being read
-function paint(el, html){
-  if(el._html === html) return false;
-  const x = el.scrollLeft;
-  el.innerHTML = el._html = html;
-  el.scrollLeft = x;
-  return true;
+macro_rules! page_head {
+    () => {
+        concat!("<!doctype html>\n<html>\n<head>\n", app_head!(), "<style>\n", include_str!("web/style.css"), "</style>\n<script>\n", include_str!("web/common.js"), "</script>\n")
+    };
 }
-function paintFeed(html){
-  const feed = document.getElementById('feed');
-  const key = view + ':' + room;
-  const fresh = shown !== key;
-  const top = feed.scrollTop, edge = feed.getBoundingClientRect().top;
-  const atBottom = feed.scrollHeight - top - feed.clientHeight < 60;
-  // Old chat lines drop off the top, so hold on to the message being read, not the pixel offset
-  const seen = [...feed.children].find(c => c.getBoundingClientRect().bottom > edge);
-  const mark = seen && seen.outerHTML, off = seen && seen.getBoundingClientRect().top - edge;
-  if(!paint(feed, html) && !fresh) return;
-  shown = key;
-  if(view === 'chat' && (fresh || atBottom)){feed.scrollTop = feed.scrollHeight;return}
-  if(fresh){feed.scrollTop = 0;return}
-  feed.scrollTop = top;
-  const same = view === 'chat' && [...feed.children].find(c => c.outerHTML === mark);
-  if(same) feed.scrollTop += same.getBoundingClientRect().top - edge - off;
-}
-function esc(s){return String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}
-function showNotice(msg, isErr){
-  const n = document.getElementById('notice');
-  if(!msg){n.style.display='none';n.textContent='';return}
-  n.className = 'notice' + (isErr ? ' err' : '');
-  n.textContent = msg;
-  n.style.display = 'block';
-}
-async function postJson(url, payload){
-  const r = await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
-  if(r.status===401){location.reload();return {ok:false,error:'unauthorized'}}
-  let data = {};
-  try{data = await r.json()}catch(_){}
-  if(!r.ok || !data.ok){
-    showNotice(data.error || ('Request failed (' + r.status + ')'), true);
-    return {ok:false, data};
-  }
-  if(data.message && data.message !== 'sent' && data.message !== 'refreshed'){showNotice(data.message, false)}
-  return {ok:true, data};
-}
-async function selectRoom(i){
-  room = i;
-  pendingConfirm = null;
-  if(view === 'diff'){
-    await postJson('/api/diff',{action:'refresh',room});
-    await poll();
-    return;
-  }
-  render();
-}
-async function toggleView(){
-  view = view === 'chat' ? 'diff' : 'chat';
-  pendingConfirm = null;
-  document.getElementById('viewbtn').textContent = view === 'chat' ? 'Diff' : 'Chat';
-  if(view === 'diff'){
-    await postJson('/api/diff',{action:'refresh',room});
-    await poll();
-    return;
-  }
-  render();
-}
-async function poll(){
-  try{
-    const r = await fetch('/api/state');
-    if(r.status===401){location.reload();return}
-    state = await r.json();
-    if(room >= state.rooms.length) room = 0;
-    render();
-  }catch(_){document.getElementById('proj').textContent = 'cannot reach Zwake'}
-}
-function render(){
-  if(!state)return;
-  document.getElementById('proj').textContent = state.project + (state.busy ? ' (busy: AI working)' : '');
-  document.getElementById('inp').placeholder = state.busy ? 'Busy, only /commands go through' : 'Message, /command or go...';
-  paint(document.getElementById('team'), state.team.map(m =>
-    `<span class="chip ${m.working?'work':''}">${m.promoted?'♛ ':''}${esc(m.name)} (${esc(m.model)})${m.working?' working':m.alive?'':' asleep'}</span>`
-  ).join(''));
-  paint(document.getElementById('tabs'), state.rooms.map((r,i) =>
-    `<button class="tab ${i===room?'active':''} ${r.needs_you?'needs':''}" onclick="selectRoom(${i})">${esc(r.name)}${r.worktree?' [wt]':''}${r.unread?' *':''}</button>`
-  ).join(''));
-  paint(document.getElementById('askbox'), state.ask ? `<div class="ask"><h4>NEED ENG.AWNI: ${esc(state.ask.who)} wants ${esc(state.ask.name)}</h4><pre>${esc((state.ask.details||[]).join('\n'))}</pre><div class="btns"><button class="ok" onclick="answerAsk(${Number(state.ask.id)},true)">Allow</button><button class="no" onclick="answerAsk(${Number(state.ask.id)},false)">Deny</button></div></div>` : '');
-  if(view === 'diff'){
-    const d = state.diff;
-    if(!d){paint(document.getElementById('feed'), '<div class="msg">Loading diff...</div>');return}
-    const wt = (state.rooms[room]||{}).worktree;
-    let wtBtns = '';
-    if(wt){
-      if(pendingConfirm && pendingConfirm.name === wt){
-        const prompt = pendingConfirm.action === 'merge'
-          ? `Merge worktree ${wt} into main?`
-          : `Delete isolated worktree ${wt} and unmerged edits?`;
-        const cls = pendingConfirm.action === 'merge' ? 'ok' : 'no';
-        const lbl = pendingConfirm.action === 'merge' ? 'Confirm Merge' : 'Confirm Discard';
-        wtBtns = `<div class="confirm"><div>${esc(prompt)}</div><div class="btns" style="margin-top:8px"><button class="${cls}" onclick="runWtAct()" ${state.busy?'disabled':''}>${lbl}</button><button class="sec" onclick="pendingConfirm=null;render()">Cancel</button></div></div>`;
-      } else {
-        const fp = esc(d.fingerprint || '');
-        wtBtns = `<div class="btns" style="margin-top:8px"><button class="ok" onclick="askWtConfirm('merge','${esc(wt)}','${fp}')" ${state.busy?'disabled':''}>Approve &amp; Merge ${esc(wt)}</button><button class="no" onclick="askWtConfirm('discard','${esc(wt)}','')" ${state.busy?'disabled':''}>Discard</button></div>`;
-      }
-    }
-    const files = (d.files||[]).map(f=>`<div>${esc(f.status)} ${esc(f.path)} (+${f.added}/-${f.removed})</div>`).join('');
-    const patch = (d.patch||[]).map(l=>{
-      const cls = l.startsWith('+')?'add':l.startsWith('-')?'del':l.startsWith('@@')?'hdr':'';
-      return `<div class="diff-line ${cls}">${esc(l)}</div>`;
-    }).join('');
-    paintFeed(`<div class="msg"><div class="who">${esc(d.summary)}</div>${files}${wtBtns}</div><div class="msg">${patch||'Clean working tree'}</div>`);
-    return;
-  }
-  const r = state.rooms[room] || {lines:[]};
-  paintFeed(r.lines.map(l => `<div class="msg ${l.is_ai?'ai':''}"><div class="who">${esc(l.label)}</div>${esc(l.text)}</div>`).join(''));
-}
-async function sendMsg(e){
-  e.preventDefault();
-  const inp = document.getElementById('inp');
-  const text = inp.value.trim();
-  if(!text)return;
-  if(state && state.busy && !text.startsWith('/')){showNotice('Busy: wait until the active AI finishes', true);return}
-  const res = await postJson('/api/send',{room,text});
-  if(res.ok){inp.value = '';showNotice('', false)}
-  await poll();
-}
-async function answerAsk(id,allow){
-  const res = await postJson('/api/ask',{id,allow});
-  if(res.ok) showNotice('', false);
-  await poll();
-}
-function askWtConfirm(action,name,fingerprint){
-  pendingConfirm = {action,name,fingerprint};
-  render();
-}
-async function runWtAct(){
-  if(!pendingConfirm)return;
-  const body = pendingConfirm.action === 'merge'
-    ? {action:'merge',name:pendingConfirm.name,confirm:true,fingerprint:pendingConfirm.fingerprint}
-    : {action:'discard',name:pendingConfirm.name,confirm:true};
-  pendingConfirm = null;
-  const res = await postJson('/api/diff', body);
-  if(!res.ok){
-    await postJson('/api/diff',{action:'refresh',room});
-  }
-  await poll();
-}
-poll();
-setInterval(poll, 1200);
-</script>
-</body>
-</html>"##
-);
+const PAGE_HEAD: &str = page_head!();
+const PAGE_HTML: &str = concat!(page_head!(), include_str!("web/page.html"));
 
 #[cfg(test)]
 mod tests {
@@ -1008,7 +1057,67 @@ mod tests {
     }
 
     #[test]
+    fn files_go_both_ways_and_stay_inside_the_inbox() {
+        let root = std::env::temp_dir().join(format!("zwake-files-{}", generate_token()));
+        let (tx, _rx) = channel();
+        let mut bridge = Bridge::start(false, tx, RemoteSnapshot::default()).unwrap();
+        bridge.keep_token(std::env::temp_dir().join(format!("zwake-tok-{}", generate_token())));
+        bridge.folders(root.join("pc"), root.join("agent"), root.join("app.apk"));
+        let tok = bridge.token();
+
+        let denied = post_json(bridge.port, "wrong", "/api/upload?name=a.txt", "no");
+        assert!(denied.starts_with("HTTP/1.1 401") && !root.join("pc").join("a.txt").exists());
+        for _ in 0..2 {
+            assert!(post_json(bridge.port, &tok, "/api/upload?to=pc&name=..%2F..%5Ca%20b.txt", "hello").starts_with("HTTP/1.1 200"));
+        }
+        let names: Vec<_> = std::fs::read_dir(root.join("pc")).unwrap().map(|e| e.unwrap()).filter(|e| e.path().is_file()).map(|e| e.file_name()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert_eq!(std::fs::read_to_string(root.join("pc").join("_.._a b.txt")).unwrap(), "hello");
+        assert_eq!(clean_name("NUL.txt"), "_NUL.txt");
+        assert_eq!(clean_name(".."), "file");
+
+        std::fs::write(root.join("app.apk"), "APK").unwrap();
+        std::fs::write(root.join("app.version"), "600\r\n").unwrap();
+        let get = |path: &str| http_roundtrip(bridge.port, &format!("GET {path} HTTP/1.1\r\nAuthorization: Bearer {tok}\r\n\r\n"));
+        assert!(get("/api/app").ends_with(r#"{"version":600}"#));
+        assert!(get("/app.apk").ends_with("APK"));
+        assert!(http_roundtrip(bridge.port, "GET /app.apk HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 401"));
+
+        bridge.offer(root.join("pc").join("_.._a b.txt"));
+        let got = http_roundtrip(bridge.port, &format!("GET /api/file?name=_.._a%20b.txt HTTP/1.1\r\nAuthorization: Bearer {tok}\r\n\r\n"));
+        assert!(got.starts_with("HTTP/1.1 200") && got.ends_with("hello"), "{got}");
+        assert!(got.contains("filename=\"_.._a b.txt\"\r\n"), "{got}");
+        let missing = http_roundtrip(bridge.port, &format!("GET /api/file?name=..%2Fapp.apk HTTP/1.1\r\nAuthorization: Bearer {tok}\r\n\r\n"));
+        assert!(missing.starts_with("HTTP/1.1 404"));
+        std::fs::write(root.join("pc").join(TO_PHONE).join("cat.jpg"), "meow").unwrap();
+        assert!(get("/api/state").contains("cat.jpg"));
+        assert!(get("/api/file?name=cat.jpg").ends_with("meow"));
+        bridge.stop();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_saved_token_survives_a_restart_and_rotate_replaces_it() {
+        let file = std::env::temp_dir().join(format!("zwake-tok-{}", generate_token()));
+        let start = || {
+            let (tx, _rx) = channel();
+            let mut bridge = Bridge::start(false, tx, RemoteSnapshot::default()).unwrap();
+            bridge.keep_token(file.clone());
+            bridge
+        };
+        let first = start().token();
+        let again = start();
+        assert_eq!(again.token(), first);
+        let fresh = again.rotate();
+        assert_eq!(start().token(), fresh);
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
     fn constant_time_compare_checks_length_and_bytes() {
+        for (ip, ours) in [("127.0.0.1", true), ("100.101.102.103", true), ("192.168.1.100", false), ("100.128.0.1", false), ("8.8.8.8", false)] {
+            assert_eq!(tailnet(ip.parse().unwrap()), ours, "{ip}");
+        }
         assert!(eq_const_time(b"abc123", b"abc123"));
         assert!(!eq_const_time(b"abc123", b"abc124"));
         assert!(!eq_const_time(b"abc123", b"abc12"));

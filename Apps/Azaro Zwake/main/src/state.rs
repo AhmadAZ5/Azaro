@@ -311,6 +311,7 @@ pub struct MainState {
     pub theme_name: String,
     /// The desk before the last removal, for undo. Any later change drops it
     pub undo: Option<Desk>,
+    pub phone: crate::link_phone::PhoneState,
     /// Dropped files that go with the next message
     pub attached: Vec<String>,
     pub(crate) wake_cb: Arc<dyn Fn() + Send + Sync>,
@@ -403,6 +404,7 @@ impl MainState {
             theme_name,
             undo: None,
             attached: Vec::new(),
+            phone: Default::default(),
             wake_cb,
             stats: serde_json::Value::Null,
             usage: serde_json::Value::Null,
@@ -786,6 +788,12 @@ impl MainState {
             return;
         }
         self.send_to_desk(&text);
+    }
+
+    /// Words from the phone only ever talk: no slash commands, and no shortcuts that open things
+    pub fn send_from_phone(&mut self, text: &str) {
+        self.pending_runs.clear();
+        self.send_to_desk(text.trim());
     }
 
     /// The room a message from a room's own chat names, `About <room>: ...`

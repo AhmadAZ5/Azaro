@@ -189,7 +189,8 @@ fn relaunch_in_azaro_terminal(args: &[String]) -> bool {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let remote = args.iter().any(|a| a == "--remote");
     // a double click makes Windows open a cmd window for us, so move into Azaro Terminal and let it close
     #[cfg(windows)]
     {
@@ -198,6 +199,7 @@ fn main() {
             return;
         }
     }
+    args.retain(|a| a != "--remote");
     // one job with a Foreman and no screen, Zwake Main reads its status file
     if args.first().is_some_and(|a| a == "foreman") {
         let done = store::data_folder().map_err(|e| e.to_string()).and_then(|data| azaro_zwake::job::command(&args[1..], &data));
@@ -231,7 +233,7 @@ fn main() {
             }
         }
         _ => {
-            eprintln!("use: zwake [main | --folder <path>]");
+            eprintln!("use: zwake [main | --folder <path>] [--remote]");
             std::process::exit(2);
         }
     }
@@ -269,6 +271,7 @@ fn main() {
     if main_mode {
         app.enter_main();
     }
+    app.remote_at_start(remote);
     let mut terminal = ratatui::init();
     // not on Windows: there the markers would arrive as typed junk
     #[cfg(unix)]

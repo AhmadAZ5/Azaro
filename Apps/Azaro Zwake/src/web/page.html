@@ -1,0 +1,134 @@
+</head>
+<body>
+<nav></nav>
+<header><img src="/icon.png" alt=""><div id="proj">connecting...</div><div id="status">...</div></header>
+<div id="faces"></div>
+<div id="feed"></div>
+<div id="notice"></div>
+<footer>
+  <div id="picked"><span id="pickname"></span><button type="button" onclick="unpick()" aria-label="Remove file">x</button></div>
+  <form onsubmit="sendMsg(event)"><input id="inp" placeholder="Say something" autocomplete="off"><button id="send" class="yellow" aria-label="Send"></button></form>
+  <div id="bar"></div>
+</footer>
+<input type="file" id="photo" accept="image/*" hidden onchange="pick(this)">
+<input type="file" id="file" hidden onchange="pick(this)">
+<div class="sheet" id="sheet" onclick="if(event.target===this)closeSheet()"><div id="inside"></div></div>
+<div class="sheet" id="ask"></div>
+<script>
+let state = null, room = 0, sheet = '', confirming = '';
+const opened = new Set();
+tabs('Code');
+// every button under the box is one line here
+const BUTTONS = [
+  ['go','GO',()=>say('go')],
+  ['photo','Photo',()=>$('photo').click()],
+  ['file','File',()=>$('file').click()],
+  ['inbox','From PC',()=>openSheet('inbox')],
+  ['changes','Changes',()=>openSheet('changes')],
+  ['more','More',()=>openSheet('more')]
+];
+const MORE = [['Limits','/limits'],['Health check','/doctor'],['New chat','/new'],['Shrink memory','/compact']];
+$('send').innerHTML = icon('send');
+$('bar').innerHTML = BUTTONS.map((b,i)=>`<button type="button" data-b="${i}" class="${b[0]==='go'?'yellow':''}">${icon(b[0])}<span>${b[1]}</span></button>`).join('');
+$('bar').onclick = e => {const b = e.target.closest('[data-b]'); if(b) BUTTONS[b.dataset.b][2]()};
+async function say(text){
+  const ok = await post('/api/send',{room,text});
+  await poll();
+  return ok;
+}
+async function sendMsg(e){
+  e.preventDefault();
+  const inp = $('inp');
+  let text = inp.value.trim();
+  if(chosen){
+    const path = await upload(text?'agent':'pc');
+    if(!path) return;
+    if(!text){showNotice('Saved on the PC');return}
+    // kept in the box, so a refused send can be retried without uploading again
+    text = inp.value = text + ' (file from my phone: ' + path + ')';
+  }
+  if(!text) return;
+  if(await say(text)) inp.value = '';
+}
+async function poll(){
+  try{
+    const r = await fetch('/api/state');
+    if(r.status===401){location.reload();return}
+    state = await r.json();
+    if(room >= state.rooms.length) room = 0;
+    render();
+  }catch(_){$('proj').textContent = 'cannot reach Zwake';$('status').className='needs';$('status').textContent='offline'}
+}
+function colour(name){let h=0;for(const c of name)h=(h*31+c.charCodeAt(0))%360;return `hsl(${h} 90% 65%)`}
+function selectRoom(i){room = i;render()}
+function bubble(l){
+  const sys = l.label === '·', me = !sys && !l.is_ai;
+  let text = esc(l.text);
+  if(l.text.length > 320 || l.text.split('\n').length > 7){
+    const key = l.label + l.text.slice(0,80);
+    text = `<details data-k="${esc(key)}" ${opened.has(key)?'open':''}><summary>${esc(l.text.slice(0,90).split('\n')[0])}... more</summary>${text}</details>`;
+  }
+  return `<div class="msg ${sys?'sys':me?'me':''}">${l.is_ai?`<b>${esc(l.label)}</b>`:''}${text}</div>`;
+}
+$('feed').addEventListener('toggle', e => {const k = e.target.dataset.k; if(k) e.target.open ? opened.add(k) : opened.delete(k)}, true);
+function render(){
+  if(!state) return;
+  $('proj').textContent = state.project;
+  const status = state.ask ? 'needs' : state.busy ? 'working' : 'ready';
+  $('status').className = status;
+  $('status').textContent = status === 'needs' ? 'needs you' : status;
+  paint($('faces'), state.rooms.map((r,i)=>{
+    const busy = i === 0 ? state.busy : state.team.some(m=>m.name===r.name && m.working);
+    const name = i === 0 ? 'All' : r.name.replace(/^group /,'');
+    return `<button class="face ${i===room?'on':''} ${r.needs_you?'needs':''} ${busy?'work':''} ${r.unread&&i!==room?'unread':''}" onclick="selectRoom(${i})"><i style="background:${i===0?'var(--yellow)':colour(name)}">${esc(name.charAt(0).toUpperCase())}</i><span>${esc(name)}</span></button>`;
+  }).join(''));
+  const feed = $('feed');
+  const atBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 60;
+  const top = feed.scrollTop, fresh = feed._room !== room;
+  const lines = (state.rooms[room]||{lines:[]}).lines;
+  if(paint(feed, lines.length ? lines.map(bubble).join('') : '<div class="empty"><img src="/icon.png" alt="">Say something or press GO</div>') || fresh){
+    feed.scrollTop = fresh || atBottom ? feed.scrollHeight : top;
+    feed._room = room;
+  }
+  const a = state.ask;
+  $('ask').style.display = a ? 'flex' : 'none';
+  paint($('ask'), a ? `<div><h3>${esc(a.who)} wants ${esc(a.name)}</h3><pre>${esc((a.details||[]).join('\n'))}</pre><div class="two"><button class="ok" onclick="answer(${Number(a.id)},true)">Allow</button><button class="no" onclick="answer(${Number(a.id)},false)">Deny</button></div></div>` : '');
+  if(sheet) paintSheet();
+}
+async function answer(id, allow){await post('/api/ask',{id,allow});await poll()}
+async function openSheet(which){
+  sheet = which; confirming = '';
+  $('sheet').style.display = 'flex';
+  if(which === 'changes'){paint($('inside'),'<h3>Changes</h3>Looking...');await post('/api/diff',{action:'refresh',room});await poll()}
+  paintSheet();
+}
+function closeSheet(){sheet = '';$('sheet').style.display = 'none'}
+async function runMore(i){closeSheet();await say(MORE[i][1])}
+function confirmWt(action){confirming = action;paintSheet()}
+async function runWt(){
+  const wt = state.rooms[room].worktree;
+  const body = {action:confirming,name:wt,confirm:true,fingerprint:(state.diff||{}).fingerprint};
+  closeSheet();
+  await post('/api/diff', body);
+  await poll();
+}
+function paintSheet(){
+  let html = '';
+  if(sheet === 'more') html = '<h3>More</h3>' + MORE.map((m,i)=>`<button onclick="runMore(${i})">${m[0]}</button>`).join('');
+  if(sheet === 'inbox') html = '<h3>From PC</h3>' + fileGrid(state.files || []);
+  if(sheet === 'changes'){
+    const d = state.diff, wt = (state.rooms[room]||{}).worktree, off = state.busy ? 'disabled' : '';
+    if(!d) return;
+    html = `<h3>${esc(d.summary)}</h3>` + (d.files||[]).map(f=>`<div>${esc(f.path)} <span class="add">+${f.added}</span> <span class="del">-${f.removed}</span></div>`).join('');
+    if(wt) html += confirming
+      ? `<div>${confirming==='merge'?'Merge':'Throw away'} ${esc(wt)}?</div><div class="two"><button class="${confirming==='merge'?'ok':'no'}" onclick="runWt()" ${off}>Yes</button><button class="ok" style="background:var(--muted)" onclick="confirmWt('')">No</button></div>`
+      : `<div class="two"><button class="ok" onclick="confirmWt('merge')" ${off}>Merge</button><button class="no" onclick="confirmWt('discard')" ${off}>Discard</button></div>`;
+    html += `<details data-k="patch" ${opened.has('patch')?'open':''} ontoggle="this.open?opened.add('patch'):opened.delete('patch')"><summary>Show the code</summary><pre style="font-size:11px;white-space:pre-wrap">${(d.patch||[]).map(l=>`<span class="${l.startsWith('+')?'add':l.startsWith('-')?'del':''}">${esc(l)}</span>`).join('\n')}</pre></details>`;
+  }
+  paint($('inside'), html);
+}
+poll();
+setInterval(poll, 1200);
+</script>
+</body>
+</html>

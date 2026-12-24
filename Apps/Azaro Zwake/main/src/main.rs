@@ -7,9 +7,11 @@ mod brain;
 mod night;
 mod commands;
 mod limits;
+mod link_phone;
 mod stats;
 mod usage;
 mod page;
+mod phone;
 mod proof;
 mod platform;
 mod speak;
@@ -43,6 +45,7 @@ enum Ui {
     Page(String),
     Dragging(bool),
     Dropped(Vec<PathBuf>),
+    Phone(azaro_zwake::web::RemoteAction),
 }
 
 #[derive(Default)]
@@ -217,6 +220,10 @@ fn main() {
     };
     #[cfg(windows)]
     platform::empty_title_bar(tao::platform::windows::WindowExtWindows::hwnd(&window));
+    let back = proxy.clone();
+    let forward = move |action| back.send_event(Ui::Phone(action)).is_ok();
+    let mut phone = (!args.offline).then(|| phone::start(&data, &state.workspace, forward.clone())).flatten();
+    phone::note(&mut state, phone.as_ref());
     start_heartbeat(data.join("main.ping"), show, proxy);
 
     let mut pusher = Pusher::default();
@@ -236,6 +243,11 @@ fn main() {
             Event::UserEvent(Ui::Wake) => {}
             Event::UserEvent(Ui::Tick) => {
                 state.tick();
+                state.phone.look();
+                if let Some(phone) = &phone {
+                    state.phone.seen = phone.seen();
+                    phone.update(phone::snapshot(&state));
+                }
                 state.update_ready = state.update_ready || built(&exe).is_some_and(|now| Some(now) != started_as);
                 dirty = true;
                 // a page that can't start must still leave a window you can see and close
@@ -267,8 +279,22 @@ fn main() {
             }
             Event::UserEvent(Ui::Dropped(paths)) => {
                 let _ = webview.evaluate_script("zwake.dragging(false)");
-                state.drop_paths(paths);
+                if state.phone.aim {
+                    link_phone::PhoneState::send_files(paths);
+                } else {
+                    state.drop_paths(paths);
+                }
                 dirty = true;
+            }
+            Event::UserEvent(Ui::Phone(action)) => {
+                dirty = true;
+                if let azaro_zwake::web::RemoteAction::Cmd { raw, reply } = action {
+                    let done = phone::apply(&mut state, &raw);
+                    if let Some(phone) = &phone {
+                        phone.update(phone::snapshot(&state));
+                    }
+                    let _ = reply.send(done);
+                }
             }
             Event::UserEvent(Ui::Page(raw)) => {
                 dirty = true;
@@ -327,6 +353,21 @@ fn main() {
             }
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {}
             _ => return,
+        }
+        if let Some(on) = state.phone.want.take()
+            && !args.offline
+        {
+            // remembered, and shared with /remote in Zwake Code
+            let saved = if on { fs::write(data.join("remote.txt"), "lan") } else { fs::remove_file(data.join("remote.txt")) };
+            phone = None;
+            if on {
+                phone = phone::start(&data, &state.workspace, forward.clone());
+                if phone.is_none() || saved.is_err() {
+                    state.status_line = "The phone link could not start".into();
+                }
+            }
+            phone::note(&mut state, phone.as_ref());
+            dirty = true;
         }
         dirty |= state.drain_messages();
         // the stopped programs get a moment to die, and one that will not is not waited for

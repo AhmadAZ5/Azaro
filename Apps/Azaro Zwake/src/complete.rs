@@ -83,6 +83,7 @@ const SECTIONS: [(&str, &[Entry]); 8] = [
             ("/open", "room", "open a mapped room in Zwake"),
             ("/terminal", "[command]", "open Azaro Terminal here (or default shell if missing)"),
             ("/remote", "[on|lan|off|rotate|status]", "watch and approve from your phone or browser"),
+            ("/send", "file", "offer a file to your paired phone"),
             ("/help", "", "this list"),
             ("/stop", "", "close Zwake"),
         ],
