@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// One line about this version, on the start screen (CLAUDE.md rule 8)
-pub const NEWS: &str = "Side pages are pop ups now, Zwake has its own ping, and Settings can check for updates.";
+pub const NEWS: &str = "Looking at git history and status, also in worktrees, no longer asks.";
 
 /// Longer than any real message, short enough that a broken page can't fill the memory
 const MAX_COMMAND: usize = 4_000_000;

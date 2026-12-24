@@ -182,7 +182,7 @@ pub fn sunrise(area: Rect, buffer: &mut Buffer, rise: f32, time: f32) {
 }
 
 pub const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
-pub const NEWS: &str = "routine checks pass; extra installs and C writes still ask";
+pub const NEWS: &str = "Looking at git history and status, also in worktrees, no longer asks.";
 
 /// Keyed on both the version and line so either a bump or a rewording shows once
 pub fn seen_key() -> String {

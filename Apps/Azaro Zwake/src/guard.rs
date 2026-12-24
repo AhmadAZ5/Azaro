@@ -112,9 +112,9 @@ pub fn loosens(input: &Value) -> bool {
         let key = key.to_lowercase();
         let named = key.contains("path") || key.contains("command") || key == "cmd" || key == "title";
         let mut text = value.to_string().to_lowercase().replace("\\\\", "/");
-        // the house rule sends working files to .zwake/work, asking for each would be Zwake asking about itself
+        // working files go to .zwake/work and code copies sit in .zwake/worktrees, asking for each would be Zwake asking about itself
         if !text.contains("..") {
-            text = text.replace(".zwake/work/", "");
+            text = text.replace(".zwake/work/", "").replace(".zwake/worktrees/", "");
         }
         named
             && [".claude", ".gemini", ".zwake", "azaro-zwake-data", ".git/"].iter().any(|part| text.contains(part))
@@ -229,6 +229,27 @@ fn uniq_writes_file(args: &[&str]) -> bool {
     false
 }
 
+/// True when the words after `git` only look. They come as typed, since `-C` picks a folder while
+/// `-c` sets config that can run a program. `--output` writes a file, the diff drivers run one
+fn git_reads(words: &[String]) -> bool {
+    let mut rest = words;
+    while rest.first().is_some_and(|w| w == "-C") {
+        rest = rest.get(2..).unwrap_or_default();
+    }
+    let Some(sub) = rest.first() else { return false };
+    let args = &rest[1..];
+    let runs_or_writes = args.iter().any(|w| ["--out", "--ext-diff", "--textconv", "--open"].iter().any(|bad| w.to_lowercase().starts_with(bad)));
+    !runs_or_writes
+        && match sub.as_str() {
+            "status" | "diff" | "log" | "show" | "rev-parse" | "describe" | "ls-files" | "blame" => true,
+            "grep" => !args.iter().any(|w| has_short_flag(w, 'O')),
+            // a bare name would create a branch or a tag
+            "branch" => args.iter().all(|a| ["--show-current", "--list", "--all", "-a", "-r", "-v", "-vv"].contains(&a.as_str())),
+            "tag" => args.iter().all(|a| a == "-l" || a == "--list"),
+            _ => false,
+        }
+}
+
 fn is_reader_part(part: &str) -> bool {
     let lower = part.to_lowercase();
     if ["-exec", "-ok", "-fprint", "-fls", "-delete"].iter().any(|bad| lower.contains(bad)) {
@@ -236,6 +257,9 @@ fn is_reader_part(part: &str) -> bool {
     }
     let words: Vec<String> = shell_words(&lower);
     let Some(first) = words.first().map(String::as_str) else { return true };
+    if first == "git" {
+        return git_reads(&shell_words(part)[1..]);
+    }
     if !READERS.contains(&first) {
         return false;
     }
@@ -327,25 +351,7 @@ fn is_safe_build_or_test_part(part: &str, folder: Option<&Path>) -> bool {
             Some("build" | "test" | "check" | "clippy" | "fmt" | "doc" | "metadata" | "tree" | "version" | "--version" | "verify-project")
         ) && !args.iter().any(|a| a == "-z" || a == "--config"),
         "rustc" => matches!(args.first().map(String::as_str), Some("--version" | "-v")),
-        "git" => match args.first().map(String::as_str) {
-            Some("grep") => {
-                let raw_args = &words[1..];
-                !raw_args.iter().any(|w| {
-                    let l = w.to_lowercase();
-                    has_short_flag(w, 'O')
-                        || l == "--open-files-in-pager"
-                        || l.starts_with("--open-files-in-pager=")
-                        || l == "--ext-diff"
-                        || l == "--textconv"
-                })
-            }
-            Some("status" | "diff" | "log" | "show" | "rev-parse" | "describe" | "ls-files" | "blame") => {
-                !args[1..].iter().any(|a| a == "--ext-diff" || a == "--textconv" || a == "--output" || a.starts_with("--output="))
-            }
-            Some("branch") => !args[1..].iter().any(|a| matches!(a.as_str(), "-d" | "-m" | "-c" | "--delete" | "--move" | "--copy") || a.starts_with("-d")),
-            Some("tag") => !args[1..].iter().any(|a| matches!(a.as_str(), "-d" | "-a" | "-s" | "-f" | "--delete" | "--sign" | "--force")),
-            _ => false,
-        },
+        "git" => git_reads(&words[1..]),
         "npm" => !args.iter().any(|a| matches!(a.as_str(), "-g" | "--global" | "--prefix"))
             && (matches!(args.first().map(String::as_str), Some("test" | "t" | "ls" | "list" | "--version" | "-v"))
                 || (args.first().map(String::as_str) == Some("run")
@@ -705,6 +711,12 @@ mod tests {
         ] {
             assert!(!safe_command(Some(room), "Bash", &json!({"command": bad})), "{bad}");
         }
+        let looked = r#"cd "/d/AZ/Azaro" && git branch --show-current; git log --format='%h %ad %s' --date=format:'%d %H:%M' -5; grep -m1 '^version' "Apps/Azaro Zwake/main/Cargo.toml"; git status --short -- "Apps/Azaro Zwake"; git -C .zwake/worktrees/foreman-forest status --short; git -C .zwake/worktrees/foreman-forest log --oneline -2; git status -sb | head -1"#;
+        assert!(only_reads(looked) && !loosens(&json!({ "command": looked })));
+        for bad in ["git -c core.pager=evil log", "git diff --output=a.txt", "git branch new", "git tag v1", "git commit -m x", "git -C x push"] {
+            assert!(!only_reads(bad), "{bad}");
+        }
+        assert!(loosens(&json!({"file_path": "D:/a/.zwake/worktrees/x/.claude/settings.json"})) && loosens(&json!({"file_path": "D:/a/.zwake/worktrees/x/.zwake/rules.md"})));
         assert!(!only_reads("ls (python evil.py)"));
         assert!(!only_reads("sort { evil }"));
         assert!(!only_reads("rg --pre evil foo"));
