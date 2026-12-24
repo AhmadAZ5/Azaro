@@ -4,7 +4,6 @@ use crate::{claude, gemini};
 use crate::group;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::process::Command;
 use std::time::Instant;
 
 /// The program a teammate runs on. Any number of teammates can share one
@@ -62,7 +61,7 @@ impl Kind {
 
 fn codex_models() -> std::io::Result<Vec<(String, String)>> {
     let program = if cfg!(windows) { "codex.cmd" } else { "codex" };
-    let out = Command::new(program).args(["debug", "models"]).output()?;
+    let out = crate::link::new_hidden(program).args(["debug", "models"]).output()?;
     let catalog: Value = serde_json::from_slice(&out.stdout)?;
     Ok(catalog["models"]
         .as_array()
@@ -162,15 +161,24 @@ impl Member {
         self.kind == Kind::Claude && self.model.as_deref().and_then(claude::gateway).is_none()
     }
 
-    /// A conversation can not move between Claude and a gateway, it starts over
-    pub fn set_model(&mut self, model: Option<String>) {
+    /// Switching programs or between Claude and a gateway starts each conversation over
+    pub fn set_program(&mut self, kind: Kind, model: Option<String>) -> bool {
         let via = |m: &Option<String>| m.as_deref().and_then(claude::gateway).map(|(by, _)| by.to_string());
-        if via(&self.model) != via(&model) {
-            self.talks.values_mut().for_each(|talk| (talk.session, talk.briefed) = (None, 0));
+        let reset = self.kind != kind || via(&self.model) != via(&model);
+        if reset {
+            self.talks.values_mut().for_each(|talk| {
+                (talk.session, talk.briefed, talk.roster, talk.nudged) = (None, 0, 0, false);
+            });
             self.limits.clear();
         }
+        self.kind = kind;
         self.model = model;
         self.used_model.clear();
+        reset
+    }
+
+    pub fn set_model(&mut self, model: Option<String>) {
+        self.set_program(self.kind, model);
     }
 
     pub fn is_doctor(&self) -> bool {

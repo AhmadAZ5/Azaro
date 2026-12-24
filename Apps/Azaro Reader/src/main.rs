@@ -12,6 +12,7 @@ mod notepane;
 mod object;
 mod platform;
 mod render;
+mod script;
 mod session;
 mod ui;
 mod text;
@@ -35,11 +36,15 @@ fn main() {
     };
     let page: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1);
     if path.to_ascii_lowercase().ends_with(".html") || path.to_ascii_lowercase().ends_with(".htm") {
-        match html::HtmlDoc::open(path, platform::MEM_LIMIT) {
+        let live = std::fs::read_to_string(path).ok().filter(|s| script::page::has_script(s)).and_then(|s| {
+            // a fourth argument is the place in the page, such as #ch02
+            script::page::first_picture(s, args.get(4).map_or("", String::as_str)).inspect_err(|e| eprintln!("{e}")).ok()
+        });
+        match live.map_or_else(|| html::HtmlDoc::open(path, platform::MEM_LIMIT).map(std::sync::Arc::new), Ok) {
             Ok(h) => {
                 if let Some(out) = args.get(3) {
                     let p = page.saturating_sub(1);
-                    let w = (html::PAGE_W * 1.5).ceil() as u32;
+                    let w = (h.width * 1.5).ceil() as u32;
                     let ht = (html::PAGE_H * 1.5).ceil() as u32;
                     if let Some(pm) = h.render_region(p, 1.5, 0, 0, w, ht) {
                         let _ = pm.save_png(out);

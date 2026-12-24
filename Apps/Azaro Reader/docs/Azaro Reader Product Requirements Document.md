@@ -35,7 +35,7 @@ The 50 MB limit is one constant (MEM_LIMIT in src/platform.rs) for PDF and HTML,
 
 **Non-goals for v1**
 
-- Image or photo editing, paragraph reflow, scanned page OCR, form filling, JavaScript in HTML, Arabic shaping in the Editor (all later).
+- Image or photo editing, paragraph reflow, scanned page OCR, form filling, PDF JavaScript, Arabic shaping in the Editor (all later).
 
 ## 3. Platforms, stack and build rules
 
@@ -102,7 +102,7 @@ The View tab is the main focus of v1. Everything else supports it.
 
 **5.4 HTML files**
 
-- Opens and edits all HTML files with a light renderer of our own and no JavaScript.
+- Opens and edits HTML files with a light renderer of our own, plus an own-written sandboxed JavaScript engine (docs/Script Engine.md) for local interactive pages (exercises, visuals, index) under the 50 MB RAM limit.
 - Three modes: source, visual and split. Visual and split editing arrive in phase 5.
 - An Open in browser button handles pages the renderer cannot draw. An optional WebView2 or WebKitGTK preview is a later extra.
 
@@ -132,7 +132,7 @@ Phase 1 (parser) is done, phase 2 (renderer) is mostly done, phase 3 (viewer) is
 | annotations | Highlight and drawing as PDF annotations | First version: highlight, underline, strike out, ink, box, ellipse, sticky note, text box, undo and redo, saved with appearance streams. Existing annotations in files are drawn. No moving or deleting saved ones yet |
 | note.rs, notepane.rs | The note beside the page: content and its file, drawing and mouse | First version: two pages per document, typing, pen, eraser, undo, autosave |
 | editor | Line level text edit and font subset embedding | Not started |
-| html | Light HTML renderer, source and visual and split modes | Not started |
+| html | Light HTML renderer, own sandboxed JS engine (script/), live layout (html/live.rs), source/visual/split modes | HTML viewer and interactive script engine built; source/visual/split edit modes not started |
 | assistant | Extraction, BM25, lazy embeddings, providers, key storage | Not started |
 | platform | Paths, RAM measure, fonts, open links | Done for v0.2: file dialogs, save prompt, RAM reading, memory trim, settings folder, UI fonts (Windows; Linux paths written, not built yet) |
 
@@ -147,7 +147,7 @@ A phase is finished only when its acceptance criteria pass. The order below is t
 | 1 Parser | xref tables and streams, object streams, filters, page tree, recovery, lazy loading | Opens a 50 page PDF touching only xref and page tree. Damaged and wrong length files open. All parser tests pass | Done |
 | 2 Renderer | Vector, text, images, then 2b: gradients, transparency, Type1, CFF, encryption, fallback fonts | A text heavy PDF and a scanned PDF render correctly beside a reference viewer. One page under 4 MB | Mostly done (vector, TrueType and CFF text, system font stand-ins, JPEG and Flate images, blend modes, annotation appearances). Next: Type1 outlines, CCITT and JBIG2 scans, shadings |
 | 3 Viewer | Window, zoom modes, scrolling, 7 page window, tabs, session restore, governor, idle shrink | 15 PDFs of about 50 pages open at under 50 MB private RAM. Last PDF reopens on launch | Mostly done (v0.2). Left: counting allocator and memory governor, the 15 PDF RAM test |
-| 3.5 HTML viewer | Light HTML renderer and source mode | Common pages (docs, articles, simple CSS) display. Open in browser fallback works | Not started |
+| 3.5 HTML viewer | Light HTML renderer, HTML script engine, and source mode | Common pages and interactive local guides (DOM, events, forms, SVG/canvas) run under 50 MB. Open in browser fallback works | Viewer and script engine built; source mode not started |
 | 4 View annotations | Highlight and drawing as PDF annotations, search, copy | Annotations show in another PDF reader after save. Undo works | First version (v0.2): all tools, search, incremental save checked with pypdf. Left: copy text, edit and delete saved annotations, crash journal |
 | 5 Editor | Minimal Editor tab, HTML visual and split edit | Change a word and a font size, save, reopen in another reader with the change | Not started |
 | 6 AI assistant | Extraction, BM25, lazy embeddings, providers, key storage | Panel open adds under 3 MB. Answers cite pages. Keys not stored in plain text | Not started |

@@ -1,7 +1,7 @@
 // /save and /undo: dated copies of the project in .zwake/saves/, plain folders you can open yourself
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::SystemTime;
 
 const MARK: &str = ".zwake-save";
@@ -41,7 +41,7 @@ pub fn walk(root: &Path, from: &Path, found: &mut Vec<PathBuf>) -> Result<(), St
 fn files(folder: &Path) -> Result<Vec<PathBuf>, String> {
     let mut found = Vec::new();
     if folder.join(".git").exists() {
-        let out = Command::new("git").arg("-C").arg(folder).args(["ls-files", "-co", "--exclude-standard", "-z"]).stdin(Stdio::null()).output().map_err(text)?;
+        let out = crate::link::new_hidden("git").arg("-C").arg(folder).args(["ls-files", "-co", "--exclude-standard", "-z"]).stdin(Stdio::null()).output().map_err(text)?;
         if out.status.success() {
             for name in String::from_utf8_lossy(&out.stdout).split('\0').filter(|n| !n.is_empty()) {
                 let path = PathBuf::from(name);

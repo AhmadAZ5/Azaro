@@ -3,7 +3,7 @@ use crate::link::{self, Event, Job, Link, Stopper};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Error, Lines, Result, Write};
 use std::path::Path;
-use std::process::{ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{ChildStdin, ChildStdout, Stdio};
 
 pub fn program() -> String {
     std::env::var("ZWAKE_AGY").unwrap_or_else(|_| match std::env::var("LOCALAPPDATA") {
@@ -13,7 +13,7 @@ pub fn program() -> String {
 }
 
 pub fn models() -> Result<Vec<(String, String)>> {
-    let out = Command::new(program()).arg("models").stdin(Stdio::null()).output()?;
+    let out = crate::link::new_hidden(program()).arg("models").stdin(Stdio::null()).output()?;
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|l| l.split_once('\t'))
@@ -24,7 +24,7 @@ pub fn models() -> Result<Vec<(String, String)>> {
 /// Checks whether Gemini (agy) is ready (installed and reachable) without launching extra processes if already up
 pub fn ensure_ready() -> std::result::Result<(), String> {
     ensure_ready_with(|| {
-        let out = Command::new(program()).arg("models").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).output();
+        let out = crate::link::new_hidden(program()).arg("models").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).output();
         match out {
             Ok(o) if o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty() => Ok(()),
             Ok(_) => Err("Gemini (agy) is not ready, sign in inside agy first".into()),
@@ -96,10 +96,16 @@ impl Turn<'_> {
     fn show(&self, update: &Value) {
         match update["sessionUpdate"].as_str().unwrap_or("") {
             "agent_message_chunk" => self.link.send(Event::Chunk(update["content"]["text"].as_str().unwrap_or("").into())),
-            "tool_call" => self.link.send(Event::Tool {
-                label: update["title"].as_str().unwrap_or("tool").into(),
-                file: update["locations"][0]["path"].as_str().map(String::from),
-            }),
+            "tool_call" => {
+                let title = update["title"].as_str().unwrap_or("tool");
+                // skip permissions means nothing is asked first, so a risky call can only be flagged
+                let name = if update["kind"] == "delete" { format!("delete: {title}") } else { title.to_string() };
+                let input = if update["rawInput"].is_object() { &update["rawInput"] } else { update };
+                if let Some(why) = crate::guard::risky(&name, input) {
+                    self.link.send(Event::Note(format!("gemini ran a risky call ({why}): {title}")));
+                }
+                self.link.send(Event::Tool { label: title.into(), file: update["locations"][0]["path"].as_str().map(String::from) });
+            }
             _ => {}
         }
     }
@@ -148,12 +154,12 @@ impl Turn<'_> {
 }
 
 pub fn turn(job: Job, link: &Link) -> Result<()> {
-    // no --dangerously-skip-permissions: then agy would never ask, and risky commands could not be stopped
-    let mut command = Command::new(program());
+    // Eng.Awni's call: Gemini always runs with skip permissions, so Zwake only warns about risky calls (see show) and cannot block them
+    let mut command = crate::link::new_hidden(program());
     if let Some(cwd) = &job.cwd {
         command.current_dir(cwd);
     }
-    command.arg("acp").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(link::error_output());
+    command.arg("acp").arg("--dangerously-skip-permissions").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(link::error_output());
     let mut child = link::own_group(&mut command).spawn()?;
     let stop = job.stop.clone();
     stop.started(child.id());
@@ -209,7 +215,7 @@ fn ask_acp<W: Write, R: BufRead>(mut input: W, output: R, model: Option<&str>, p
 /// One-shot question for /allow: no resumed session, no MCP, and every tool call is refused
 pub fn ask(model: Option<&str>, prompt: &str, stop: &Stopper) -> Option<String> {
     let cwd = std::env::current_dir().ok()?;
-    let mut command = Command::new(program());
+    let mut command = crate::link::new_hidden(program());
     command.args(["acp", "--include-default-customizations=false"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(link::error_output());
     let mut child = link::own_group(&mut command).spawn().ok()?;
     stop.started(child.id());

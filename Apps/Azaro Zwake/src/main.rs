@@ -155,8 +155,49 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, tx: Sender<Msg>, messages:
     Ok(())
 }
 
+/// True when Windows made this console just for us, which is what a double click or the Start Menu does
+#[cfg(windows)]
+fn opened_by_double_click() -> bool {
+    use std::ffi::c_void;
+    unsafe extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn GetConsoleWindow() -> *mut c_void;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+    }
+    let mut ids = [0u32; 2];
+    // SAFETY: plain Win32 calls, the buffer outlives them
+    unsafe {
+        let alone = GetConsoleProcessList(ids.as_mut_ptr(), 2) == 1;
+        let window = GetConsoleWindow();
+        // Azaro Terminal's pseudo console has no visible window, so Zwake running inside it is left alone
+        alone && !window.is_null() && IsWindowVisible(window) != 0
+    }
+}
+
+/// Opens this same Zwake in Azaro Terminal. The HOSTED variable means it can never relaunch twice
+#[cfg(windows)]
+fn relaunch_in_azaro_terminal(args: &[String]) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let Some(terminal) = desk::find_app_exe(&exe, "Azaro Terminal") else { return false };
+    let Ok(folder) = std::env::current_dir() else { return false };
+    let extra: Vec<&str> = args.iter().map(String::as_str).collect();
+    let Ok((mut cmd, _)) = desk::launch_terminal_command(Some(&terminal), &folder, Some(&exe), &extra) else { return false };
+    cmd.env("AZARO_ZWAKE_HOSTED", "1").spawn().is_ok()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // a double click makes Windows open a cmd window for us, so move into Azaro Terminal and let it close
+    #[cfg(windows)]
+    {
+        let opens_the_app = matches!(args.first().map(String::as_str), Some("main" | "--main"));
+        if std::env::var_os("AZARO_ZWAKE_HOSTED").is_none() && !opens_the_app && opened_by_double_click() && relaunch_in_azaro_terminal(&args) {
+            return;
+        }
+    }
     let mut main_mode = false;
     match args.as_slice() {
         [] => {}

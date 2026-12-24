@@ -2,7 +2,7 @@
 use serde_json::Value;
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 const PORT: u16 = 20128;
@@ -13,7 +13,7 @@ fn up() -> bool {
 
 fn run(args: &[&str]) -> std::io::Result<bool> {
     // pnpm and npm install a .cmd on Windows, which only cmd can run
-    let mut command = Command::new(if cfg!(windows) { "cmd" } else { "omniroute" });
+    let mut command = crate::link::new_hidden(if cfg!(windows) { "cmd" } else { "omniroute" });
     if cfg!(windows) {
         command.args(["/D", "/C", "omniroute"]);
     }
@@ -25,7 +25,7 @@ fn run(args: &[&str]) -> std::io::Result<bool> {
 pub fn shortcuts(remove: bool) -> String {
     let script = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.parent()?.parent()?.join("install-apps.ps1"))).filter(|s| s.exists());
     let Some(script) = script else { return "install-apps.ps1 is not beside the app folders, /apps needs Zwake to run from its own dist folder".into() };
-    let mut command = Command::new("powershell");
+    let mut command = crate::link::new_hidden("powershell");
     command.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(script).stdin(Stdio::null()).stderr(Stdio::piped());
     if remove {
         command.arg("-Remove");
@@ -89,7 +89,7 @@ pub fn switch(on: Option<bool>) -> String {
 
 /// What `curl` gets from the url. The key goes in through stdin, a command line shows to every program on the PC
 fn fetch(url: &str, key: Option<&str>) -> Result<Value, String> {
-    let mut child = Command::new("curl")
+    let mut child = crate::link::new_hidden("curl")
         .args(["-s", "-m", "20", "--config", "-", url])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -5,8 +5,8 @@ use crate::input;
 use crate::limits::resets_in;
 use crate::logo;
 use crate::options;
-use crate::desk::{self, DeskLayout, TaskState};
 use crate::team::{Kind, Member, display};
+use crate::desk::{self, DeskLayout, TaskState};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -16,13 +16,14 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use serde_json::Value;
 
 type Rgb = (u8, u8, u8);
-const YELLOW: Rgb = (255, 246, 1);
-const AQUA: Rgb = (0, 241, 231);
-const RED: Rgb = (255, 77, 94);
-const GREEN: Rgb = (61, 255, 122);
-const GREY: Rgb = (118, 118, 118);
-const WHITE: Rgb = (235, 235, 235);
-const DEEP: Rgb = (0, 112, 108);
+const ZW_BG: Rgb = (0, 0, 0);    // True black
+const ZW_ACCENT: Rgb = (255, 246, 1);  // Yellow #FFF601
+const ZW_RED: Rgb = (255, 77, 94);
+const ZW_GREEN: Rgb = (61, 255, 122);
+const ZW_GREY: Rgb = (118, 118, 118);
+const ZW_WHITE: Rgb = (235, 235, 235);
+const ZW_AQUA: Rgb = (0, 241, 231);
+const ZW_DEEP: Rgb = (0, 112, 108);
 
 fn rgb(c: Rgb) -> Color {
     Color::Rgb(c.0, c.1, c.2)
@@ -40,7 +41,7 @@ fn colour_of(kind: Kind) -> Rgb {
     match kind {
         Kind::Claude => (255, 138, 92),
         Kind::Gemini => (110, 160, 255),
-        Kind::Codex => GREEN,
+        Kind::Codex => ZW_GREEN,
     }
 }
 
@@ -152,9 +153,9 @@ pub fn sunrise(area: Rect, buffer: &mut Buffer, rise: f32, time: f32) {
             let depth = fy - horizon;
             let ripple = (fx / 3.2 + depth * 1.9 - time * 2.0).sin();
             if (fx - width / 2.0).abs() < 11.0 - depth + 2.0 * ripple && depth as u32 % 2 == 0 {
-                return mix(YELLOW, (255, 140, 40), depth / 7.0);
+                return mix(ZW_ACCENT, (255, 140, 40), depth / 7.0);
             }
-            return if ripple > 0.75 { AQUA } else if ripple > -0.2 { DEEP } else { (0, 62, 66) };
+            return if ripple > 0.75 { ZW_AQUA } else if ripple > -0.2 { ZW_DEEP } else { (0, 62, 66) };
         }
         let at = fy / horizon * (stops.len() - 1) as f32;
         let i = (at as usize).min(stops.len() - 2);
@@ -162,14 +163,14 @@ pub fn sunrise(area: Rect, buffer: &mut Buffer, rise: f32, time: f32) {
         let (cx, cy, radius) = (width / 2.0, horizon + 8.0 - 9.0 * rise, 9.0f32);
         let distance = ((fx - cx) * 0.62).hypot(fy - cy);
         if distance < radius {
-            let edge = if fy < horizon - 3.0 { YELLOW } else { (255, 150, 30) };
+            let edge = if fy < horizon - 3.0 { ZW_ACCENT } else { (255, 150, 30) };
             return mix((255, 255, 190), edge, distance / radius + 0.2);
         }
         if rise > 0.6 && distance < radius + 5.0 && (((fy - cy).atan2(fx - cx) + std::f32::consts::PI) * 9.0) as u32 % 2 == 0 {
-            return mix(sky, YELLOW, (radius + 5.0 - distance) / 9.0);
+            return mix(sky, ZW_ACCENT, (radius + 5.0 - distance) / 9.0);
         }
         if y < 6 && (x as u32 * 7 + y as u32 * 31) % 97 == 0 {
-            return mix(WHITE, sky, rise);
+            return mix(ZW_WHITE, sky, rise);
         }
         sky
     };
@@ -180,8 +181,8 @@ pub fn sunrise(area: Rect, buffer: &mut Buffer, rise: f32, time: f32) {
     }
 }
 
-pub const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"));
-pub const NEWS: &str = "resizeable /main desk, /worktree, /diff review, /remote phone";
+pub const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+pub const NEWS: &str = "/metrics shows every run and autopilot step, /new starts a new run";
 
 /// Keyed on both the version and line so either a bump or a rewording shows once
 pub fn seen_key() -> String {
@@ -213,57 +214,57 @@ pub fn splash(frame: &mut Frame, rise: f32, time: f32) {
         let below = Rect { y: logo_area.y + 1, height: logo_area.height.saturating_sub(1), ..logo_area };
         logo::draw(grid, below, frame.buffer_mut());
     }
-    let colours = [YELLOW, (140, 244, 120), AQUA, (110, 160, 255), (190, 130, 255)];
+    let colours = [ZW_ACCENT, (140, 244, 120), ZW_AQUA, (110, 160, 255), (190, 130, 255)];
     let mut rows = vec![Line::from("")];
     rows.extend((0..4).map(|r| Line::from(FONT.iter().zip(colours).map(|(letter, c)| Span::styled(format!("{}  ", letter[r]), fg(c))).collect::<Vec<_>>())));
     frame.render_widget(Paragraph::new(rows).centered(), title);
-    frame.render_widget(Paragraph::new(format!("good morning, Eng.Awni · {VERSION}")).style(fg(GREY)).centered(), hello);
+    frame.render_widget(Paragraph::new(format!("good morning, Eng.Awni · {VERSION}")).style(fg(ZW_GREY)).centered(), hello);
     let highlight = format!("new: {NEWS}");
     // skip when narrow so the highlight cannot wrap into the PRESS ENTER row
     if area.width as usize >= highlight.chars().count() {
-        frame.render_widget(Paragraph::new(highlight).style(fg(AQUA)).centered(), news);
+        frame.render_widget(Paragraph::new(highlight).style(fg(ZW_AQUA)).centered(), news);
     }
     // half a second on, half off, once the sun is up
     if rise >= 1.0 && (time * 2.0) as u32 % 2 == 0 {
-        frame.render_widget(Paragraph::new("▶ PRESS ENTER ◀").style(fg(YELLOW).bold()).centered(), press);
+        frame.render_widget(Paragraph::new("▶ PRESS ENTER ◀").style(fg(ZW_ACCENT).bold()).centered(), press);
     }
 }
 
 fn state_of(member: &Member, app: &App, tick: usize) -> (String, Rgb) {
     const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
     if app.ask.as_ref().is_some_and(|a| a.who == member.name) {
-        ("● needs you".into(), YELLOW)
+        ("● needs you".into(), ZW_ACCENT)
     } else if let Some(since) = member.working_since {
-        (format!("{} working {}s", SPIN[tick % SPIN.len()], since.elapsed().as_secs()), AQUA)
+        (format!("{} working {}s", SPIN[tick % SPIN.len()], since.elapsed().as_secs()), ZW_AQUA)
     } else if !member.kind.wired() {
-        ("○ not wired yet".into(), GREY)
+        ("○ not wired yet".into(), ZW_GREY)
     } else if member.banned {
-        ("✖ banned".into(), RED)
+        ("✖ banned".into(), ZW_RED)
     } else if member.muted {
-        ("○ muted".into(), GREY)
+        ("○ muted".into(), ZW_GREY)
     } else if member.alive {
-        ("● ready".into(), GREEN)
+        ("● ready".into(), ZW_GREEN)
     } else {
-        ("○ asleep".into(), GREY)
+        ("○ asleep".into(), ZW_GREY)
     }
 }
 
 fn limit_line(member: &Member, index: usize, width: usize) -> Line<'static> {
     let Some(limit) = member.limits.get(index) else {
         let text = if index == 0 && member.limits.is_empty() { "limits ..." } else { "" };
-        return Line::styled(text.to_string(), fg(GREY));
+        return Line::styled(text.to_string(), fg(ZW_GREY));
     };
     let cells = 8;
     let full = (limit.left as usize * cells).div_ceil(100);
-    let colour = if limit.left <= 15 { RED } else if limit.left <= 40 { YELLOW } else { GREEN };
+    let colour = if limit.left <= 15 { ZW_RED } else if limit.left <= 40 { ZW_ACCENT } else { ZW_GREEN };
     let mut spans = vec![
-        Span::styled(format!("{:<5}", limit.label), fg(GREY)),
+        Span::styled(format!("{:<5}", limit.label), fg(ZW_GREY)),
         Span::styled("▰".repeat(full), fg(colour)),
-        Span::styled("▱".repeat(cells - full), fg(GREY)),
+        Span::styled("▱".repeat(cells - full), fg(ZW_GREY)),
         Span::styled(format!(" {:>3}%", limit.left), fg(colour)),
     ];
     if width >= 24 {
-        spans.push(Span::styled(format!(" ↻{}", resets_in(limit.resets)), fg(GREY)));
+        spans.push(Span::styled(format!(" ↻{}", resets_in(limit.resets)), fg(ZW_GREY)));
     }
     Line::from(spans)
 }
@@ -275,35 +276,35 @@ fn crown(member: &Member) -> &'static str {
 /// Yellow needs you, green is done and not read yet
 fn ring_of(member: &Member, app: &App) -> Option<Rgb> {
     let (needs, _) = member.ring.filter(|_| app.options.rings)?;
-    Some(if needs { YELLOW } else { GREEN })
+    Some(if needs { ZW_ACCENT } else { ZW_GREEN })
 }
 
 /// A desk narrower than this can't show its limits
 const DESK: u16 = 24;
 
 fn nobody(frame: &mut Frame, area: Rect) {
-    let lines = vec![Line::from(""), Line::styled(" nobody is here yet", fg(GREY)), Line::styled(" /add name model   or   /resume", fg(YELLOW))];
+    let lines = vec![Line::from(""), Line::styled(" nobody is here yet", fg(ZW_GREY)), Line::styled(" /add name model   or   /resume", fg(ZW_ACCENT))];
     frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn desks(frame: &mut Frame, area: Rect, app: &App, tick: usize) {
     let columns = Layout::horizontal(vec![Constraint::Fill(1); app.members()]).split(area);
     for (member, &column) in app.team.iter().filter(|m| !m.is_doctor()).zip(columns.iter()) {
-        let colour = if member.alive { colour_of(member.kind) } else { GREY };
+        let colour = if member.alive { colour_of(member.kind) } else { ZW_GREY };
         let mut block = panel(&format!("{}{}", crown(member), member.name.to_uppercase()), colour);
         if let Some(ring) = ring_of(member, app) {
             block = block.border_type(BorderType::Thick).border_style(fg(ring));
         }
         if member.kind.trusted() {
-            block = block.title_bottom(Line::from(tag("ASKS IF RISKY", RED)));
+            block = block.title_bottom(Line::from(tag("WARNS IF RISKY", ZW_RED)));
         }
         let inner = block.inner(column);
         let (state, state_colour) = state_of(member, app, tick);
         let file = member.last_file.rsplit(['\\', '/']).next().unwrap_or("-");
         let lines = vec![
             Line::styled(state, fg(state_colour)),
-            Line::styled(format!("{} · {}", member.role(), member.model_label()), fg(WHITE)),
-            Line::styled(format!("turns {} · {file}", member.turns), fg(GREY)),
+            Line::styled(format!("{} · {}", member.role(), member.model_label()), fg(ZW_WHITE)),
+            Line::styled(format!("turns {} · {file}", member.turns), fg(ZW_GREY)),
             limit_line(member, 0, inner.width as usize),
             limit_line(member, 1, inner.width as usize),
         ];
@@ -324,7 +325,7 @@ fn desk_rows(frame: &mut Frame, area: Rect, app: &App, tick: usize) {
             let mut spans = vec![tag(format!("{name:<8}"), ring_of(member, app).unwrap_or(colour_of(member.kind))), Span::styled(format!(" {state:<17}"), fg(state_colour))];
             spans.extend(limit_line(member, 0, 0).spans);
             if member.kind.trusted() {
-                spans.push(Span::styled(" ASKS IF RISKY", fg(RED)));
+                spans.push(Span::styled(" WARNS IF RISKY", fg(ZW_RED)));
             }
             Line::from(spans)
         })
@@ -334,11 +335,11 @@ fn desk_rows(frame: &mut Frame, area: Rect, app: &App, tick: usize) {
 
 fn title_of(app: &App, chat: usize) -> (String, Rgb) {
     if let Some(group) = app.group_at(chat) {
-        return (format!("#{}", app.groups[group].name.to_uppercase()), YELLOW);
+        return (format!("#{}", app.groups[group].name.to_uppercase()), ZW_ACCENT);
     }
     match chat.checked_sub(1).map(|i| &app.team[i]) {
         Some(m) => (format!("{}{}", crown(m), m.name.to_uppercase()), colour_of(m.kind)),
-        None => ("GLOBAL".into(), AQUA),
+        None => ("GLOBAL".into(), ZW_AQUA),
     }
 }
 
@@ -347,7 +348,7 @@ fn tabs(frame: &mut Frame, area: Rect, app: &App) {
     for (chat, room) in app.rooms.iter().enumerate() {
         let (name, colour) = title_of(app, chat);
         let mark = if room.needs_you { " !" } else if room.unread { " •" } else { "" };
-        let span = if chat == app.chat { tag(format!("{name}{mark}"), colour) } else { Span::styled(format!(" {name}{mark} "), fg(if mark.is_empty() { GREY } else { colour })) };
+        let span = if chat == app.chat { tag(format!("{name}{mark}"), colour) } else { Span::styled(format!(" {name}{mark} "), fg(if mark.is_empty() { ZW_GREY } else { colour })) };
         let width = span.width() + 2;
         all.push((span, width));
     }
@@ -368,10 +369,10 @@ fn room(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = match app.group_at(app.chat) {
         Some(g) => {
             let group = &app.groups[g];
-            panel(&format!("Chat {} · GROUP {} · {} runs it · {}", app.chat_id(), group.name.to_uppercase(), display(&group.lead), group.members.join(", ")), YELLOW)
+            panel(&format!("Chat {} · GROUP {} · {} runs it · {}", app.chat_id(), group.name.to_uppercase(), display(&group.lead), group.members.join(", ")), ZW_ACCENT)
         }
         None => match app.chat.checked_sub(1) {
-            None => panel(&format!("Chat {} · GLOBAL CHAT", app.chat_id()), AQUA),
+            None => panel(&format!("Chat {} · GLOBAL CHAT", app.chat_id()), ZW_AQUA),
             Some(i) => panel(&format!("Chat {} · PRIVATE WITH {}", app.chat_id(), display(&app.team[i].name).to_uppercase()), colour_of(app.team[i].kind)),
         },
     };
@@ -382,11 +383,11 @@ fn room(frame: &mut Frame, area: Rect, app: &mut App) {
     // which turn each row's "..." opens
     let mut dots: Vec<Option<u64>> = Vec::new();
     for line in &app.rooms[app.chat].lines {
-        let colour = line.who.map_or(if line.label.starts_with("Eng.") { YELLOW } else { GREY }, colour_of);
+        let colour = line.who.map_or(if line.label.starts_with("Eng.") { ZW_ACCENT } else { ZW_GREY }, colour_of);
         let label = format!("{} ", line.label);
         let indent = label.chars().count().min(inner.width as usize / 2);
         let quiet = line.label == "·";
-        let text_style = fg(if quiet { GREY } else { WHITE });
+        let text_style = fg(if quiet { ZW_GREY } else { ZW_WHITE });
         // done here and not on arrival, a ** can be split between two pieces of a reply
         let text = if line.who.is_some() && !quiet { plain(&line.text) } else { line.text.clone() };
         let room = (inner.width as usize).saturating_sub(indent);
@@ -398,7 +399,7 @@ fn room(frame: &mut Frame, area: Rect, app: &mut App) {
         if line.done.is_empty() {
             continue;
         }
-        let mark = Span::styled(if line.open { " ▾ ..." } else { " ..." }, fg(YELLOW).bold());
+        let mark = Span::styled(if line.open { " ▾ ..." } else { " ..." }, fg(ZW_ACCENT).bold());
         if rows.last().is_some_and(|r| r.width() + mark.width() <= inner.width as usize) {
             rows.last_mut().into_iter().for_each(|r| r.spans.push(mark.clone()));
             dots.pop();
@@ -408,7 +409,7 @@ fn room(frame: &mut Frame, area: Rect, app: &mut App) {
         dots.push(Some(line.turn));
         if line.open {
             for action in &line.done {
-                rows.extend(wrap(&format!("⚙ {action}"), room).into_iter().map(|r| Line::from(vec![Span::raw(" ".repeat(indent)), Span::styled(r, fg(GREY))])));
+                rows.extend(wrap(&format!("⚙ {action}"), room).into_iter().map(|r| Line::from(vec![Span::raw(" ".repeat(indent)), Span::styled(r, fg(ZW_GREY))])));
             }
             dots.resize(rows.len(), None);
         }
@@ -418,7 +419,7 @@ fn room(frame: &mut Frame, area: Rect, app: &mut App) {
     let end = rows.len() - app.back;
     app.hits = dots[end.saturating_sub(height)..end].iter().enumerate().filter_map(|(y, turn)| Some((inner.y + y as u16, (*turn)?))).collect();
     let shown: Vec<Line> = rows.drain(end.saturating_sub(height)..end).collect();
-    let block = if app.back > 0 { block.title_bottom(Line::from(tag("↓ more below", YELLOW)).right_aligned()) } else { block };
+    let block = if app.back > 0 { block.title_bottom(Line::from(tag("↓ more below", ZW_ACCENT)).right_aligned()) } else { block };
     frame.render_widget(Paragraph::new(shown).block(block), area);
 }
 
@@ -430,18 +431,18 @@ fn inbox(frame: &mut Frame, area: Rect, app: &mut App) {
     let rows = inbox_rows(app, area.width.saturating_sub(2) as usize);
     let kind = app.ask.as_ref().and_then(|a| app.team.iter().find(|m| m.name == a.who)).map_or(Kind::Claude, |m| m.kind);
     let Some(ask) = app.ask.as_mut() else { return };
-    let block = panel("YOUR INBOX", YELLOW);
+    let block = panel("YOUR INBOX", ZW_ACCENT);
     let height = block.inner(area).height.saturating_sub(2) as usize;
     ask.scroll = ask.scroll.min(rows.len().saturating_sub(height));
     ask.seen_end |= height > 0 && ask.scroll + height >= rows.len();
     let mut lines = vec![Line::from(vec![
         Span::styled(ask.who.to_uppercase(), fg(colour_of(kind)).bold()),
-        Span::styled(format!(" wants {}", ask.name), fg(WHITE).bold()),
+        Span::styled(format!(" wants {}", ask.name), fg(ZW_WHITE).bold()),
     ])];
-    lines.extend(rows.iter().skip(ask.scroll).take(height).map(|r| Line::styled(r.clone(), fg(WHITE))));
-    let mut keys = vec![if ask.seen_end { tag("y allow", GREEN) } else { tag("↓ read to the end", GREY) }, Span::raw("  "), tag("n refuse", RED)];
+    lines.extend(rows.iter().skip(ask.scroll).take(height).map(|r| Line::styled(r.clone(), fg(ZW_WHITE))));
+    let mut keys = vec![if ask.seen_end { tag("y allow", ZW_GREEN) } else { tag("↓ read to the end", ZW_GREY) }, Span::raw("  "), tag("n refuse", ZW_RED)];
     if !app.input.is_empty() {
-        keys.push(Span::styled("  Esc clears your line first", fg(YELLOW)));
+        keys.push(Span::styled("  Esc clears your line first", fg(ZW_ACCENT)));
     }
     lines.push(Line::from(keys));
     frame.render_widget(Paragraph::new(lines).block(block), area);
@@ -462,11 +463,11 @@ fn confirm(frame: &mut Frame, title: &str, rows: &[String], scroll: &mut usize, 
     let height = area.height.saturating_sub(3) as usize;
     *scroll = (*scroll).min(wrapped.len().saturating_sub(height));
     *seen_end |= height > 0 && *scroll + height >= wrapped.len();
-    let mut lines: Vec<Line> = wrapped.iter().skip(*scroll).take(height).map(|r| Line::styled(r.clone(), fg(WHITE))).collect();
-    let yes = if *seen_end { tag("y do it", GREEN) } else { tag("↓ read to the end", GREY) };
-    lines.push(Line::from(vec![yes, Span::raw("  "), tag("n cancel", RED)]));
+    let mut lines: Vec<Line> = wrapped.iter().skip(*scroll).take(height).map(|r| Line::styled(r.clone(), fg(ZW_WHITE))).collect();
+    let yes = if *seen_end { tag("y do it", ZW_GREEN) } else { tag("↓ read to the end", ZW_GREY) };
+    lines.push(Line::from(vec![yes, Span::raw("  "), tag("n cancel", ZW_RED)]));
     frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(lines).block(panel(title, YELLOW)), area);
+    frame.render_widget(Paragraph::new(lines).block(panel(title, ZW_ACCENT)), area);
 }
 
 fn diff_view(frame: &mut Frame, title: &str, lines_raw: &[String], worktree: Option<&str>, scroll: &mut usize) {
@@ -482,15 +483,15 @@ fn diff_view(frame: &mut Frame, title: &str, lines_raw: &[String], worktree: Opt
         .take(height)
         .map(|r| {
             let colour = if r.starts_with("+++") || r.starts_with("diff ") || r.starts_with("Changed files:") {
-                YELLOW
+                ZW_ACCENT
             } else if r.starts_with('+') {
-                GREEN
+                ZW_GREEN
             } else if r.starts_with('-') {
-                RED
+                ZW_RED
             } else if r.starts_with("@@") {
-                AQUA
+                ZW_AQUA
             } else {
-                WHITE
+                ZW_WHITE
             };
             Line::styled(r.clone(), fg(colour))
         })
@@ -501,9 +502,9 @@ fn diff_view(frame: &mut Frame, title: &str, lines_raw: &[String], worktree: Opt
     } else {
         "↑↓ scroll   c commit locally   p PR prep   esc close"
     };
-    lines.push(Line::styled(help, fg(GREY)));
+    lines.push(Line::styled(help, fg(ZW_GREY)));
     frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(lines).block(panel(title, AQUA)), area);
+    frame.render_widget(Paragraph::new(lines).block(panel(title, ZW_AQUA)), area);
 }
 
 fn overlay(frame: &mut Frame, app: &mut App) {
@@ -538,16 +539,16 @@ fn overlay(frame: &mut Frame, app: &mut App) {
                         "asleep"
                     };
                     let name = format!("{}{}", crown(m), m.name.to_uppercase());
-                    (format!("{name:<12} {state:<14} {}", m.model_label()), if m.alive { colour_of(m.kind) } else { GREY })
+                    (format!("{name:<12} {state:<14} {}", m.model_label()), if m.alive { colour_of(m.kind) } else { ZW_GREY })
                 })
                 .collect(),
             (*row).min(app.members().saturating_sub(1)),
             "space wake  m model  p ♛  u mute  b ban  a add  x remove  enter ok",
         ),
-        Overlay::Settings { row } => ("SETTINGS".into(), (0..options::ROWS).map(|i| (app.options.label(i), WHITE)).collect(), *row, "↑↓ pick   space change   esc close"),
+        Overlay::Settings { row } => ("SETTINGS".into(), (0..options::ROWS).map(|i| (app.options.label(i), ZW_WHITE)).collect(), *row, "↑↓ pick   space change   esc close"),
         Overlay::Setup { row } => (
             "SETUP".into(),
-            crate::setup::MODES.iter().map(|m| (format!("{:<20} {}", m.label, if m.word == "public" { "public GitHub repo" } else if m.github { "private GitHub repo" } else { "stays on this PC" }), WHITE)).collect(),
+            crate::setup::MODES.iter().map(|m| (format!("{:<20} {}", m.label, if m.word == "public" { "public GitHub repo" } else if m.github { "private GitHub repo" } else { "stays on this PC" }), ZW_WHITE)).collect(),
             *row,
             "↑↓ pick   enter see what it makes   esc close",
         ),
@@ -559,7 +560,7 @@ fn overlay(frame: &mut Frame, app: &mut App) {
                     let when = if s.stamp.is_empty() { String::new() } else { format!(" · {}", s.stamp.replace('_', " ")) };
                     let state = if s.open { " (open)" } else { "" };
                     let team = if s.members.is_empty() { String::new() } else { format!(" · {}", s.members.join(", ")) };
-                    (format!("Chat {}{when}{team}{state}", s.id), if s.open { GREY } else { WHITE })
+                    (format!("Chat {}{when}{team}{state}", s.id), if s.open { ZW_GREY } else { ZW_WHITE })
                 })
                 .collect(),
             (*row).min(slots.len().saturating_sub(1)),
@@ -568,9 +569,9 @@ fn overlay(frame: &mut Frame, app: &mut App) {
         Overlay::Models { who, row, list } => {
             let name = app.team[*who].name.to_uppercase();
             let rows = match list {
-                None => vec![("asking for the current models...".to_string(), GREY)],
-                Some(list) => std::iter::once(("program default".to_string(), WHITE))
-                    .chain(list.iter().map(|(id, label)| (format!("{label}  ({id})"), WHITE)))
+                None => vec![("asking for the current models...".to_string(), ZW_GREY)],
+                Some(list) => std::iter::once(("program default".to_string(), ZW_WHITE))
+                    .chain(list.iter().map(|(id, label)| (format!("{label}  ({id})"), ZW_WHITE)))
                     .collect(),
             };
             (format!("{name} MODELS"), rows, *row, "↑↓ pick   enter choose   esc back")
@@ -587,13 +588,13 @@ fn overlay(frame: &mut Frame, app: &mut App) {
         .map(|(i, (text, colour))| {
             let marker = if i == selected { "▶ " } else { "  " };
             let style = if i == selected { fg(*colour).bold().reversed() } else { fg(*colour) };
-            Line::from(vec![Span::styled(marker, fg(YELLOW)), Span::styled(text.clone(), style)])
+            Line::from(vec![Span::styled(marker, fg(ZW_ACCENT)), Span::styled(text.clone(), style)])
         })
         .collect();
     lines.push(Line::from(""));
-    lines.push(Line::styled(help.to_string(), fg(GREY)));
+    lines.push(Line::styled(help.to_string(), fg(ZW_GREY)));
     frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(lines).block(panel(&title, YELLOW)), area);
+    frame.render_widget(Paragraph::new(lines).block(panel(&title, ZW_ACCENT)), area);
 }
 
 /// The list of what could come next, just above the typing box
@@ -612,12 +613,12 @@ fn suggestions(frame: &mut Frame, above: Rect, app: &App) {
         .skip(from)
         .take(shown)
         .map(|(i, s)| {
-            let style = if i == pick { fg(YELLOW).bold().reversed() } else { fg(WHITE) };
-            Line::from(vec![Span::styled(format!(" {:<12}", s.word), style), Span::styled(format!(" {}", s.hint), fg(GREY))])
+            let style = if i == pick { fg(ZW_ACCENT).bold().reversed() } else { fg(ZW_WHITE) };
+            Line::from(vec![Span::styled(format!(" {:<12}", s.word), style), Span::styled(format!(" {}", s.hint), fg(ZW_GREY))])
         })
         .collect();
     frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(lines).block(panel("tab completes", AQUA)), area);
+    frame.render_widget(Paragraph::new(lines).block(panel("tab completes", ZW_AQUA)), area);
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
@@ -625,6 +626,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
         return draw_main(frame, app);
     }
     let area = frame.area();
+    // true black backdrop, the Zwake look
+    frame.buffer_mut().set_style(area, Style::new().bg(rgb(ZW_BG)));
     let wide = area.width >= 84 && area.height >= 24;
     let wanted = inbox_rows(app, area.width.saturating_sub(2) as usize).len() as u16 + 4;
     let inbox_height = if app.ask.is_some() { wanted.min((area.height / 2).max(7)) } else { 0 };
@@ -652,41 +655,41 @@ pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
     if mark_width > 0 {
         logo::draw(logo::SMALL, mark, frame.buffer_mut());
     }
+    // header row: no app branding tag, just the status chips
     let [header, top] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(beside);
-
-    let folder = app.folder.display().to_string();
     let mut title = vec![
-        tag("AZARO ZWAKE", YELLOW),
-        Span::styled(format!(" HQ {VERSION} "), fg(AQUA).bold()),
-        tag(format!("Chat {}", app.chat_id()), AQUA),
+        Span::styled(format!(" HQ {VERSION} "), fg(ZW_AQUA).bold()),
+        tag(format!("Chat {}", app.chat_id()), ZW_AQUA),
         Span::raw(" "),
     ];
-    // before the folder, so a long path never pushes it off the screen
-    if app.ask.is_some() || app.rooms.iter().any(|r| r.needs_you) {
-        title.push(tag("NEED ENG.AWNI", RED));
+    if let Some(model) = app.chat_model_tag() {
+        title.push(tag(model, ZW_WHITE));
         title.push(Span::raw(" "));
     }
     if app.allow {
-        title.push(tag("ALLOW", RED));
+        title.push(tag("ALLOW", ZW_RED));
         title.push(Span::raw(" "));
     }
     if app.options.full_security {
-        title.push(tag("FULL SECURITY", GREEN));
+        title.push(tag("FULL SECURITY", ZW_GREEN));
         title.push(Span::raw(" "));
     }
     if let Some(stage) = app.stage() {
-        title.push(tag(stage, AQUA));
+        title.push(tag(stage, ZW_AQUA));
         title.push(Span::raw(" "));
     }
     if let Some(wt) = app.active_worktree_name() {
-        title.push(tag(format!("WT:{wt}"), GREEN));
+        title.push(tag(format!("WT:{wt}"), ZW_GREEN));
         title.push(Span::raw(" "));
     }
     if let Some(port) = app.remote_port() {
-        title.push(tag(format!("REMOTE:{port}"), AQUA));
+        title.push(tag(format!("REMOTE:{port}"), ZW_AQUA));
         title.push(Span::raw(" "));
     }
-    title.push(Span::styled(folder, fg(GREY)));
+    if app.ask.is_some() || app.room_question.is_some() || app.rooms.get(app.chat).is_some_and(|r| r.needs_you) {
+        title.push(tag("NEED ENG.AWNI", ZW_RED));
+        title.push(Span::raw(" "));
+    }
     frame.render_widget(Paragraph::new(Line::from(title)), header);
     if team == 0 { nobody(frame, top) } else if roomy { desks(frame, top, app, tick) } else { desk_rows(frame, top, app, tick) }
     tabs(frame, tab_row, app);
@@ -697,7 +700,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
 
 fn draw_input_and_overlays(frame: &mut Frame, app: &mut App, middle: Rect, input: Rect, hint: Rect, hint_text: &str) {
     let typed = input::rows(&app.input, app.input_width);
-    let block = panel("Eng.Awni", YELLOW);
+    let block = panel("Eng.Awni", ZW_ACCENT);
     let inner = block.inner(input);
     let (row, column) = input::place(&typed, app.cursor());
     let from = (row + 1).saturating_sub((inner.height as usize).max(1));
@@ -705,7 +708,7 @@ fn draw_input_and_overlays(frame: &mut Frame, app: &mut App, middle: Rect, input
     let mut lines: Vec<Line> = typed.iter().skip(from).take(inner.height as usize).map(|&(start, end)| Line::from(chars[start..end].iter().collect::<String>())).collect();
     if let Some(takes) = complete::ghost(&app.input).filter(|_| typed.len() == 1 && app.from_end == 0) {
         let space = if app.input.ends_with(' ') { "" } else { " " };
-        lines.iter_mut().for_each(|l| l.spans.push(Span::styled(format!("{space}{takes}"), fg(GREY))));
+        lines.iter_mut().for_each(|l| l.spans.push(Span::styled(format!("{space}{takes}"), fg(ZW_GREY))));
     }
     frame.render_widget(Paragraph::new(lines).block(block), input);
     app.box_at = (inner.x, inner.y, from, inner.height);
@@ -722,7 +725,7 @@ fn draw_input_and_overlays(frame: &mut Frame, app: &mut App, middle: Rect, input
         frame.set_cursor_position(Position::new(inner.x + column as u16, inner.y + (row - from) as u16));
     }
     suggestions(frame, middle, app);
-    frame.render_widget(Paragraph::new(hint_text).style(fg(GREY)), hint);
+    frame.render_widget(Paragraph::new(hint_text).style(fg(ZW_GREY)), hint);
     if app.ask.is_none() {
         overlay(frame, app);
     }
@@ -732,7 +735,7 @@ fn draw_calendar(frame: &mut Frame, area: Rect, app: &App) {
     let (year, month, today_d) = desk::today_parts();
     let (first_wd, days) = desk::month_meta(year, month);
     let title = format!("{} {year}", desk::month_name(month));
-    let mut lines = vec![Line::from(Span::styled(" Su Mo Tu We Th Fr Sa", fg(GREY)))];
+    let mut lines = vec![Line::from(Span::styled(" Su Mo Tu We Th Fr Sa", fg(ZW_GREY)))];
     let mut row_spans: Vec<Span> = Vec::new();
     for _ in 0..first_wd {
         row_spans.push(Span::raw("   "));
@@ -740,11 +743,11 @@ fn draw_calendar(frame: &mut Frame, area: Rect, app: &App) {
     for d in 1..=days {
         let ymd = format!("{year:04}-{month:02}-{d:02}");
         let style = if d == today_d {
-            fg(YELLOW).bold().reversed()
+            fg(ZW_ACCENT).bold().reversed()
         } else if app.desk.has_day_activity(&ymd) {
-            fg(AQUA).bold()
+            fg(ZW_AQUA).bold()
         } else {
-            fg(WHITE)
+            fg(ZW_WHITE)
         };
         row_spans.push(Span::styled(format!("{d:>3}"), style));
         if (first_wd + d) % 7 == 0 {
@@ -757,21 +760,21 @@ fn draw_calendar(frame: &mut Frame, area: Rect, app: &App) {
     let today_s = desk::today_ymd();
     let mut upcoming = app.desk.events.iter().filter(|e| e.date >= today_s).peekable();
     if upcoming.peek().is_some() {
-        lines.push(Line::from(Span::styled("Upcoming:", fg(GREY))));
+        lines.push(Line::from(Span::styled("Upcoming:", fg(ZW_GREY))));
         for ev in upcoming.take(3) {
             lines.push(Line::from(vec![
-                Span::styled(format!("{} {} ", &ev.date[5..], ev.time), fg(AQUA)),
-                Span::styled(ev.title.clone(), fg(WHITE)),
+                Span::styled(format!("{} {} ", &ev.date[5..], ev.time), fg(ZW_AQUA)),
+                Span::styled(ev.title.clone(), fg(ZW_WHITE)),
             ]));
         }
     } else {
-        lines.push(Line::from(Span::styled("No synced events (/cal add)", fg(GREY))));
+        lines.push(Line::from(Span::styled("No synced events (/cal add)", fg(ZW_GREY))));
     }
-    frame.render_widget(Paragraph::new(lines).block(panel(&title, AQUA)), area);
+    frame.render_widget(Paragraph::new(lines).block(panel(&title, ZW_AQUA)), area);
 }
 
 fn draw_tasks(frame: &mut Frame, area: Rect, app: &App) {
-    let colour = if app.desk_focus == DeskFocus::Tasks { YELLOW } else { GREY };
+    let colour = if app.desk_focus == DeskFocus::Tasks { ZW_ACCENT } else { ZW_GREY };
     let mut lines: Vec<Line> = app
         .desk
         .tasks
@@ -780,27 +783,27 @@ fn draw_tasks(frame: &mut Frame, area: Rect, app: &App) {
         .map(|(i, t)| {
             let selected = app.desk_focus == DeskFocus::Tasks && i == app.task_pick;
             let badge_colour = match t.state {
-                TaskState::Empty => WHITE,
-                TaskState::Half => AQUA,
-                TaskState::Done => GREEN,
-                TaskState::Removed => GREY,
+                TaskState::Empty => ZW_WHITE,
+                TaskState::Half => ZW_AQUA,
+                TaskState::Done => ZW_GREEN,
+                TaskState::Removed => ZW_GREY,
             };
-            let mut text_style = if t.state == TaskState::Removed { fg(GREY) } else { fg(WHITE) };
+            let mut text_style = if t.state == TaskState::Removed { fg(ZW_GREY) } else { fg(ZW_WHITE) };
             if selected {
-                text_style = fg(YELLOW).bold().reversed();
+                text_style = fg(ZW_ACCENT).bold().reversed();
             }
             let mut spans = vec![
                 Span::styled(format!("{} ", t.state.badge()), fg(badge_colour).bold()),
                 Span::styled(t.text.clone(), text_style),
             ];
             if !t.note.is_empty() {
-                spans.push(Span::styled(format!("  | {}", t.note), fg(GREY)));
+                spans.push(Span::styled(format!("  | {}", t.note), fg(ZW_GREY)));
             }
             Line::from(spans)
         })
         .collect();
     if lines.is_empty() {
-        lines.push(Line::from(Span::styled("No tasks yet (/task add ...)", fg(GREY))));
+        lines.push(Line::from(Span::styled("No tasks yet (/task add ...)", fg(ZW_GREY))));
     }
     frame.render_widget(Paragraph::new(lines).block(panel("Tasks", colour)), area);
 }
@@ -819,7 +822,7 @@ fn draw_rooms_and_reminders(frame: &mut Frame, area: Rect, app: &App) -> Option<
         let [a, b] = Layout::horizontal([Constraint::Min(10), Constraint::Length(26)]).areas(area);
         (a, b)
     };
-    let r_col = if app.desk_focus == DeskFocus::Rooms { YELLOW } else { GREY };
+    let r_col = if app.desk_focus == DeskFocus::Rooms { ZW_ACCENT } else { ZW_GREY };
     let mut r_lines: Vec<Line> = app
         .desk
         .rooms
@@ -827,23 +830,23 @@ fn draw_rooms_and_reminders(frame: &mut Frame, area: Rect, app: &App) -> Option<
         .enumerate()
         .map(|(i, r)| {
             let selected = app.desk_focus == DeskFocus::Rooms && i == app.room_pick;
-            let style = if selected { fg(YELLOW).bold().reversed() } else { fg(WHITE) };
+            let style = if selected { fg(ZW_ACCENT).bold().reversed() } else { fg(ZW_WHITE) };
             let mut spans = vec![Span::styled(r.name.clone(), style)];
             if !r.status.is_empty() {
-                spans.push(Span::styled(format!(": {}", r.status), fg(GREY)));
+                spans.push(Span::styled(format!(": {}", r.status), fg(ZW_GREY)));
             }
             Line::from(spans)
         })
         .collect();
     if r_lines.is_empty() {
-        r_lines.push(Line::from(Span::styled("No rooms yet (/room add ...)", fg(GREY))));
+        r_lines.push(Line::from(Span::styled("No rooms yet (/room add ...)", fg(ZW_GREY))));
     }
     frame.render_widget(Paragraph::new(r_lines).block(panel("Rooms", r_col)), r_area);
 
-    let rem_col = if app.desk_focus == DeskFocus::Reminders { YELLOW } else { GREY };
+    let rem_col = if app.desk_focus == DeskFocus::Reminders { ZW_ACCENT } else { ZW_GREY };
     if !app.desk.reminders_open {
         let open_count = app.desk.reminders.iter().filter(|r| !r.done).count();
-        let bar = Line::from(Span::styled(format!(" {open_count} hidden (/remind)"), fg(GREY)));
+        let bar = Line::from(Span::styled(format!(" {open_count} hidden (/remind)"), fg(ZW_GREY)));
         frame.render_widget(Paragraph::new(bar).block(panel("Reminders", rem_col)), rem_area);
         return None;
     }
@@ -855,13 +858,13 @@ fn draw_rooms_and_reminders(frame: &mut Frame, area: Rect, app: &App) -> Option<
         .map(|(i, r)| {
             let selected = app.desk_focus == DeskFocus::Reminders && i == app.remind_pick;
             let mark = if r.done { "[x]" } else { "[ ]" };
-            let style = if selected { fg(YELLOW).bold().reversed() } else if r.done { fg(GREY) } else { fg(WHITE) };
+            let style = if selected { fg(ZW_ACCENT).bold().reversed() } else if r.done { fg(ZW_GREY) } else { fg(ZW_WHITE) };
             let when = if r.when.is_empty() { String::new() } else { format!("{} ", r.when) };
-            Line::from(vec![Span::styled(format!("{mark} "), fg(if r.done { GREEN } else { AQUA })), Span::styled(format!("{when}{}", r.text), style)])
+            Line::from(vec![Span::styled(format!("{mark} "), fg(if r.done { ZW_GREEN } else { ZW_AQUA })), Span::styled(format!("{when}{}", r.text), style)])
         })
         .collect();
     if rem_lines.is_empty() {
-        rem_lines.push(Line::from(Span::styled("No reminders (/remind add)", fg(GREY))));
+        rem_lines.push(Line::from(Span::styled("No reminders (/remind add)", fg(ZW_GREY))));
     }
     frame.render_widget(Paragraph::new(rem_lines).block(panel("Reminders", rem_col)), rem_area);
     Some(r_area)
@@ -869,6 +872,8 @@ fn draw_rooms_and_reminders(frame: &mut Frame, area: Rect, app: &App) -> Option<
 
 pub fn draw_main(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
+    // true black backdrop, the Zwake look
+    frame.buffer_mut().set_style(area, Style::new().bg(rgb(ZW_BG)));
     app.desk_geom = DeskGeom::default();
     app.input_width = (area.width as usize).saturating_sub(3).max(1);
     let typed = input::rows(&app.input, app.input_width);
@@ -905,26 +910,30 @@ pub fn draw_main(frame: &mut Frame, app: &mut App) {
         .map(|m| m.model_label())
         .unwrap_or_else(|| "Claude".into());
     let timer_tag = if app.timer.running {
-        tag(format!("TIMER {} RUN", app.timer.display()), GREEN)
+        tag(format!("TIMER {} RUN", app.timer.display()), ZW_GREEN)
     } else {
-        tag(format!("TIMER {}", app.timer.display()), GREY)
+        tag(format!("TIMER {}", app.timer.display()), ZW_GREY)
     };
     let mut title = vec![
-        tag("MAIN DESK", AQUA),
-        Span::styled(format!("  {desk_model}  "), fg(WHITE)),
+        tag("MAIN DESK", ZW_AQUA),
+        Span::styled(format!("  {desk_model}  "), fg(ZW_WHITE)),
         timer_tag,
         Span::raw(" "),
     ];
+    if app.allow {
+        title.push(tag("ALLOW", ZW_RED));
+        title.push(Span::raw(" "));
+    }
     if app.ask.is_some() || app.room_question.is_some() || app.rooms.get(app.chat).is_some_and(|r| r.needs_you) {
-        title.push(tag("NEED ENG.AWNI", RED));
+        title.push(tag("NEED ENG.AWNI", ZW_RED));
         title.push(Span::raw(" "));
     }
     for (room, stage) in app.room_job_badges() {
-        title.push(tag(format!("{}: {stage}", room.to_uppercase()), AQUA));
+        title.push(tag(format!("{}: {stage}", room.to_uppercase()), ZW_AQUA));
         title.push(Span::raw(" "));
     }
     if app.cal_syncing {
-        title.push(Span::styled("syncing cal...", fg(AQUA)));
+        title.push(Span::styled("syncing cal...", fg(ZW_AQUA)));
     }
     frame.render_widget(Paragraph::new(Line::from(title)), header);
 
@@ -1006,7 +1015,7 @@ mod tests {
             app.note(&format!("line {i}"));
         }
         let bottom = screen(120, 30, &mut app);
-        assert!(bottom.contains("line 59") && !bottom.contains("more below") && bottom.contains("ASKS IF RISKY"));
+        assert!(bottom.contains("line 59") && !bottom.contains("more below") && bottom.contains("WARNS IF RISKY"));
         for _ in 0..3 {
             app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         }

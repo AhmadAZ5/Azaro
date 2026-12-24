@@ -1,16 +1,21 @@
-//! Lightweight HTML viewer engine built from scratch (no JS, no browser engine).
+//! Lightweight HTML viewer engine built from scratch (no browser engine).
+//! Pages that draw themselves with scripts go through `script` and `live` instead.
 //! Parses HTML into styled blocks/runs, paginates cleanly into 640x842 pt pages,
 //! and supports band rendering, text extraction for search/copy, links, and anchors.
+
+pub mod live;
 
 use crate::platform;
 use crate::text::{Glyph, LinkTarget, PageLink};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::sync::Arc;
 use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, PathSegment, Pixmap, Rect as SkRect, Stroke, StrokeDash, Transform};
 use ttf_parser::{Face, OutlineBuilder};
 
 pub const PAGE_W: f64 = 640.0;
+pub const LIVE_W: f64 = 855.0;
 pub const PAGE_H: f64 = 842.0;
 const MARGIN_X: f32 = 44.0;
 const MARGIN_Y: f32 = 42.0;
@@ -29,6 +34,16 @@ enum FaceKind {
     Bold,
     Italic,
     Mono,
+    /// signs the text fonts lack, only loaded for pages with scripts
+    Sym,
+}
+
+/// One font file for each FaceKind, shared by every layout of a page.
+pub type Fonts = Arc<[Option<Vec<u8>>; 5]>;
+
+pub fn load_fonts() -> Fonts {
+    let (reg, bold, ital, mono) = platform::doc_fonts();
+    Arc::new([reg, bold, ital, mono, None])
 }
 
 #[derive(Clone)]
@@ -67,6 +82,21 @@ enum Item {
     Text { x: f32, baseline: f32, top: f32, bottom: f32, width: f32, text: String, style: Style },
 }
 
+fn same_item(a: &Item, b: &Item) -> bool {
+    match (a, b) {
+        (Item::Rect { r: r1, color: c1 }, Item::Rect { r: r2, color: c2 }) => r1 == r2 && c1 == c2,
+        (
+            Item::Path { path: p1, bounds: b1, fill: f1, stroke: s1 },
+            Item::Path { path: p2, bounds: b2, fill: f2, stroke: s2 },
+        ) => b1 == b2 && f1 == f2 && s1 == s2 && p1.verbs() == p2.verbs() && p1.points() == p2.points(),
+        (
+            Item::Text { x: x1, baseline: bl1, top: t1, bottom: bt1, width: w1, text: tx1, style: st1 },
+            Item::Text { x: x2, baseline: bl2, top: t2, bottom: bt2, width: w2, text: tx2, style: st2 },
+        ) => x1 == x2 && bl1 == bl2 && t1 == t2 && bt1 == bt2 && w1 == w2 && tx1 == tx2 && st1.same(st2),
+        _ => false,
+    }
+}
+
 // No stored glyphs: at 20 bytes per character they were most of an HTML file's memory.
 // extract_text rebuilds them from the text items for the one page that needs them.
 #[derive(Default)]
@@ -76,6 +106,8 @@ struct HtmlPage {
     // A finished page keeps its items deflated here and `items` is empty: live items cost
     // about 14 bytes per byte of HTML, packed ones about 1, so big HTML fits the memory limit.
     packed: Option<Vec<u8>>,
+    /// places that react to the mouse, only on pages with scripts
+    hits: Vec<live::Hit>,
 }
 
 impl HtmlPage {
@@ -96,9 +128,10 @@ impl HtmlPage {
 
 pub struct HtmlDoc {
     pub title: String,
+    pub width: f64,
     pages: Vec<HtmlPage>,
     anchors: HashMap<String, (usize, f64)>,
-    fonts: [Option<Vec<u8>>; 4],
+    fonts: Fonts,
 }
 
 impl HtmlDoc {
@@ -113,7 +146,7 @@ impl HtmlDoc {
             Ok(s) => s,
             Err(e) => e.into_bytes().iter().map(|&b| b as char).collect(),
         };
-        let mut lay = Layout::new(platform::doc_fonts().into());
+        let mut lay = Layout::new(load_fonts());
         lay.limit = limit;
         lay.parse_and_layout(&src);
         match lay.refused.take() {
@@ -124,8 +157,7 @@ impl HtmlDoc {
 
     #[cfg(test)]
     pub fn from_str(src: &str) -> HtmlDoc {
-        let (reg, bold, ital, mono) = platform::doc_fonts();
-        let mut lay = Layout::new([reg, bold, ital, mono]);
+        let mut lay = Layout::new(load_fonts());
         lay.parse_and_layout(src);
         lay.finish()
     }
@@ -138,9 +170,27 @@ impl HtmlDoc {
         self.anchors.get(id).copied()
     }
 
+    /// The innermost element of a page with scripts at a point of `page`.
+    pub fn hit(&self, page: usize, x: f32, y: f32) -> Option<&live::Hit> {
+        let hits = &self.pages.get(page)?.hits;
+        hits.iter().rev().find(|h| x >= h.rect[0] && x < h.rect[2] && y >= h.rect[1] && y < h.rect[3])
+    }
+
+    /// True when `page` draws the same items in both versions, so cached pixels stay valid.
+    pub fn same_page(&self, other: &HtmlDoc, page: usize) -> bool {
+        let (Some(a), Some(b)) = (self.pages.get(page), other.pages.get(page)) else {
+            return false;
+        };
+        if let (Some(pa), Some(pb)) = (&a.packed, &b.packed) {
+            return pa == pb;
+        }
+        let (ia, ib) = (a.items(), b.items());
+        ia.len() == ib.len() && ia.iter().zip(ib.iter()).all(|(x, y)| same_item(x, y))
+    }
+
     pub fn extract_text(&self, page: usize) -> Vec<Glyph> {
         let Some(pg) = self.pages.get(page) else { return Vec::new() };
-        let faces = [FaceKind::Reg, FaceKind::Bold, FaceKind::Italic, FaceKind::Mono].map(|k| self.face_for(k));
+        let faces = [FaceKind::Reg, FaceKind::Bold, FaceKind::Italic, FaceKind::Mono, FaceKind::Sym].map(|k| self.face_for(k));
         let mut cache: HashMap<(FaceKind, char), f32> = HashMap::new();
         let mut out = Vec::new();
         for item in pg.items().iter() {
@@ -170,11 +220,12 @@ impl HtmlDoc {
         let vy0 = y0 as f32 / sc;
         let vx1 = (x0 + w as i32) as f32 / sc;
         let vy1 = (y0 + h as i32) as f32 / sc;
-        let faces: [Option<Face<'_>>; 4] = [
+        let faces: [Option<Face<'_>>; 5] = [
             self.face_for(FaceKind::Reg),
             self.face_for(FaceKind::Bold),
             self.face_for(FaceKind::Italic),
             self.face_for(FaceKind::Mono),
+            self.face_for(FaceKind::Sym),
         ];
 
         let xf = Transform::from_row(sc, 0.0, 0.0, sc, -(x0 as f32), -(y0 as f32));
@@ -473,7 +524,7 @@ struct TagFrame {
 }
 
 struct Layout {
-    fonts: [Option<Vec<u8>>; 4],
+    fonts: Fonts,
     adv_cache: HashMap<(FaceKind, char), f32>,
     pages: Vec<HtmlPage>,
     anchors: HashMap<String, (usize, f64)>,
@@ -505,7 +556,7 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(fonts: [Option<Vec<u8>>; 4]) -> Self {
+    fn new(fonts: Fonts) -> Self {
         Self {
             fonts,
             adv_cache: HashMap::new(),
@@ -544,7 +595,7 @@ impl Layout {
         for pg in &mut self.pages {
             pg.seal();
         }
-        HtmlDoc { title: self.title, pages: self.pages, anchors: self.anchors, fonts: self.fonts }
+        HtmlDoc { title: self.title, width: PAGE_W, pages: self.pages, anchors: self.anchors, fonts: self.fonts }
     }
 
     fn cur_style(&self) -> Style {
@@ -2044,8 +2095,15 @@ fn shift_page_items(pg: &mut HtmlPage, dx: f32, dy: f32) {
     if dx == 0.0 && dy == 0.0 {
         return;
     }
+    shift_items(&mut pg.items, dx, dy);
+    for l in &mut pg.links {
+        l.rect[0] += dx; l.rect[1] += dy; l.rect[2] += dx; l.rect[3] += dy;
+    }
+}
+
+fn shift_items(items: &mut [Item], dx: f32, dy: f32) {
     let xf = Transform::from_translate(dx, dy);
-    for item in &mut pg.items {
+    for item in items {
         match item {
             Item::Rect { r, .. } => {
                 r[0] += dx; r[1] += dy; r[2] += dx; r[3] += dy;
@@ -2060,9 +2118,6 @@ fn shift_page_items(pg: &mut HtmlPage, dx: f32, dy: f32) {
                 *x += dx; *baseline += dy; *top += dy; *bottom += dy;
             }
         }
-    }
-    for l in &mut pg.links {
-        l.rect[0] += dx; l.rect[1] += dy; l.rect[2] += dx; l.rect[3] += dy;
     }
 }
 
@@ -2202,7 +2257,7 @@ fn unpack_items(packed: &[u8]) -> Vec<Item> {
                 let [x, baseline, top, bottom] = r.f4()?;
                 let (width, size) = (r.f()?, r.f()?);
                 let flags = r.b()?;
-                let kind = [FaceKind::Reg, FaceKind::Bold, FaceKind::Italic, FaceKind::Mono][(flags & 3) as usize];
+                let kind = [FaceKind::Reg, FaceKind::Bold, FaceKind::Italic, FaceKind::Mono].get((flags & 7) as usize).copied().unwrap_or(FaceKind::Sym);
                 let color = r.u()?;
                 let bg = r.opt()?;
                 let href = if r.b()? == 1 { Some(r.s()?) } else { None };
@@ -2398,12 +2453,12 @@ fn split_words(s: &str) -> Vec<String> {
     out
 }
 
-fn find_ci(hay: &str, needle_lower: &str) -> Option<usize> {
+pub(crate) fn find_ci(hay: &str, needle_lower: &str) -> Option<usize> {
     let nb = needle_lower.as_bytes();
     hay.as_bytes().windows(nb.len()).position(|w| w.eq_ignore_ascii_case(nb))
 }
 
-fn find_tag_end(s: &str) -> Option<usize> {
+pub(crate) fn find_tag_end(s: &str) -> Option<usize> {
     let mut quote: Option<u8> = None;
     for (i, &b) in s.as_bytes().iter().enumerate() {
         match quote {
@@ -2792,7 +2847,7 @@ fn parse_css_color(v: &str) -> Option<u32> {
     }
 }
 
-fn parse_href(href: &str) -> Option<LinkTarget> {
+pub fn parse_href(href: &str) -> Option<LinkTarget> {
     let h = href.trim();
     if h.is_empty() || h.to_ascii_lowercase().starts_with("javascript:") {
         return None;
@@ -2807,7 +2862,7 @@ fn parse_href(href: &str) -> Option<LinkTarget> {
     Some(LinkTarget::File(h.to_string(), None))
 }
 
-fn decode_entities(s: &str) -> String {
+pub(crate) fn decode_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
     }

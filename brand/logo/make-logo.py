@@ -13,6 +13,7 @@ BLUE = (0x4D, 0x9D, 0xFF)  # app palette blue, takes the red's place in the blac
 AQUA_SHADE, YELLOW_SHADE = (0x00, 0xA8, 0xA2), (0xD9, 0xA4, 0x00)  # edges and shadows of the shaped app icons
 YELLOW_LIGHT, YELLOW_DARK = (0xFF, 0xFB, 0x8F), (0xA8, 0x7B, 0x00)  # bevel of the Files and Reader icons
 AQUA_LIGHT, AQUA_DARK = (0xA0, 0xFF, 0xF9), (0x00, 0x70, 0x6C)  # depth of the Reader icon
+GREY = (0xB8, 0xB8, 0xB8)  # the page edge of the Polish icon, the white page itself is WHITE
 CLEAR = (0, 0, 0, 0)
 
 # The three masters, all straight from the logo you picked (compare-final.png, italic 4)
@@ -26,7 +27,7 @@ AZ_DISSOLVE = pl.az_only(WORD)                   # AZ with the red dissolve, for
 def grid(name, bg=BLACK):
     """Hand placed pixel map: . background, K black, Y yellow, C aqua, R red, y and c their shades, L light and d dark yellow, A light and e dark aqua"""
     rows = (HERE / name).read_text().split()
-    pal = {".": bg, "K": BLACK, "Y": YELLOW, "C": AQUA, "R": RED, "y": YELLOW_SHADE, "c": AQUA_SHADE, "L": YELLOW_LIGHT, "d": YELLOW_DARK, "A": AQUA_LIGHT, "e": AQUA_DARK}
+    pal = {".": bg, "K": BLACK, "Y": YELLOW, "C": AQUA, "R": RED, "y": YELLOW_SHADE, "c": AQUA_SHADE, "L": YELLOW_LIGHT, "d": YELLOW_DARK, "A": AQUA_LIGHT, "e": AQUA_DARK, "W": WHITE, "g": GREY}
     if bg == CLEAR:
         pal = {k: c if len(c) == 4 else c + (255,) for k, c in pal.items()}
     out = Image.new("RGBA" if bg == CLEAR else "RGB", (len(rows[0]), len(rows)))
@@ -40,7 +41,7 @@ FAV16 = grid("fav16.txt")  # hand placed 16 px AZ, auto drawing is mush at this 
 # Azaro Reader, shaped with no box around it so it has a silhouette like other apps (row 1 in brand/pdf-icon/compare-pdf-icon-shape.png).
 # Brand spots (folder, favicon, social) stay on black
 APPS = {app: {int(p.stem[len(app):]): grid(p.relative_to(HERE), CLEAR) for p in (HERE / where).glob(f"{app}[0-9]*.txt")}  # <app><size>.txt
-        for app, where in (("pdf", "."), ("term", "."), ("code", "."), ("files", "apps/files"), ("voice", "apps/voice"), ("zwake-main", "apps/zwake-main"))}  # pdf drawn by brand/pdf-icon/pdf-icon.py, term and code by brand/app-icons/app-icons.py, files by files-icons.py, voice by voice-icons.py, zwake-main by zwake-main-icons.py
+        for app, where in (("pdf", "."), ("term", "."), ("code", "."), ("files", "apps/files"), ("voice", "apps/voice"), ("zwake-main", "apps/zwake-main"), ("polish", "apps/polish"))}  # pdf drawn by brand/pdf-icon/pdf-icon.py, term and code by brand/app-icons/app-icons.py, files by files-icons.py, voice by voice-icons.py, zwake-main by zwake-main-icons.py, polish by polish-icons.py
 
 
 def scale(img, k):
@@ -113,7 +114,7 @@ def bw(img):
     """Black on white version: background white, red dissolve pixels blue, everything else black"""
     out = Image.new(img.mode, img.size)
     if img.mode == "RGBA":  # shaped icon: the shape goes black, its cut-outs and yellow (fold, A bar) white, the background stays clear
-        swap = {CLEAR: CLEAR, BLACK + (255,): WHITE + (255,), YELLOW + (255,): WHITE + (255,), RED + (255,): BLUE + (255,)}
+        swap = {CLEAR: CLEAR, BLACK + (255,): WHITE + (255,), YELLOW + (255,): WHITE + (255,), RED + (255,): BLUE + (255,), WHITE + (255,): WHITE + (255,)}
         out.putdata([swap.get(c, BLACK + (255,)) for c in img.get_flattened_data()])
         return out
     out.putdata([WHITE if c == BLACK else BLUE if c == RED else BLACK for c in img.get_flattened_data()])
@@ -127,7 +128,7 @@ def save(img, rel):
     if rel.startswith("bw/"):
         allowed = {WHITE, BLACK, BLUE}
     elif img.mode == "RGB" or shaped:
-        allowed = {BLACK, YELLOW, AQUA, RED} | ({AQUA_SHADE, YELLOW_SHADE, YELLOW_LIGHT, YELLOW_DARK, AQUA_LIGHT, AQUA_DARK} if shaped else set())
+        allowed = {BLACK, YELLOW, AQUA, RED} | ({AQUA_SHADE, YELLOW_SHADE, YELLOW_LIGHT, YELLOW_DARK, AQUA_LIGHT, AQUA_DARK, WHITE, GREY} if shaped else set())
     else:
         allowed = {(0, 0, 0, 0), (0, 0, 0, 255), (255, 255, 255, 0), (255, 255, 255, 255)}
     if shaped:
@@ -198,7 +199,7 @@ for S in (16, 22, 24, 32, 48, 64, 128, 256, 512):
     save(icon(S), f"app/hicolor/{S}x{S}/apps/azaro.png")
 
 # App icons, each in apps/<folder>/azaro-<folder>.ico
-for app, folder in (("pdf", "pdf"), ("term", "terminal"), ("code", "code"), ("files", "files"), ("voice", "voice"), ("zwake-main", "zwake-main")):
+for app, folder in (("pdf", "pdf"), ("term", "terminal"), ("code", "code"), ("files", "files"), ("voice", "voice"), ("zwake-main", "zwake-main"), ("polish", "polish")):
     save_ico(f"apps/{folder}/azaro-{folder}.ico", [16, 20, 24, 30, 32, 36, 40, 48, 64, 128, 256], draw=lambda S: app_icon(app, S))
     for S in (16, 22, 24, 32, 48, 64, 128, 256, 512):
         save(app_icon(app, S), f"apps/{folder}/hicolor/{S}x{S}/apps/azaro-{folder}.png")

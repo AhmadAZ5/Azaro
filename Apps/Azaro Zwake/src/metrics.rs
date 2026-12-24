@@ -3,11 +3,27 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
+use std::sync::Mutex;
 
 const FILE: &str = "metrics.jsonl";
 
+/// The chat number and the session it is in. /new starts a session, so one chat holds several
+static NOW: Mutex<(usize, String)> = Mutex::new((0, String::new()));
+
+/// Start a fresh session for this chat, what /new and opening a chat do
+pub fn begin(chat: usize) {
+    if let Ok(mut now) = NOW.lock() {
+        *now = (chat, crate::chat::stamp());
+    }
+}
+
 pub fn record(zwake: &Path, mut fact: Value) {
     fact["day"] = json!(&crate::chat::stamp()[..10]);
+    if let Ok(now) = NOW.lock() {
+        fact["chat"] = json!(now.0);
+        fact["session"] = json!(now.1);
+        fact["at"] = json!(&crate::chat::stamp()[11..]);
+    }
     // numbers are a bonus, a full disk must not stop the work
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(zwake.join(FILE)) {
         let _ = writeln!(file, "{fact}");
@@ -64,11 +80,30 @@ pub struct Totals {
     day_tokens: BTreeMap<String, u64>,
     repairs: BTreeMap<String, u64>,
     zwake_ram: u64,
+    sessions: BTreeMap<String, Session>,
+}
+
+/// Everything that happened in one session, in order
+#[derive(Default)]
+struct Session {
+    chat: u64,
+    turns: u64,
+    tokens: u64,
+    secs: u64,
+    cost: f64,
+    picks: u64,
+    passed: u64,
+    failed: u64,
+    repairs: u64,
+    events: Vec<String>,
 }
 
 pub fn totals(facts: &[Value]) -> Totals {
     let mut t = Totals::default();
     for fact in facts {
+        if let Some(id) = fact["session"].as_str() {
+            session_line(t.sessions.entry(id.to_string()).or_default(), fact);
+        }
         match fact["t"].as_str() {
             Some("turn") => {
                 let who = fact["who"].as_str().unwrap_or("?").to_string();
@@ -112,6 +147,42 @@ pub fn totals(facts: &[Value]) -> Totals {
         }
     }
     t
+}
+
+fn session_line(s: &mut Session, fact: &Value) {
+    s.chat = fact["chat"].as_u64().unwrap_or(0);
+    let at = fact["at"].as_str().unwrap_or("");
+    let text = |key: &str| fact[key].as_str().unwrap_or("?").to_string();
+    let event = match fact["t"].as_str() {
+        Some("turn") => {
+            let usage = &fact["usage"];
+            let sum: u64 = KINDS.iter().map(|(k, _)| usage[*k].as_u64().unwrap_or(0)).sum();
+            s.turns += 1;
+            s.tokens += sum;
+            s.secs += fact["secs"].as_u64().unwrap_or(0);
+            s.cost += usage["cost"].as_f64().unwrap_or(0.0);
+            format!("turn {} on {}, {}s, {} tokens", text("who"), text("model"), fact["secs"].as_u64().unwrap_or(0), short(sum))
+        }
+        Some("pick") => {
+            s.picks += 1;
+            format!("filter picked {} ({})", text("model"), text("reason"))
+        }
+        Some("step") => format!("autopilot {}", text("stage")),
+        Some("job") => {
+            let repairs = fact["repairs"].as_u64().unwrap_or(0);
+            s.repairs += repairs;
+            if fact["passed"] == true {
+                s.passed += 1;
+            } else {
+                s.failed += 1;
+            }
+            format!("build {} after {repairs} repairs", if fact["passed"] == true { "passed" } else { "failed" })
+        }
+        Some("you") => "you wrote".into(),
+        Some("ask") => "approval asked".into(),
+        _ => return,
+    };
+    s.events.push(format!("{at}  {event}"));
 }
 
 fn short(n: u64) -> String {
@@ -246,6 +317,27 @@ fn in_order(map: &BTreeMap<String, u64>) -> Vec<(String, u64)> {
     map.iter().map(|(k, v)| (k.clone(), *v)).collect()
 }
 
+/// A compare table and then each session as a timeline, newest first. Plain text rows, Azaro Reader has no tables
+fn sessions_view(t: &Totals) -> String {
+    if t.sessions.is_empty() {
+        return "<h2>Sessions</h2><p>nothing yet, sessions are noted from now on and /new starts a new one</p>".into();
+    }
+    let mut out = String::from("<h2>Compare sessions</h2>");
+    let head = "chat  session  turns  tokens  secs  picks  passed/failed  repairs";
+    out.push_str(&format!("<p><b>{head}</b></p>"));
+    for (id, s) in t.sessions.iter().rev().take(30) {
+        let row = format!("{}  {}  {}  {}  {}  {}  {}/{}  {}", s.chat, id, s.turns, short(s.tokens), s.secs, s.picks, s.passed, s.failed, s.repairs);
+        out.push_str(&format!("<p>{}</p>", escape(&row)));
+    }
+    for (id, s) in t.sessions.iter().rev().take(10) {
+        out.push_str(&format!("<h2>Chat {} session {}</h2>", s.chat, escape(id)));
+        for e in s.events.iter().take(200) {
+            out.push_str(&format!("<p>{}</p>", escape(e)));
+        }
+    }
+    out
+}
+
 /// One page, no scripts and nothing from the internet
 pub fn page(t: &Totals) -> String {
     // Gemini gives no price, a zero would read as free
@@ -279,11 +371,12 @@ pub fn page(t: &Totals) -> String {
         line("Tokens by day", &in_order(&t.day_tokens)),
     ]
     .concat();
+    let sessions = sessions_view(t);
     let note = if t.uncounted > 0 { format!("<p>{} turns reported no tokens, so they are missing from the token charts</p>", t.uncounted) } else { String::new() };
     format!(
         "<!doctype html><html><head><meta charset='utf-8'><title>Zwake metrics</title><style>\
          body{{font:15px system-ui,sans-serif;background:#fff;color:#000;max-width:{WIDE}px;margin:32px auto;padding:0 16px}}svg{{max-width:100%;height:auto;display:block}}h2{{font-size:15px;margin:28px 0 8px}}\
-         </style></head><body><h1>Zwake metrics</h1><p>This project, since metrics began. It counts what Zwake used, it does not yet compare that with working without Zwake</p>{note}{}{charts}</body></html>",
+         </style></head><body><h1>Zwake metrics</h1><p>This project, since metrics began. It counts what Zwake used, it does not yet compare that with working without Zwake</p>{note}{}{charts}{sessions}</body></html>",
         chart("Totals", 120, &tiles)
     )
 }
@@ -309,6 +402,9 @@ mod tests {
         assert!(!["<table", "dasharray", "transform", "<ul"].iter().any(|no| html.contains(no)));
         assert!(pie("p", &[("a".into(), 1), ("b".into(), 3)]).contains("<polygon points='80,80"));
         assert!(page(&totals(&[])).contains("nothing yet"));
+        let tagged = [json!({"t": "pick", "model": "haiku", "reason": "small", "session": "s1", "chat": 2, "at": "10-00-00"}), json!({"t": "step", "stage": "BUILD", "session": "s1", "chat": 2, "at": "10-00-01"})];
+        let view = page(&totals(&tagged));
+        assert!(view.contains("filter picked haiku") && view.contains("autopilot BUILD") && view.contains("Chat 2 session s1"));
         assert!(claude_usage(&json!({})).is_none() && acp_usage(&json!({"stopReason": "end_turn"})).is_none());
     }
 }

@@ -343,7 +343,7 @@ pub fn run_command_with_timeout(mut command: Command, stdin_text: &str, timeout:
 
 /// One-word haiku classification with strict no-tools flags and a short timeout
 pub fn ask_haiku(task: &str, timeout: Duration) -> Option<String> {
-    let mut command = Command::new(claude::program());
+    let mut command = link::new_hidden(claude::program());
     command
         .args([
             "-p",
@@ -418,11 +418,11 @@ mod tests {
     #[test]
     fn timeout_kills_slow_classifier_and_falls_back_quickly() {
         let mut cmd = if cfg!(windows) {
-            let mut c = Command::new("cmd");
+            let mut c = crate::link::new_hidden("cmd");
             c.args(["/C", "ping -n 10 127.0.0.1 > nul"]);
             c
         } else {
-            let mut c = Command::new("sh");
+            let mut c = crate::link::new_hidden("sh");
             c.args(["-c", "sleep 10"]);
             c
         };

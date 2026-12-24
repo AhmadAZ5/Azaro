@@ -12,9 +12,9 @@ A very light PDF and HTML reader and editor.
 
 ## Status
 
-Version 0.2, early but usable on Windows: tabs, thumbnails, search, session restore, and edits (highlight, underline, strike out, ink, boxes, ellipses, sticky notes, typed text boxes) saved into the PDF so other readers show them. The engine draws vector graphics, TrueType and CFF text, system font stand-ins for fonts that are not embedded, and JPEG and Flate images. Black and white fax style scans (CCITT) are not supported yet.
+Version 0.2, early but usable on Windows: tabs (drag to reorder within a window, drag between open Reader windows, or drag out to open a new window without reloading the active document while keeping the 50 MB memory cap per window and process), thumbnails, search, session restore, and edits (highlight, underline, strike out, ink, boxes, ellipses, sticky notes, typed text boxes) saved into the PDF so other readers show them. The engine draws vector graphics, TrueType and CFF text, system font stand-ins for fonts that are not embedded, and JPEG and Flate images. Black and white fax style scans (CCITT) are not supported yet.
 
-HTML viewer: shows static HTML and SVG, SVG `transform` and `stroke-dasharray` included. The Zwake metrics page also gets its page styles: summary tiles, rounded cards, legend squares, bar tables, pie charts, and chart titles kept with their charts across page breaks. Other HTML files do not get `<style>` rules, so their layout stays plain and readable.
+HTML viewer: shows static and interactive HTML, SVG and canvas visuals. Pages with inline `<script>` tags run in the Reader's own small JavaScript engine (no external JS crate, 8 MB script heap cap, step/time/string/recursion limits, no file/network/process access), supporting DOM queries, events, form controls, `localStorage` and live SVG/CSS updates; files over 2 MB or using unsupported syntax fall back to the plain HTML view. Static pages keep plain readable layout, while the Zwake metrics page keeps its dashboard styles. See [docs/Script Engine.md](docs/Script%20Engine.md).
 
 Shortcuts: Ctrl+O open, Ctrl+W close tab, Ctrl+Tab switch tab, Ctrl+F search (Enter or F3 next, Shift+Enter previous), Ctrl+G go to page, Ctrl+Z and Ctrl+Y undo and redo, Ctrl+S save edits, Ctrl+Shift+S save a copy, Ctrl+0, 1, 2 fit page, 100%, fit width, Esc back to the select tool.
 

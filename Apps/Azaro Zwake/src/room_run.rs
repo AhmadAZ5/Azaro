@@ -502,6 +502,7 @@ where
                         break;
                     }
                     cfg.send(RoomEvent::Stage(pipeline.label()));
+                    metrics::record(&store.zwake, json!({"t": "step", "stage": pipeline.label(), "who": who}));
                     if pipeline.stage == Stage::Score {
                         pipeline.changed = changed_files(&cfg.room_path, pipeline.save.as_deref());
                     }
@@ -519,6 +520,7 @@ where
                 }
                 Next::Check(command) => {
                     cfg.send(RoomEvent::Stage(pipeline.label()));
+                    metrics::record(&store.zwake, json!({"t": "step", "stage": pipeline.label()}));
                     let (passed, output) = run_allowed(&cfg, &mut check_runner, &command);
                     if cfg.cancelled() {
                         return cfg.send(RoomEvent::Finished { confirmed: false, summary: "stopped".into(), stopped: true });
@@ -611,6 +613,20 @@ mod tests {
     use crate::store::tests::scratch;
     use std::fs;
     use std::sync::mpsc::Receiver;
+
+    #[test]
+    fn room_briefing_carries_zwake_md_and_still_points_to_agents_md() {
+        let root = scratch();
+        let (room, data) = (root.join("room_zwake"), root.join("data"));
+        fs::create_dir_all(&room).unwrap();
+        let store = Store::open(&room, &data).unwrap();
+        fs::write(data.join("shared/ZWAKE.md"), "always say go").unwrap();
+        let team = resolve_team(&store);
+        let text = room_briefing(&team[0], &team, &store);
+        assert!(text.contains("## ZWAKE.md rules\nalways say go") && text.contains("Read AGENTS.md first if present"));
+        fs::write(data.join("shared/ZWAKE.md"), "").unwrap();
+        assert!(!room_briefing(&team[0], &team, &store).contains("ZWAKE.md rules"));
+    }
 
     #[test]
     fn resolves_team_initializes_default_or_resumes_last_and_picks_head() {

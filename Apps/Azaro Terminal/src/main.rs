@@ -1,6 +1,7 @@
 // No console window behind the terminal in release builds
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod colors;
 mod draw;
 mod font;
 mod keys;
@@ -34,6 +35,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{UserAttentionType, Window, WindowId};
 
+use colors::{Palette, Theme};
 use draw::{Canvas, Icon, NoteRow, SideItem};
 use layout::{Node, Rect};
 use pane::{Pane, Size, UserEvent};
@@ -78,6 +80,8 @@ struct App {
     panel: bool,
     settings_open: bool,
     settings: Settings,
+    palette: Palette,
+    color_note: Option<String>,
     last_sound: Option<Instant>,
     renaming: Option<String>,
     mods: ModifiersState,
@@ -132,7 +136,12 @@ fn main() {
     // a path with spaces must arrive as one program, not as several words
     let first_shell = args.next().map(|p| tty::Shell::new(if p.contains(' ') { format!("\"{p}\"") } else { p }, args.collect()));
     // a script run neither reads nor writes your settings, and makes no sound
-    let settings = if script.is_some() { Settings { sound: false, done_rings: false, stats: false, sidebar: false } } else { Settings::load() };
+    let settings = if script.is_some() { Settings { sound: false, done_rings: false, stats: false, sidebar: false, theme: Theme::Azaro } } else { Settings::load() };
+    let (palette, color_note) = if script.is_some() {
+        (Palette::from_theme(settings.theme), None)
+    } else {
+        Palette::load(settings.theme)
+    };
     let mut app = App {
         proxy: el.create_proxy(),
         first_shell,
@@ -148,6 +157,8 @@ fn main() {
         panel: false,
         settings_open: false,
         settings,
+        palette,
+        color_note,
         last_sound: None,
         renaming: None,
         mods: ModifiersState::empty(),
@@ -742,13 +753,35 @@ impl App {
         let pad = self.pad();
         let (cw, ch) = (self.fonts.cell_w as i32, self.fonts.cell_h as i32);
         if self.settings_open {
-            let (bx, rows) = draw::settings_rects(settings::TOGGLES.len(), self.area(), cw, ch, pad);
-            if let Some(i) = rows.iter().position(|r| r.contains(x, y)) {
+            let l = draw::settings_rects(settings::TOGGLES.len(), self.area(), cw, ch, pad);
+            if let Some(i) = l.rows.iter().position(|r| r.contains(x, y)) {
                 let v = (settings::TOGGLES[i].1)(&mut self.settings);
                 *v = !*v;
                 return self.settings_changed();
             }
-            if bx.contains(x, y) {
+            if let Some((_, theme)) = l.themes.iter().find(|(r, _)| r.contains(x, y)) {
+                self.settings.theme = *theme;
+                self.palette = Palette::from_theme(*theme);
+                self.palette.save();
+                self.color_note = Some(format!("Theme: {} (saved to colors.txt)", theme.label()));
+                return self.settings_changed();
+            }
+            if l.edit_colors.contains(x, y) {
+                if let Some(path) = self.palette.ensure_file() {
+                    platform::open_file(&path);
+                    self.color_note = Some("Opened colors.txt - save then click Reload colors".into());
+                } else {
+                    self.color_note = Some("Could not create colors.txt here".into());
+                }
+                return self.redraw();
+            }
+            if l.reload_colors.contains(x, y) {
+                let (pal, err) = Palette::load(self.settings.theme);
+                self.palette = pal;
+                self.color_note = Some(err.unwrap_or_else(|| "Reloaded colors.txt".into()));
+                return self.redraw();
+            }
+            if l.panel.contains(x, y) {
                 return;
             }
             self.settings_open = false;
@@ -839,11 +872,11 @@ impl App {
         let (win, pad, head) = (self.window_rect(), self.pad(), self.head());
         let (Some((id, r)), Some(out)) = (self.pane_rects().first().copied(), self.script.as_ref().map(|s| s.out.clone())) else { return Err("nothing to picture".into()) };
         let Some(p) = self.panes.get(&id) else { return Err("nothing to picture".into()) };
-        let mut pixels = vec![draw::BG; win.w.max(0) as usize * win.h.max(0) as usize];
+        let mut pixels = vec![self.palette.bg; win.w.max(0) as usize * win.h.max(0) as usize];
         let mut cv = Canvas { buf: &mut pixels, w: win.w.max(0) as usize, h: win.h.max(0) as usize };
         let title = p.real_title().unwrap_or(TITLE);
-        draw::header(&mut cv, &mut self.fonts, r, pad, p.activity.status(Instant::now(), false), title, None, true, false);
-        draw::pane(&mut cv, &mut self.fonts, p, Rect { y: r.y + head, h: r.h - head, ..r }, pad, true);
+        draw::header(&mut cv, &mut self.fonts, r, pad, p.activity.status(Instant::now(), false), title, None, true, false, &self.palette);
+        draw::pane(&mut cv, &mut self.fonts, p, Rect { y: r.y + head, h: r.h - head, ..r }, pad, true, &self.palette);
         script::save_png(&out.join(format!("{name}.png")), &pixels, win.w as u32, win.h as u32)?;
         std::fs::write(out.join(format!("{name}.txt")), self.screen().join("\n")).map_err(|e| e.to_string())
     }
@@ -970,9 +1003,9 @@ impl App {
         let mut cv = Canvas { buf: &mut buf, w: bw.get() as usize, h: bh.get() as usize };
         if full {
             // the area shows through the gaps between panes as the dividers
-            cv.rect(area, draw::BORDER);
+            cv.rect(area, self.palette.border);
             if let Some(side) = side {
-                draw::sidebar(&mut cv, &mut self.fonts, side, pad, &items, self.renaming.as_deref(), unread, self.stats.as_ref(), self.settings.stats);
+                draw::sidebar(&mut cv, &mut self.fonts, side, pad, &items, self.renaming.as_deref(), unread, self.stats.as_ref(), self.settings.stats, &self.palette);
             }
         }
         let mut damage = Vec::new();
@@ -986,18 +1019,18 @@ impl App {
             let mem = p.mem.map(procmem::human);
             let status = p.activity.status(now, p.unread);
             let side_btn = !side_shown && r.x == area.x && r.y == area.y;
-            draw::header(&mut cv, &mut self.fonts, *r, pad, status, title, mem.as_deref(), is_focus, side_btn);
-            draw::pane(&mut cv, &mut self.fonts, p, Rect { y: r.y + head, h: r.h - head, ..*r }, pad, self.focused && is_focus);
-            if let Some(c) = draw::ring_color(status, done_rings) {
+            draw::header(&mut cv, &mut self.fonts, *r, pad, status, title, mem.as_deref(), is_focus, side_btn, &self.palette);
+            draw::pane(&mut cv, &mut self.fonts, p, Rect { y: r.y + head, h: r.h - head, ..*r }, pad, self.focused && is_focus, &self.palette);
+            if let Some(c) = draw::ring_color(status, done_rings, &self.palette) {
                 cv.frame(*r, ring, c);
             }
             damage.push(*r);
         }
         if self.panel {
-            draw::panel(&mut cv, &mut self.fonts, area, pad, &notes);
+            draw::panel(&mut cv, &mut self.fonts, area, pad, &notes, &self.palette);
         }
         if self.settings_open {
-            draw::settings_panel(&mut cv, &mut self.fonts, area, pad, &toggles);
+            draw::settings_panel(&mut cv, &mut self.fonts, area, pad, &toggles, self.settings.theme, &self.palette, self.color_note.as_deref());
         }
         let damage: Vec<softbuffer::Rect> = damage
             .iter()
@@ -1166,7 +1199,7 @@ impl ApplicationHandler<UserEvent> for App {
                     Event::ClipboardStore(_, s) => platform::set_clipboard(&s),
                     Event::ClipboardLoad(_, f) => p.send(f(&platform::get_clipboard().unwrap_or_default()).into_bytes()),
                     Event::ColorRequest(i, f) => {
-                        let c = draw::by_index(p.term.lock().colors(), i);
+                        let c = draw::by_index(p.term.lock().colors(), i, &self.palette);
                         p.send(f(Rgb { r: (c >> 16) as u8, g: (c >> 8) as u8, b: c as u8 }).into_bytes());
                     }
                     Event::TextAreaSizeRequest(f) => {

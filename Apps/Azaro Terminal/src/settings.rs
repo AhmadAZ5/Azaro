@@ -2,17 +2,20 @@
 
 use std::path::PathBuf;
 
+use crate::colors::Theme;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Settings {
     pub sound: bool,
     pub done_rings: bool,
     pub stats: bool,
     pub sidebar: bool,
+    pub theme: Theme,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { sound: true, done_rings: true, stats: true, sidebar: true }
+        Settings { sound: true, done_rings: true, stats: true, sidebar: true, theme: Theme::Azaro }
     }
 }
 
@@ -31,8 +34,15 @@ impl Settings {
         let mut s = Settings::default();
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
+            let key = k.trim();
+            if key == "theme" {
+                if let Some(t) = Theme::from_key(v) {
+                    s.theme = t;
+                }
+                continue;
+            }
             let on = matches!(v.trim(), "on" | "true" | "yes");
-            if let Some(i) = KEYS.iter().position(|key| *key == k.trim()) {
+            if let Some(i) = KEYS.iter().position(|known| *known == key) {
                 *TOGGLES[i].1(&mut s) = on;
             }
         }
@@ -40,7 +50,9 @@ impl Settings {
     }
 
     pub fn to_text(mut self) -> String {
-        KEYS.iter().enumerate().map(|(i, k)| format!("{k} = {}\n", if *TOGGLES[i].1(&mut self) { "on" } else { "off" })).collect()
+        let mut out: String = KEYS.iter().enumerate().map(|(i, k)| format!("{k} = {}\n", if *TOGGLES[i].1(&mut self) { "on" } else { "off" })).collect();
+        out.push_str(&format!("theme = {}\n", self.theme.key()));
+        out
     }
 
     pub fn load() -> Settings {
@@ -68,10 +80,10 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let s = Settings { sound: false, done_rings: true, stats: false, sidebar: true };
+        let s = Settings { sound: false, done_rings: true, stats: false, sidebar: true, theme: Theme::Paper };
         assert_eq!(Settings::parse(&s.to_text()), s);
         // unknown keys and junk are ignored, missing keys keep their defaults
-        assert_eq!(Settings::parse("sound = off\nfoo = on\nnonsense"), Settings { sound: false, ..Settings::default() });
+        assert_eq!(Settings::parse("sound = off\ntheme = bogus\nfoo = on\nnonsense"), Settings { sound: false, ..Settings::default() });
         assert_eq!(Settings::parse(""), Settings::default());
     }
 }

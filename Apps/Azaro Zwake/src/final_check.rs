@@ -2,7 +2,7 @@
 use crate::link::{self, Stopper};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::SystemTime;
 
 /// Typing into one of these would run anything at all, past every safety rule
@@ -77,7 +77,7 @@ fn fresh_exe(room: &Path, exe: &str, since: SystemTime) -> Result<PathBuf, Strin
 
 /// Azaro Terminal's own script mode, so no cmd or PowerShell window is ever needed
 pub fn drive(terminal: &Path, run: &Drive, stop: &Stopper) -> Result<(), String> {
-    let mut command = Command::new(terminal);
+    let mut command = link::new_hidden(terminal);
     command.arg("--script").arg(&run.steps).arg(&run.shots).arg(&run.program).current_dir(&run.work);
     // the app under test is signed out of GitHub, so a check can never make a repo
     command.env("GH_CONFIG_DIR", run.work.with_file_name("no-github")).env_remove("GH_TOKEN").env_remove("GITHUB_TOKEN");
